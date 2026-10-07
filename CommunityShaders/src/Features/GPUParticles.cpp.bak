@@ -1,0 +1,932 @@
+#include "GPUParticles.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "Effects11/D3D11StateBackup.h"
+#include "Utils/D3D.h"
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
+	GPUParticles::Settings,
+	Enabled,
+	FrustumCulling,
+	Scale,
+	FollowPlayer,
+	FollowOffsetX,
+	FollowOffsetY,
+	FollowOffsetZ,
+	ParticleCapacity)
+
+namespace
+{
+	/** @brief Folder scanned for emitter definitions, relative to the game root. */
+	constexpr const wchar_t* kEmitterDirectory = L"Data\\SKSE\\Plugins\\GPUParticles\\Emitters";
+
+	/** @brief Reads a float from an INI section, falling back when absent or malformed. */
+	float GetIniFloat(CSimpleIniA& a_ini, const char* a_section, const char* a_key, float a_default)
+	{
+		const char* value = a_ini.GetValue(a_section, a_key);
+		if (!value)
+			return a_default;
+
+		char* end = nullptr;
+		const float parsed = std::strtof(value, &end);
+		return end == value ? a_default : parsed;
+	}
+
+	/** @brief Reads an unsigned integer from an INI section, falling back when absent or malformed. */
+	uint32_t GetIniUInt(CSimpleIniA& a_ini, const char* a_section, const char* a_key, uint32_t a_default)
+	{
+		const char* value = a_ini.GetValue(a_section, a_key);
+		if (!value)
+			return a_default;
+
+		char* end = nullptr;
+		const long parsed = std::strtol(value, &end, 10);
+		return (end == value || parsed < 0) ? a_default : static_cast<uint32_t>(parsed);
+	}
+
+	/** @brief Reads a string from an INI section, falling back when absent. */
+	std::string GetIniString(CSimpleIniA& a_ini, const char* a_section, const char* a_key, const char* a_default)
+	{
+		const char* value = a_ini.GetValue(a_section, a_key);
+		return value ? std::string(value) : std::string(a_default);
+	}
+
+	/** @brief Parses "x, y, z" into a vector, leaving the target untouched on failure. */
+	bool ParseFloat3(const char* a_value, float3& a_out)
+	{
+		float x = 0.0f;
+		float y = 0.0f;
+		float z = 0.0f;
+		if (std::sscanf(a_value, "%f , %f , %f", &x, &y, &z) != 3)
+			return false;
+
+		a_out = float3(x, y, z);
+		return true;
+	}
+
+	/** @brief Parses "r, g, b[, a]" with 0-255 components into a normalized colour. */
+	bool ParseColor(const char* a_value, float4& a_out)
+	{
+		float r = 255.0f;
+		float g = 255.0f;
+		float b = 255.0f;
+		float a = 255.0f;
+		const int parsed = std::sscanf(a_value, "%f , %f , %f , %f", &r, &g, &b, &a);
+		if (parsed < 3)
+			return false;
+
+		a_out = float4(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
+		return true;
+	}
+}
+
+void GPUParticles::LoadEmitters()
+{
+	emitters.clear();
+
+	const std::filesystem::path emitterDirectory{ kEmitterDirectory };
+
+	std::error_code ec;
+	if (!std::filesystem::exists(emitterDirectory, ec)) {
+		logger::warn("[GPU Particles] Emitter folder '{}' not found, no emitters loaded", emitterDirectory.string());
+		return;
+	}
+
+	try {
+		for (const auto& entry : std::filesystem::directory_iterator(emitterDirectory)) {
+			if (!entry.is_regular_file() || entry.path().extension() != L".ini")
+				continue;
+
+			EmitterDefinition definition;
+			if (LoadEmitterIni(entry.path(), definition))
+				emitters.push_back(std::move(definition));
+		}
+	} catch (const std::filesystem::filesystem_error& e) {
+		logger::warn("[GPU Particles] Emitter scan error: {}", e.what());
+	}
+
+	logger::info("[GPU Particles] Loaded {} emitter(s) from '{}'", emitters.size(), emitterDirectory.string());
+
+	// The texture belongs to the emitter that is simulated, so it is resolved
+	// here rather than in SetupResources, which runs before the emitters exist.
+	LoadEmitterTexture();
+	logger::info("[GPU Particles] SetupResources done");
+}
+
+/**
+ * @brief Loads the texture of the emitter that is currently simulated.
+ * @details Community Shaders loads its own DDS assets through a Data relative
+ * path (DynamicCubemaps::SetupResources and WaterEffects::SetupResources both
+ * do this), which also keeps the read inside whatever the load order mounted
+ * over Data. A missing file is not an error: the pixel shader keeps using the
+ * procedural sprite as long as EmitterData::textureIndex stays kNoTexture.
+ */
+void GPUParticles::LoadEmitterTexture()
+{
+	// The SRV is what keeps the texture alive, so dropping it releases the
+	// texture of the previous emitter as well.
+	particleTexture = nullptr;
+
+	if (emitters.empty())
+		return;
+
+	auto* device = globals::d3d::device;
+	if (!device)
+		return;
+
+	const std::string& relativePath = emitters.front().texturePath;
+	if (relativePath.empty())
+		return;
+
+	// Emitter asset paths are ASCII in practice, so widening byte by byte is
+	// enough here and avoids a conversion helper for the common case.
+	const std::filesystem::path path = std::filesystem::path(L"Data") / std::wstring(relativePath.begin(), relativePath.end());
+
+	ID3D11Texture2D* texture = nullptr;
+	ID3D11ShaderResourceView* srv = nullptr;
+	if (FAILED(Util::LoadTextureFromFile(device, path, &texture, &srv))) {
+		logger::warn("[GPU Particles] Could not load texture '{}' for emitter '{}', using the procedural sprite instead",
+			relativePath, emitters.front().name);
+		return;
+	}
+
+	texture->Release();
+	particleTexture.attach(srv);
+
+	logger::info("[GPU Particles] Emitter '{}' uses texture '{}'", emitters.front().name, relativePath);
+}
+
+bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDefinition& a_definition)
+{
+	CSimpleIniA ini;
+	ini.SetUnicode();
+	if (ini.LoadFile(a_path.c_str()) < 0) {
+		logger::warn("[GPU Particles] Could not read emitter '{}'", a_path.string());
+		return false;
+	}
+
+	EmitterDefinition parsed;
+	const std::string fileName = a_path.stem().string();
+	parsed.name = GetIniString(ini, "Emitter", "Name", fileName.c_str());
+	parsed.texturePath = GetIniString(ini, "Emitter", "Texture", "");
+	parsed.maxParticles = std::min(GetIniUInt(ini, "Emitter", "MaxParticles", parsed.maxParticles), GetParticleCapacity());
+	parsed.spawnRate = GetIniFloat(ini, "Emission", "SpawnRate", parsed.spawnRate);
+
+	parsed.lifeMin = GetIniFloat(ini, "Life", "LifeMin", parsed.lifeMin);
+	parsed.lifeMax = GetIniFloat(ini, "Life", "LifeMax", parsed.lifeMax);
+
+	parsed.radius = std::max(GetIniFloat(ini, "Shape", "Radius", parsed.radius), 0.0f);
+
+	parsed.speedMin = GetIniFloat(ini, "Velocity", "SpeedMin", parsed.speedMin);
+	parsed.speedMax = GetIniFloat(ini, "Velocity", "SpeedMax", parsed.speedMax);
+	parsed.spread = std::clamp(GetIniFloat(ini, "Velocity", "Spread", parsed.spread), 0.0f, 1.0f);
+
+	// Size and colour curves. The two stop keys are read first and expanded into
+	// the four curve slots, so an INI that only knows SizeStart / SizeEnd behaves
+	// exactly as it did before. Explicit Size0..3 / Color0..3 keys then override
+	// whichever slots they name.
+	const float sizeStart = GetIniFloat(ini, "Appearance", "SizeStart", parsed.sizeKeys[0]);
+	const float sizeEnd = GetIniFloat(ini, "Appearance", "SizeEnd", parsed.sizeKeys[3]);
+	parsed.sizeKeys[0] = sizeStart;
+	parsed.sizeKeys[1] = sizeStart;
+	parsed.sizeKeys[2] = sizeEnd;
+	parsed.sizeKeys[3] = sizeEnd;
+
+	for (uint32_t i = 0; i < 4; i++) {
+		const std::string key = "Size" + std::to_string(i);
+		parsed.sizeKeys[i] = GetIniFloat(ini, "Appearance", key.c_str(), parsed.sizeKeys[i]);
+	}
+	// Soft particles. Both default to 0, which keeps an INI that predates them
+	// on the old hard edged look.
+	parsed.softness = std::max(GetIniFloat(ini, "Appearance", "Softness", parsed.softness), 0.0f);
+	parsed.softenNearFade = std::max(GetIniFloat(ini, "Appearance", "SoftenNearFade", parsed.softenNearFade), 0.0f);
+
+	if (const char* value = ini.GetValue("Shape", "Position"))
+		ParseFloat3(value, parsed.position);
+	if (const char* value = ini.GetValue("Velocity", "Direction"))
+		ParseFloat3(value, parsed.direction);
+	if (const char* value = ini.GetValue("Forces", "Gravity"))
+		ParseFloat3(value, parsed.gravity);
+	float4 colorStart = parsed.colorKeys[0];
+	float4 colorEnd = parsed.colorKeys[3];
+	if (const char* value = ini.GetValue("Appearance", "ColorStart"))
+		ParseColor(value, colorStart);
+	if (const char* value = ini.GetValue("Appearance", "ColorEnd"))
+		ParseColor(value, colorEnd);
+	parsed.colorKeys[0] = colorStart;
+	parsed.colorKeys[1] = colorStart;
+	parsed.colorKeys[2] = colorEnd;
+	parsed.colorKeys[3] = colorEnd;
+
+	for (uint32_t i = 0; i < 4; i++) {
+		const std::string key = "Color" + std::to_string(i);
+		if (const char* value = ini.GetValue("Appearance", key.c_str()))
+			ParseColor(value, parsed.colorKeys[i]);
+	}
+
+	// An inverted range would otherwise turn into a negative lifetime, which the
+	// simulation reads as "already dead" and respawns every frame.
+	if (parsed.lifeMax < parsed.lifeMin)
+		std::swap(parsed.lifeMax, parsed.lifeMin);
+	if (parsed.speedMax < parsed.speedMin)
+		std::swap(parsed.speedMax, parsed.speedMin);
+
+	// A degenerate direction would collapse the whole emitter onto one point.
+	if (parsed.direction.LengthSquared() < 1e-6f)
+		parsed.direction = float3(0.0f, 0.0f, 1.0f);
+
+	logger::info("[GPU Particles] Emitter '{}' ({} particles) loaded from '{}'", parsed.name, parsed.maxParticles, a_path.filename().string());
+
+	a_definition = std::move(parsed);
+	return true;
+}
+
+GPUParticles::EmitterData GPUParticles::BuildEmitterData(const EmitterDefinition& a_definition) const
+{
+	// The renderer lifts particle.position into clip space with FrameBuffer::CameraView
+	// (register(b12)), and that matrix consumes camera relative world space: every other
+	// Community Shaders feature feeds it the absolute world position minus the eye
+	// (LightLimitFix::SetLightPosition does niLight->world.translate - eyePosition, and
+	// GrassCollision does the same with Util::GetEyePosition). The origin is therefore
+	// resolved in absolute world space first - the INI Shape/Position, or the player's
+	// NiAVObject::world.translate while FollowPlayer is on - and the camera position is
+	// subtracted once, below, so the shader sees the same space as the rest of the
+	// renderer. Passing the absolute position straight through put the emitter thousands
+	// of units away from the camera, which is what made a fresh install invisible.
+	float3 worldOrigin = a_definition.position;
+	if (settings.FollowPlayer) {
+		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+			if (auto* root = player->Get3D()) {
+				// world.translate is the render space position, which is what the rest of
+				// the renderer consumes; GetPosition() returns TESObjectREFR::data.location
+				// instead, the reference's own position, so it is deliberately unused.
+				const auto& playerPosition = root->world.translate;
+
+				worldOrigin = float3(playerPosition.x, playerPosition.y, playerPosition.z) +
+				              float3(settings.FollowOffsetX, settings.FollowOffsetY, settings.FollowOffsetZ);
+			}
+		}
+	}
+
+	// CameraPosAdjust is the eye position the FrameBuffer::CameraPosAdjust constant carries
+	// to the shaders, and LightLimitFix reads it from here rather than from
+	// shadowState::posAdjust because that copy can be stale in first person. Subtracting it
+	// converts the absolute world origin into the camera relative space that
+	// FrameBuffer::CameraView (register(b12)) consumes, which is the space RenderVS.hlsl
+	// expands the billboard in.
+	const auto& cameraPosAdjust = globals::game::frameBufferCached.GetCameraPosAdjust();
+	const float3 origin = worldOrigin - float3(cameraPosAdjust.x, cameraPosAdjust.y, cameraPosAdjust.z);
+
+	// One shot diagnostic: prints the absolute origin, the camera position and the render
+	// space result once, so a single run shows all three side by side.
+	static bool loggedOriginSpace = false;
+	if (!loggedOriginSpace) {
+		loggedOriginSpace = true;
+		logger::info("[GPU Particles] Origin: world=({}, {}, {}) camera=({}, {}, {}) render=({}, {}, {}) followPlayer={}",
+			worldOrigin.x, worldOrigin.y, worldOrigin.z,
+			cameraPosAdjust.x, cameraPosAdjust.y, cameraPosAdjust.z,
+			origin.x, origin.y, origin.z,
+			settings.FollowPlayer);
+	}
+
+	EmitterData data{};
+	data.position = origin;
+	data.radius = a_definition.radius;
+	data.direction = a_definition.direction;
+	data.spread = a_definition.spread;
+	data.gravity = a_definition.gravity;
+	data.spawnRate = a_definition.spawnRate;
+	data.lifeMin = a_definition.lifeMin;
+	data.lifeMax = a_definition.lifeMax;
+	data.softness = a_definition.softness;
+	data.softenNearFade = a_definition.softenNearFade;
+	for (uint32_t i = 0; i < 4; i++) {
+		// The shader only reads .x of each size key, and the global scale is
+		// applied here so the INI stays in plain world units.
+		data.sizeKeys[i] = float4(a_definition.sizeKeys[i] * settings.Scale, 0.0f, 0.0f, 0.0f);
+		data.colorKeys[i] = a_definition.colorKeys[i];
+	}
+	data.speedMinMax = float2(a_definition.speedMin, a_definition.speedMax);
+	data.maxParticles = a_definition.maxParticles;
+	// A single texture is uploaded for the emitter that is simulated, so index 0
+	// identifies it; kNoTexture keeps the pixel shader on the procedural sprite.
+	data.textureIndex = particleTexture ? 0u : kNoTexture;
+	return data;
+}
+
+void GPUParticles::DrawSettings()
+{
+	// The particle counts at the bottom are read back from the GPU, which costs a stall,
+	// so the readback is only requested while this panel is on screen; Draw() consumes the
+	// flag on the next frame. DrawSettings runs while the menu renders, which is after Draw
+	// for the same frame, hence the one frame delay.
+	countReadbackRequested = true;
+
+	ImGui::Checkbox("Enabled", &settings.Enabled);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Simulate and draw the loaded emitters.");
+
+	ImGui::Checkbox("Frustum Culling", &settings.FrustumCulling);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Drop dead and off screen particles before the draw, so only the survivors reach the vertex shader. Turn it off to compare against the previous full range draw.");
+
+	ImGui::SliderFloat("Scale", &settings.Scale, 0.1f, 4.0f, "%.2f");
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Global size multiplier applied on top of each emitter's own size curve.");
+
+	// Capacity sizes a GPU buffer, so it is not enough to write the value back: the buffers
+	// only change size when they are recreated, which Draw() does as soon as the committed
+	// value stops matching the size they were built with. The edit is therefore staged in
+	// capacityEditValue and only committed once it settles, because rebuilding up to 256 MiB
+	// of buffer on every frame of a drag would stall the game.
+	if (capacityEditValue < 0)
+		capacityEditValue = static_cast<int>(GetParticleCapacity());
+	ImGui::SliderInt("Particle Capacity", &capacityEditValue, static_cast<int>(kMinParticleCapacity), static_cast<int>(kMaxParticleCapacity), "%d slots");
+	if (ImGui::IsItemDeactivatedAfterEdit()) {
+		settings.ParticleCapacity = static_cast<uint32_t>(capacityEditValue);
+		capacityEditValue = -1;
+	}
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Slot count of the particle buffer, which caps how many particles an emitter can keep alive. The buffers are rebuilt as soon as the edit settles, so no restart is needed. Ctrl+click the slider to type an exact value, or edit ParticleCapacity in the Community Shaders settings file.");
+
+	ImGui::Checkbox("Follow Player", &settings.FollowPlayer);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Move the emission origin with the player, which makes a new emitter visible right away.");
+
+	if (settings.FollowPlayer) {
+		ImGui::Indent();
+		ImGui::SliderFloat("Offset X", &settings.FollowOffsetX, -512.0f, 512.0f, "%.0f");
+		ImGui::SliderFloat("Offset Y", &settings.FollowOffsetY, -512.0f, 512.0f, "%.0f");
+		ImGui::SliderFloat("Offset Z", &settings.FollowOffsetZ, -512.0f, 512.0f, "%.0f");
+		ImGui::Unindent();
+	}
+
+	ImGui::Separator();
+
+	ImGui::Text("Emitters loaded: %d", static_cast<int>(emitters.size()));
+	for (const auto& emitter : emitters) {
+		ImGui::BulletText("%s (%u particles, %s)", emitter.name.c_str(), emitter.maxParticles,
+			emitter.texturePath.empty() ? "procedural sprite" : emitter.texturePath.c_str());
+	}
+
+	if (emitters.size() > 1) {
+		ImGui::TextWrapped("Only the first emitter is simulated for now. The remaining definitions are listed so the INI schema can be authored ahead of multi emitter support.");
+	}
+
+	// Particle counts. The first is the slot count the CPU asked the simulation to advance,
+	// the second is the survivor count the culling pass published and the CPU read back
+	// from the GPU (see countStagingBuffer). With culling off there is no survivor list, so
+	// the draw covers every slot and the two numbers are the same.
+	ImGui::SeparatorText("Particle Counts");
+	ImGui::Text("Simulated slots: %u", lastActiveParticles);
+	if (settings.FrustumCulling)
+		ImGui::Text("Visible after cull: %u", visibleParticleCount);
+	else
+		ImGui::Text("Visible after cull: %u (culling off, every slot is drawn)", lastActiveParticles);
+
+	if (ImGui::Button("Reload Emitters"))
+		LoadEmitters();
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Re-read Data\\SKSE\\Plugins\\GPUParticles\\Emitters without restarting the game.");
+}
+
+void GPUParticles::LoadSettings(json& o_json)
+{
+	settings = o_json;
+}
+
+void GPUParticles::SaveSettings(json& o_json)
+{
+	o_json = settings;
+}
+
+void GPUParticles::RestoreDefaultSettings()
+{
+	settings = {};
+}
+
+void GPUParticles::SetupResources()
+{
+	logger::info("[GPU Particles] SetupResources begin");
+	CreateParticleBuffer();
+	try {
+		CreateCullingResources();
+	} catch (const std::exception& e) {
+		logger::error("[GPU Particles] Culling resources failed ({}); drawing every slot instead", e.what());
+		visibleListBuffer = nullptr;
+		indirectArgsBuffer = nullptr;
+		countBuffer = nullptr;
+		countStagingBuffer = nullptr;
+	}
+	CreateShaders();
+
+	emitterCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<EmitterData>(), "GPUParticles::EmitterCB");
+	perFrameCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<PerFrameData>(), "GPUParticles::PerFrameCB");
+
+	// Additive blending is order independent, which is what lets this first version
+	// skip sorting the particles back to front. Alpha blending would need a GPU
+	// sort before it could composite correctly.
+	D3D11_BLEND_DESC blendDesc{};
+	blendDesc.RenderTarget[0].BlendEnable = TRUE;
+	blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+	blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+	blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+	blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+	blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+	blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+	blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+	DX::ThrowIfFailed(globals::d3d::device->CreateBlendState(&blendDesc, additiveBlendState.put()));
+
+	// On startup this runs before DataLoaded has parsed the emitters and does
+	// nothing. After a device reset the emitters are already known, so the
+	// texture is recreated here.
+	LoadEmitterTexture();
+	logger::info("[GPU Particles] SetupResources done");
+}
+
+void GPUParticles::Reset()
+{
+	// Called every frame by State::Reset(), which the IDXGISwapChain::Present hook
+	// (Hooks.cpp) drives for every loaded feature. This feature owns no transient or
+	// resolution dependent resources: the particle buffer, the compact draw list,
+	// the indirect draw arguments, both constant buffers, the additive blend state,
+	// the emitter texture and the shaders are all fixed size and are (re)created by
+	// SetupResources(), plus by Draw() when the committed capacity changes. CS calls
+	// SetupResources() once during device init and again whenever the render targets
+	// are recreated
+	// (BSShaderRenderTargets::Create -> State::Setup -> ForEachLoadedFeature
+	// "SetupResources"), so rebuilding them here is both unnecessary and harmful:
+	// destroying and recreating the 1 MiB particle buffer plus recompiling the five
+	// HLSL shaders every single frame dropped the frame rate from ~57 to ~13 fps.
+}
+
+void GPUParticles::ClearShaderCache()
+{
+	// Only drop the compiled shaders here. Draw() recompiles them lazily on the next
+	// frame that actually needs them, which matches how the other features treat
+	// their shader cache and keeps the caller (disk cache clearing, file watcher)
+	// from paying for five HLSL compiles inline.
+	renderVS = nullptr;
+	renderVSCulled = nullptr;
+	renderPS = nullptr;
+	simulateCS = nullptr;
+	cullCS = nullptr;
+}
+
+void GPUParticles::DataLoaded()
+{
+	LoadEmitters();
+}
+
+void GPUParticles::CreateParticleBuffer()
+{
+	// Read once per recreation so the buffer and both of its views agree on the size, and
+	// so a settings change cannot leave them out of step part way through the function.
+	const uint32_t capacity = GetParticleCapacity();
+
+	D3D11_BUFFER_DESC bufferDesc{};
+	bufferDesc.Usage = D3D11_USAGE_DEFAULT;
+	bufferDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+	bufferDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+	bufferDesc.StructureByteStride = sizeof(ParticleData);
+	bufferDesc.ByteWidth = static_cast<UINT>(sizeof(ParticleData) * capacity);
+
+	// D3D11 leaves a freshly created buffer uninitialised and the simulation reads
+	// maxLife == 0 as "this slot was never simulated". Seeding the buffer with
+	// zeroes therefore keeps the first frame from integrating garbage positions.
+	eastl::vector<ParticleData> initialState(capacity);
+	memset(initialState.data(), 0, sizeof(ParticleData) * capacity);
+
+	D3D11_SUBRESOURCE_DATA initialData{};
+	initialData.pSysMem = initialState.data();
+
+	particleBuffer = eastl::make_unique<Buffer>(bufferDesc, &initialData, "GPUParticles::Particles");
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+	srvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+	srvDesc.Buffer.FirstElement = 0;
+	srvDesc.Buffer.NumElements = capacity;
+	particleBuffer->CreateSRV(srvDesc);
+
+	D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+	uavDesc.Format = DXGI_FORMAT_UNKNOWN;
+	uavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+	uavDesc.Buffer.FirstElement = 0;
+	uavDesc.Buffer.NumElements = capacity;
+	// No D3D11_BUFFER_UAV_FLAG_APPEND: dead slots are respawned in place instead of
+	// being recycled through a shared freelist.
+	uavDesc.Buffer.Flags = 0;
+	particleBuffer->CreateUAV(uavDesc);
+
+	// Only record the size once the buffer and its views exist, so a failed creation
+	// leaves the previous size in place and Draw() retries the rebuild on the next frame.
+	bufferCapacity = capacity;
+}
+
+void GPUParticles::CreateCullingResources()
+{
+	// Sized to match CreateParticleBuffer so any slot index CullCS.hlsl writes is a valid
+	// entry in the compact list.
+	const uint32_t capacity = GetParticleCapacity();
+
+	// Compact draw list: one uint per slot, written by CullCS.hlsl and read back by
+	// RenderVS.hlsl on the culled path. The buffer is never cleared: the culling
+	// pass only ever publishes the entries it filled this frame, and the draw is
+	// told how many of them there are.
+	// Hand-filled on purpose: Buffer.h's StructuredBufferDesc(UINT, bool) overload is
+	// built for CPU-writable, SRV-only dynamic buffers and only adds
+	// D3D11_BIND_UNORDERED_ACCESS when cpu_access is false - while unconditionally
+	// setting CPUAccessFlags, which is itself illegal for D3D11_USAGE_DEFAULT. Either
+	// way it cannot produce a buffer this pass needs, so the flags are spelled out
+	// here instead. Same shape as CreateParticleBuffer above.
+	D3D11_BUFFER_DESC visibleDesc{};
+	visibleDesc.Usage = D3D11_USAGE_DEFAULT;
+	visibleDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+	visibleDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+	visibleDesc.StructureByteStride = sizeof(uint32_t);
+	visibleDesc.ByteWidth = static_cast<UINT>(sizeof(uint32_t) * capacity);
+	visibleListBuffer = eastl::make_unique<Buffer>(visibleDesc, nullptr, "GPUParticles::VisibleList");
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC visibleSrvDesc{};
+	visibleSrvDesc.Format = DXGI_FORMAT_UNKNOWN;
+	visibleSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+	visibleSrvDesc.Buffer.FirstElement = 0;
+	visibleSrvDesc.Buffer.NumElements = capacity;
+	visibleListBuffer->CreateSRV(visibleSrvDesc);
+
+	D3D11_UNORDERED_ACCESS_VIEW_DESC visibleUavDesc{};
+	visibleUavDesc.Format = DXGI_FORMAT_UNKNOWN;
+	visibleUavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+	visibleUavDesc.Buffer.FirstElement = 0;
+	visibleUavDesc.Buffer.NumElements = capacity;
+	visibleUavDesc.Buffer.Flags = 0;
+	visibleListBuffer->CreateUAV(visibleUavDesc);
+	logger::info("[GPU Particles] Culling: visible list ready");
+
+	// Indirect draw arguments, laid out as kDrawArgsCount describes. The vertex
+	// count is the quad's four corners and never changes, so it is seeded once
+	// here; only the instance count is rewritten every frame.
+	const uint32_t initialArgs[kDrawArgsCount] = { 4u, 0u, 0u, 0u };
+	D3D11_SUBRESOURCE_DATA initialArgsData{};
+	initialArgsData.pSysMem = initialArgs;
+
+	D3D11_BUFFER_DESC argsDesc{};
+	argsDesc.Usage = D3D11_USAGE_DEFAULT;
+	argsDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+	argsDesc.ByteWidth = static_cast<UINT>(sizeof(uint32_t) * kDrawArgsCount);
+	// DRAWINDIRECT_ARGS cannot be combined with a raw or structured view, so this
+	// buffer never gets a UAV. The culling pass writes the visible count to a separate
+	// counter buffer instead; CopySubresourceRegion moves it into the instance slot.
+	argsDesc.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+
+	indirectArgsBuffer = eastl::make_unique<Buffer>(argsDesc, &initialArgsData, "GPUParticles::IndirectArgs");
+
+	// Single-element counter the culling pass increments with InterlockedAdd. A plain
+	// structured buffer has no DRAWINDIRECT_ARGS restriction, so it can carry a UAV.
+	D3D11_BUFFER_DESC countDesc{};
+	countDesc.Usage = D3D11_USAGE_DEFAULT;
+	countDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+	countDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+	countDesc.StructureByteStride = sizeof(uint32_t);
+	countDesc.ByteWidth = sizeof(uint32_t);
+	countBuffer = eastl::make_unique<Buffer>(countDesc, nullptr, "GPUParticles::Count");
+
+	D3D11_UNORDERED_ACCESS_VIEW_DESC countUavDesc{};
+	countUavDesc.Format = DXGI_FORMAT_UNKNOWN;
+	countUavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+	countUavDesc.Buffer.FirstElement = 0;
+	countUavDesc.Buffer.NumElements = 1;
+	countUavDesc.Buffer.Flags = 0;
+	countBuffer->CreateUAV(countUavDesc);
+
+	// Staging mirror of the counter, so the visible list length can be read back on the
+	// CPU. Its descriptor mirrors countBuffer, which is what CopyResource requires of the
+	// pair, and D3D11_USAGE_STAGING plus D3D11_CPU_ACCESS_READ is the only combination Map
+	// can open with D3D11_MAP_READ.
+	D3D11_BUFFER_DESC countStagingDesc{};
+	countStagingDesc.Usage = D3D11_USAGE_STAGING;
+	countStagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	countStagingDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+	countStagingDesc.StructureByteStride = sizeof(uint32_t);
+	countStagingDesc.ByteWidth = sizeof(uint32_t);
+	countStagingBuffer = eastl::make_unique<Buffer>(countStagingDesc, nullptr, "GPUParticles::CountStaging");
+
+	logger::info("[GPU Particles] Culling: args ready");
+}
+
+void GPUParticles::CreateShaders()
+{
+	try {
+	// RenderVS.hlsl is compiled twice: once for the fallback path that draws every
+	// slot, and once with the compacted list indirection that CullCS.hlsl feeds.
+	// Both variants stay in one file so the billboard maths cannot drift apart.
+	const std::vector<std::pair<const char*, const char*>> culledDefines{ { "GPUPARTICLES_VISIBLE_LIST", "1" } };
+
+	renderVS.attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderVS.hlsl", {}, "vs_5_0")));
+	renderVSCulled.attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderVS.hlsl", culledDefines, "vs_5_0")));
+	renderPS.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderPS.hlsl", {}, "ps_5_0")));
+	simulateCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SimulateCS.hlsl", {}, "cs_5_0")));
+	cullCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\CullCS.hlsl", {}, "cs_5_0")));
+
+	if (!renderVS || !renderPS || !simulateCS)
+		logger::error("[GPU Particles] One or more shaders failed to compile, the feature will not draw");
+	// Only the culling pass is lost here, so the draw simply falls back to the full
+	// slot range instead of dropping the whole feature.
+	if (!renderVSCulled || !cullCS)
+		logger::warn("[GPU Particles] Culling shaders failed to compile, drawing every slot instead");
+	} catch (const std::exception& e) {
+		logger::error("[GPU Particles] Shader compilation threw ({}); the feature will not draw", e.what());
+		renderVS = nullptr;
+		renderVSCulled = nullptr;
+		renderPS = nullptr;
+		simulateCS = nullptr;
+		cullCS = nullptr;
+	}
+}
+
+void GPUParticles::Draw()
+{
+	// Runs after the deferred composite (see Deferred::DeferredPasses), so the main
+	// render target already holds the shaded scene and the additive particles can be
+	// layered straight on top of it.
+	if (!loaded || !settings.Enabled)
+		return;
+
+	auto context = globals::d3d::context;
+	auto renderer = globals::game::renderer;
+	if (!context || !renderer)
+		return;
+
+	// ParticleCapacity only ever sizes a GPU buffer, and those buffers are created in one
+	// place (CreateParticleBuffer). Whenever the committed value stops matching the size
+	// they were built with - the capacity slider settled, a hand edited settings file was
+	// reloaded, a settings profile was applied - rebuild them here so the change lands on
+	// the next frame instead of needing a restart. Reloading the emitters makes every INI
+	// slot count be re-clamped against the new capacity, which is what lets raising it also
+	// un-truncate an emitter that asks for more particles.
+	if (bufferCapacity != GetParticleCapacity()) {
+		try {
+			CreateParticleBuffer();
+		} catch (const std::exception& e) {
+			logger::error("[GPU Particles] Particle buffer rebuild failed ({}); keeping the previous buffer", e.what());
+		}
+		// The culling buffers are optional, so a failure here only drops that pass.
+		try {
+			CreateCullingResources();
+		} catch (const std::exception& e) {
+			logger::error("[GPU Particles] Culling resources failed ({}); drawing every slot instead", e.what());
+			visibleListBuffer = nullptr;
+			indirectArgsBuffer = nullptr;
+			countBuffer = nullptr;
+			countStagingBuffer = nullptr;
+		}
+		LoadEmitters();
+	}
+
+	if (emitters.empty() || !particleBuffer || !emitterCB || !perFrameCB)
+		return;
+
+	// ClearShaderCache() only releases the shader pointers, so compile them here, on
+	// the frame that actually needs them, instead of in a frame that never draws.
+	if (!renderVS || !renderPS || !simulateCS)
+		CreateShaders();
+
+	if (!renderVS || !renderPS || !simulateCS || !additiveBlendState)
+		return;
+
+	// The culled path needs the extra shader, both culling buffers and the user's
+	// consent. Anything missing falls back to drawing the full slot range, which is
+	// also the A/B comparison the settings toggle offers.
+	const bool cullParticles = settings.FrustumCulling && cullCS && renderVSCulled &&
+	                           visibleListBuffer && indirectArgsBuffer && countBuffer;
+
+	auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+	if (!main.RTV || !main.texture)
+		return;
+
+	// The first emitter drives the parameters in this version. The buffer already
+	// holds one contiguous slot range, so per emitter slices are the next step.
+	const auto& definition = emitters.front();
+	// Clamped to the slot count the buffers actually have rather than to the requested
+	// capacity: the two agree after the rebuild above, and this keeps a dispatch from ever
+	// addressing slots the UAV does not own.
+	const uint32_t activeParticles = std::min(definition.maxParticles, bufferCapacity);
+	if (activeParticles == 0)
+		return;
+
+	// Publishes the slot count the settings UI shows, and consumes the readback request
+	// DrawSettings left on the previous frame. Both are bookkeeping for that readout only:
+	// the draw itself never depends on either.
+	lastActiveParticles = activeParticles;
+	const bool readbackCounts = countReadbackRequested;
+	countReadbackRequested = false;
+
+	emitterCB->Update(BuildEmitterData(definition));
+
+	PerFrameData perFrame{};
+	perFrame.deltaTimeAndTime = float2(globals::game::deltaTime ? *globals::game::deltaTime : 0.0f, 0.0f);
+	perFrame.frameIndex = frameIndex++;
+	perFrame.padding0 = 0;
+	perFrameCB->Update(perFrame);
+
+	// The simulation writes the particle buffer and the draw reads it straight back,
+	// so both passes live inside a single state save.
+	Effects11Util::D3D11ScopedPostFxBackup stateBackup;
+	stateBackup.Save(context);
+
+	auto* profiler = globals::profiler;
+
+	// Pass 1: advance every slot. Nothing but the emitter parameters left the CPU,
+	// so this pass costs the same whether it drives sixteen particles or sixteen
+	// thousand.
+	{
+		profiler->BeginPass("GPUParticles::Simulate");
+
+		context->CSSetShader(simulateCS.get(), nullptr, 0);
+
+		ID3D11UnorderedAccessView* unorderedAccessViews[] = { particleBuffer->uav.get() };
+		context->CSSetUnorderedAccessViews(0, 1, unorderedAccessViews, nullptr);
+
+		ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+		context->CSSetConstantBuffers(0, 2, constantBuffers);
+
+		context->Dispatch((activeParticles + kThreadGroupSize - 1) / kThreadGroupSize, 1, 1);
+
+		// Unbind before the draw, so that the buffer is not still bound as an output
+		// while the vertex shader reads it as an input.
+		ID3D11UnorderedAccessView* nullViews[] = { nullptr };
+		context->CSSetUnorderedAccessViews(0, 1, nullViews, nullptr);
+		ID3D11Buffer* nullBuffers[] = { nullptr, nullptr };
+		context->CSSetConstantBuffers(0, 2, nullBuffers);
+		context->CSSetShader(nullptr, nullptr, 0);
+
+		profiler->EndPass();
+	}
+
+	// Pass 1.5: compact the slots that are alive and on screen into the visible
+	// list and publish its length as the indirect instance count. This is also what
+	// keeps dead slots out of the vertex shader, which the fallback path cannot do.
+	if (cullParticles) {
+		profiler->BeginPass("GPUParticles::Cull");
+
+		// Reset the counter to zero before the cull. InterlockedAdd then advances it
+		// once per surviving particle, so it ends up holding the visible list length.
+		const UINT zeroInstanceCount[4] = { 0, 0, 0, 0 };
+		context->ClearUnorderedAccessViewUint(countBuffer->uav.get(), zeroInstanceCount);
+
+		context->CSSetShader(cullCS.get(), nullptr, 0);
+
+		// Slots 0 and 1 match the declarations in CullCS.hlsl: the counter, then the
+		// compact list it fills.
+		ID3D11UnorderedAccessView* cullViews[] = { countBuffer->uav.get(), visibleListBuffer->uav.get() };
+		context->CSSetUnorderedAccessViews(0, 2, cullViews, nullptr);
+
+		ID3D11ShaderResourceView* cullParticleViews[] = { particleBuffer->srv.get() };
+		context->CSSetShaderResources(0, 1, cullParticleViews);
+
+		ID3D11Buffer* cullConstantBuffers[] = { emitterCB->CB() };
+		context->CSSetConstantBuffers(0, 1, cullConstantBuffers);
+
+		// CullCS.hlsl reads the shared view-projection matrix out of FrameBuffer
+		// (register(b12)), the same block the vertex shader uses. DeferredPasses only
+		// binds that layout for its own compute stage, so bind it here rather than
+		// relying on what the engine left in slot 12.
+		ID3D11Buffer* cullFrameBuffers[] = { *globals::game::perFrame };
+		context->CSSetConstantBuffers(12, 1, cullFrameBuffers);
+
+		context->Dispatch((activeParticles + kThreadGroupSize - 1) / kThreadGroupSize, 1, 1);
+
+		// Move the counter into the instance count slot of the indirect argument block.
+		// The vertex count was seeded once and stays put.
+		D3D11_BOX countBox{};
+		countBox.left = 0;
+		countBox.right = sizeof(uint32_t);
+		countBox.top = 0;
+		countBox.bottom = 1;
+		countBox.front = 0;
+		countBox.back = 1;
+		context->CopySubresourceRegion(indirectArgsBuffer->resource.get(), 0, sizeof(uint32_t) * kInstanceCountIndex, 0, 0, countBuffer->resource.get(), 0, &countBox);
+
+		// Unbind everything this pass bound, so the vertex shader can read the list
+		// it just produced and the next compute dispatch starts from a clean slate.
+		// The post FX backup does not cover compute stage bindings.
+		ID3D11UnorderedAccessView* nullCullViews[] = { nullptr, nullptr };
+		context->CSSetUnorderedAccessViews(0, 2, nullCullViews, nullptr);
+		ID3D11ShaderResourceView* nullCullParticleViews[] = { nullptr };
+		context->CSSetShaderResources(0, 1, nullCullParticleViews);
+		ID3D11Buffer* nullCullConstantBuffers[] = { nullptr };
+		context->CSSetConstantBuffers(0, 1, nullCullConstantBuffers);
+		context->CSSetShader(nullptr, nullptr, 0);
+
+		// Read the survivor count back for the settings UI. The copy has to happen after
+		// the unbind above, because a resource cannot be copied while it is still bound as
+		// a UAV. A readback stalls the pipeline until the frame the culling pass wrote is
+		// done, so it only runs while the panel that shows the number is open (DrawSettings
+		// sets the flag). The count the draw itself uses was already published to the
+		// indirect arguments by the copy above, so nothing here is on the draw's path.
+		if (countStagingBuffer && readbackCounts) {
+			context->CopyResource(countStagingBuffer->resource.get(), countBuffer->resource.get());
+			D3D11_MAPPED_SUBRESOURCE countMapping{};
+			if (SUCCEEDED(context->Map(countStagingBuffer->resource.get(), 0, D3D11_MAP_READ, 0, &countMapping))) {
+				std::memcpy(&visibleParticleCount, countMapping.pData, sizeof(uint32_t));
+				context->Unmap(countStagingBuffer->resource.get(), 0);
+			}
+		}
+
+		profiler->EndPass();
+	}
+
+	// Pass 2: draw one camera facing quad per particle. The quad corners come from
+	// SV_VertexID and the particle from SV_InstanceID, which indexes either the
+	// compact list or the particle buffer itself, so neither a vertex buffer nor an
+	// index buffer is bound.
+	{
+		profiler->BeginPass("GPUParticles::Render");
+
+		D3D11_TEXTURE2D_DESC mainTextureDesc{};
+		main.texture->GetDesc(&mainTextureDesc);
+		D3D11_VIEWPORT viewport{
+			0.0f,
+			0.0f,
+			static_cast<float>(mainTextureDesc.Width),
+			static_cast<float>(mainTextureDesc.Height),
+			0.0f,
+			1.0f
+		};
+
+		ID3D11RenderTargetView* renderTargets[] = { main.RTV };
+		context->OMSetRenderTargets(1, renderTargets, nullptr);
+		context->RSSetViewports(1, &viewport);
+
+		context->OMSetBlendState(additiveBlendState.get(), nullptr, 0xFFFFFFFF);
+		// Additive particles are order independent, so the first version needs neither
+		// depth testing nor a depth write to composite correctly.
+		context->OMSetDepthStencilState(nullptr, 0);
+
+		context->IASetInputLayout(nullptr);
+		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+
+		context->PSSetShader(renderPS.get(), nullptr, 0);
+
+		if (cullParticles) {
+			// The compacted list variant indexes the visible list from SV_InstanceID,
+			// so it reads both buffers: slots 0 and 1 match RenderVS.hlsl.
+			context->VSSetShader(renderVSCulled.get(), nullptr, 0);
+			ID3D11ShaderResourceView* culledParticleViews[] = { particleBuffer->srv.get(), visibleListBuffer->srv.get() };
+			context->VSSetShaderResources(0, 2, culledParticleViews);
+		} else {
+			context->VSSetShader(renderVS.get(), nullptr, 0);
+			ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get() };
+			context->VSSetShaderResources(0, 1, particleViews);
+		}
+
+		ID3D11Buffer* renderConstantBuffers[] = { emitterCB->CB() };
+		context->VSSetConstantBuffers(0, 1, renderConstantBuffers);
+		// The pixel shader reads textureIndex from the same emitter block, so it
+		// needs the buffer too. D3D11ScopedPostFxBackup restores pixel shader
+		// constant buffer 0 and shader resource view 0 afterwards, so neither
+		// binding has to be undone by hand.
+		context->PSSetConstantBuffers(0, 1, renderConstantBuffers);
+
+		// Null when the emitter declares no texture. The pixel shader branches on
+		// textureIndex before it samples, so a null view is never read.
+		ID3D11ShaderResourceView* textureViews[] = { particleTexture.get() };
+		context->PSSetShaderResources(0, 1, textureViews);
+
+		// RenderVS lifts the particle into clip space through FrameBuffer
+		// (register(b12)). DeferredPasses binds that layout for its compute stage
+		// only, so bind it for the vertex shader here as well instead of relying on
+		// whatever the engine last left in slot 12. The buffer is the engine's own
+		// per frame constant buffer, so leaving it bound afterwards is harmless.
+		ID3D11Buffer* frameBuffers[] = { *globals::game::perFrame };
+		context->VSSetConstantBuffers(12, 1, frameBuffers);
+
+		// The instance count is whatever the culling pass published, so the CPU does
+		// not need to know how many particles survived.
+		if (cullParticles)
+			context->DrawInstancedIndirect(indirectArgsBuffer->resource.get(), 0);
+		else
+			context->DrawInstanced(4, activeParticles, 0, 0);
+
+		ID3D11RenderTargetView* nullRenderTargets[] = { nullptr };
+		context->OMSetRenderTargets(1, nullRenderTargets, nullptr);
+
+		profiler->EndPass();
+	}
+
+	stateBackup.Restore(context);
+	stateBackup.Release();
+
+	// D3D11ScopedPostFxBackup does not capture the vertex shader SRV/CB we bound,
+	// so clear them explicitly to avoid leaking the particle buffer, the visible
+	// list and the emitter CB into the next deferred draw.
+	ID3D11ShaderResourceView* nullParticleViews[] = { nullptr, nullptr };
+	context->VSSetShaderResources(0, 2, nullParticleViews);
+	ID3D11Buffer* nullRenderCBs[] = { nullptr };
+	context->VSSetConstantBuffers(0, 1, nullRenderCBs);
+}

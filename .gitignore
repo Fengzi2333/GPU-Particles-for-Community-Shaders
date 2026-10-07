@@ -532,3 +532,12 @@ FodyWeavers.xsd
 ### VisualStudio Patch ###
 # Additional files built by Visual Studio
 build/
+
+### Local scratch dumps (working notes for this fork) ###
+# Throwaway dumps of source / tool output produced while iterating. They are not
+# part of the build and they pollute code search, so they are ignored by pattern.
+# _build-task.log is deliberately NOT matched: it is the build gate's log and is
+# meant to stay visible in git status.
+/_*.md
+/_*.txt
+/_*.ps1

@@ -1,0 +1,71 @@
+#include "GPUParticles/GPUParticles.hlsli"
+
+RWStructuredBuffer<ParticleData> particles : register(u0);
+// The freelist EmitCS.hlsl pops from; this pass only pushes onto it, see
+// docs/particle-emission-pool.md section 6.3.
+RWStructuredBuffer<uint> deadList : register(u1);
+// One stack pointer per emitter into deadList, indexed by emitter.emitterIndex.
+RWStructuredBuffer<uint> deadCounts : register(u2);
+
+cbuffer EmitterCB : register(b0)
+{
+	EmitterData emitter;
+};
+
+cbuffer PerFrameCB : register(b1)
+{
+	float2 GPUParticles_DeltaTimeAndTime;
+	uint GPUParticles_FrameIndex;
+	uint GPUParticles_Padding0;
+	// Mirrors GPUParticles.h:PerFrameData; this pass reads only the timing fields,
+	// but the block must stay byte for byte identical to that struct and to the
+	// copies in EmitCS.hlsl / RenderVS.hlsl / CullCS.hlsl.
+	float4 GPUParticles_CameraPosAdjust;
+};
+
+// Advances one slot per thread. Thread j owns local slot j of this emitter, i.e.
+// the pool slot emitter.slotBase + j (docs/particle-emission-pool.md section 6.5).
+//
+// Emission is no longer part of this pass: an expired slot is handed back to the
+// freelist and EmitCS.hlsl decides whether anything is refilled into it, which is
+// what makes SpawnRate the real spawn rate instead of "respawn on death".
+[numthreads(64, 1, 1)] void main(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+	uint localSlot = dispatchThreadID.x;
+	if (localSlot >= emitter.maxParticles)
+		return;
+
+	uint slotIndex = emitter.slotBase + localSlot;
+
+	ParticleData particle = particles[slotIndex];
+
+	// maxLife == 0 marks a slot that is not alive: never simulated (the buffer is
+	// zero initialised on creation) or already recycled. Leaving it alone is what
+	// lets a slot rest on the freelist instead of ageing.
+	if (particle.maxLife <= 0.0)
+		return;
+
+	if (particle.life >= particle.maxLife) {
+		// Retire the slot before publishing it: EmitCS.hlsl runs first next frame and
+		// only takes a slot back out of the freelist while it is marked dead.
+		particle.maxLife = 0.0;
+		particles[slotIndex] = particle;
+
+		// Push. The value returned is the entry position, taken from the same counter
+		// EmitCS.hlsl pops from, so the pair needs no locking beyond the atomic
+		// itself. A matched freelist cannot overflow; the guard only keeps a
+		// desynchronised head from spilling into the next emitter's region.
+		uint pushIndex;
+		InterlockedAdd(deadCounts[emitter.emitterIndex], 1u, pushIndex);
+		if (pushIndex < emitter.maxParticles)
+			deadList[emitter.slotBase + pushIndex] = localSlot;
+		return;
+	}
+
+	float deltaTime = GPUParticles_DeltaTimeAndTime.x;
+	particle.velocity += emitter.gravity * deltaTime;
+	particle.position += particle.velocity * deltaTime;
+	particle.life += deltaTime;
+
+	particles[slotIndex] = particle;
+}

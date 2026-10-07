@@ -1,0 +1,28 @@
+# === 必须屏蔽的性能黑洞（AI 看了也没用，只会卡死） ===
+node_modules/
+.git/
+.vscode/
+.vs/
+.cache/
+.next/
+vendor/
+
+# === 必须屏蔽的二进制和编译中间产物 ===
+build/
+dist/
+out/
+bin/
+obj/
+*.exe
+*.dll
+*.pdb
+*.o
+*.a
+*.lib
+
+# === 视情况开放的区域 ===
+# 如果你需要 AI 分析日志，就不要屏蔽 *.log
+# *.log
+
+# === 敏感信息 ===
+.env

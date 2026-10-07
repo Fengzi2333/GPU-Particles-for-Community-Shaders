@@ -1,0 +1,112 @@
+#ifndef __GPUPARTICLES_HLSLI__
+#define __GPUPARTICLES_HLSLI__
+
+#include "Common/Random.hlsli"
+
+// Shared GPU particle layout for the GPUParticles feature.
+//
+// ParticleData lives in a structured buffer: SimulateCS.hlsl writes it through a
+// RWStructuredBuffer and RenderVS.hlsl reads it back through a StructuredBuffer.
+// EmitterData is uploaded once per emitter into a constant buffer and is shared
+// by every particle of that emitter.
+//
+// IMPORTANT: both structs are mirrored 1:1 by the C++ structs declared in
+// src/Features/GPUParticles.h. Keep field order and types in sync - the
+// STATIC_ASSERT_ALIGNAS_16 checks on the C++ side only verify the total size.
+
+struct ParticleData
+{
+	float3 position;     // absolute world space; consumers subtract PerFrameData::cameraPosAdjust
+	float life;          // seconds elapsed since spawn
+	float3 velocity;     // world space velocity, units per second
+	float maxLife;       // total lifetime in seconds (0 = slot never simulated)
+	float size;          // per particle size multiplier, randomised at spawn
+	float3 color;        // per particle brightness multiplier, randomised at spawn
+	uint emitterIndex;   // emitter index; a single emitter for now, kept for later
+	float3 padding;      // keeps the struct at 64 bytes
+};
+
+struct EmitterData
+{
+	float3 position;     // emission origin, absolute world space; consumers subtract PerFrameData::cameraPosAdjust
+	float radius;        // spawn sphere radius
+	float3 direction;    // main emission direction, world space
+	float spread;        // 0 = all particles follow direction, 1 = full hemisphere
+	float3 gravity;      // constant world space acceleration
+	float spawnRate;     // particles per second, time mode emission rate (see EmitCS.hlsl)
+	float lifeMin;       // minimum lifetime in seconds
+	float lifeMax;       // maximum lifetime in seconds
+	float softness;      // depth fade distance in world units, 0 = hard edge
+	float softenNearFade; // fade out anything nearer than this, 0 = disabled
+	// Four point curves, sampled at t = 0, 1/3, 2/3 and 1. Only .x of each size
+	// key is read; the float4 keeps every key on its own 16 byte constant buffer
+	// row so the curve helper can index into the array directly.
+	float4 sizeKeys[4];
+	float4 colorKeys[4];
+	float2 speedMinMax;  // initial speed range, x = min, y = max
+	uint maxParticles;   // per emitter quota: pool slots this emitter owns
+	uint textureIndex;   // particle texture slot, 0xFFFFFFFF = procedural sprite
+	// Appended for the emission and pool rework, see
+	// docs/particle-emission-pool.md section 3.1. Field for field identical to
+	// EmitterData in src/Features/GPUParticles.h, which asserts these offsets.
+	float3 prevPosition;     // previous frame's emission origin, world space
+	float spawnRateDistance; // distance mode: particles per world unit travelled
+	uint slotBase;           // first pool slot this emitter owns (hard partition)
+	uint maxSpawnPerFrame;   // hard cap on the particles spawned in a single frame
+	uint spawnCount;         // particles EmitCS.hlsl should spawn this frame
+	uint emitterIndex;       // index into the per emitter freelist heads
+};
+
+// Four point, evenly spaced linear curve: keys[i] is the value at t = i / 3.
+// Both the size and the colour curve run through this one function, and the C++
+// side only parses the keys, so the two sides cannot disagree about how the
+// curve is interpolated.
+float4 GPUParticles_SampleCurve4(float4 keys[4], float t)
+{
+	t = saturate(t) * 3.0;
+	float segment = min(floor(t), 2.0);
+	int index = (int)segment;
+	return lerp(keys[index], keys[index + 1], t - segment);
+}
+
+// Returns a uniform float in [0, 1) and advances the caller's random state.
+// Random::pcg yields 32 random bits; keeping the top 24 leaves the value exactly
+// representable in a float mantissa.
+float GPUParticles_Rand(inout uint state)
+{
+	return float(Random::pcg(state) >> 8u) * (1.0 / 16777216.0);
+}
+
+// Random point inside the unit sphere. Scaling a random direction by the cube
+// root of a uniform radius spreads points evenly through the volume instead of
+// clustering them around the centre.
+float3 GPUParticles_RandomPointInSphere(inout uint state)
+{
+	float z = GPUParticles_Rand(state) * 2.0 - 1.0;
+	float angle = GPUParticles_Rand(state) * 6.28318530718;
+	float r = sqrt(max(1.0 - z * z, 0.0));
+	float3 direction = float3(r * cos(angle), r * sin(angle), z);
+	return direction * pow(GPUParticles_Rand(state), 1.0 / 3.0);
+}
+
+// Random unit vector inside a cone around axis. spread 0 keeps every particle on
+// the axis, spread 1 opens the cone up to a full hemisphere.
+float3 GPUParticles_RandomConeDirection(inout uint state, float3 axis, float spread)
+{
+	float3 n = normalize(axis);
+	// Any reference axis that is not parallel to n works as a basis seed.
+	float3 reference = abs(n.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+	float3 tangent = normalize(cross(reference, n));
+	float3 bitangent = cross(n, tangent);
+
+	// Sampling cos(theta) uniformly between the cone limit and 1 distributes the
+	// result evenly over the solid angle rather than over the angle itself.
+	float cosLimit = lerp(1.0, 0.0, saturate(spread));
+	float cosTheta = 1.0 - GPUParticles_Rand(state) * (1.0 - cosLimit);
+	float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+	float phi = GPUParticles_Rand(state) * 6.28318530718;
+
+	return normalize(n * cosTheta + (tangent * cos(phi) + bitangent * sin(phi)) * sinTheta);
+}
+
+#endif  // __GPUPARTICLES_HLSLI__

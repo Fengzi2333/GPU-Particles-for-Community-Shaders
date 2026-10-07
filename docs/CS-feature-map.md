@@ -1,4 +1,4 @@
-d'w# CommunityShaders 特性对照表（CS Feature Map）
+# CommunityShaders 特性对照表（CS Feature Map）
 
 > 配套文档：[`PLAN.md`](./PLAN.md)（主方案）。
 > 本文系统梳理 CommunityShaders（CS）已有的能力，逐条对照本项目 **GPU 粒子系统**的
@@ -27,6 +27,9 @@ d'w# CommunityShaders 特性对照表（CS Feature Map）
 - **Shader 编译**：`Util::CompileShader`（`Utils/D3D.h`）。
 - **屏幕分派**：`Util::GetScreenDispatchCount`（`Utils/Game.h`）。
 - **场景深度访问**：`Util::GetCurrentSceneDepthSRV`（`Utils/D3D.h`）——软粒子用。
+- **深度采样（像素着色器，零绑定）**：CS 每帧把深度绑到 PS `t17`；`Common/SharedData.hlsli` 直接提供
+  `SharedData::GetDepth(uv)` / `GetScreenDepth(uv)`（自带视空间线性化）——**软粒子首选路径，详见 §3.4**。
+- **贴图加载**：`Util::LoadTextureFromFile`（`Utils/D3D.h:90`，DDS → 纹理 + SRV）——粒子贴图用。
 - **粒子光照**：`package/Shaders/Particle.hlsl` 已集成方向光 + 阴影、环境光、IBL、
   LightLimitFix 集群光、ISL 衰减——直接作为粒子 shader 基底。
 - **雾**：`ExponentialHeightFog` 提供指数高度雾 + 体积雾的参数与纹理。
@@ -56,7 +59,7 @@ d'w# CommunityShaders 特性对照表（CS Feature Map）
 | **粒子状态缓冲 / emitter 表 / 视锥平面 / 间接参数** | `Buffer.h`：`StructuredBuffer<T>` / `ConstantBuffer<T>` / `Buffer` / `Texture2D` / `Texture3D` | 🟢 |
 | **Shader 编译** | `Util::CompileShader(FilePath, Defines, "cs_5_0", "main")`（`Utils/D3D.h`） | 🟢 |
 | **屏幕空间分派** | `Util::GetScreenDispatchCount(bool dynamic)`（`Utils/Game.h`） | 🟢 |
-| **软粒子深度** | `Util::GetCurrentSceneDepthSRV(bool prefer16bit)`（`Utils/D3D.h`）/ `renderer->GetDepthStencilData()` | 🟢 |
+| **软粒子深度** | `SharedData::GetScreenDepth(uv)`（PS `t17`，CS 每帧已绑好，**零绑定首选**）/ `Util::GetCurrentSceneDepthSRV(bool)` / `renderer->GetDepthStencilData()`（详见 §3.4） | 🟢 |
 | **粒子光照**（方向光 + 阴影 / 环境光 / IBL / 集群光 / ISL 衰减） | `package/Shaders/Particle.hlsl` 已全部集成（详见 §3.5） | 🟢 |
 | **粒子受雾** | `ExponentialHeightFog`：指数高度雾 + 体积雾参数与 3D 纹理（详见 §3.6） | 🟢 |
 | **渲染 pass 注入** | `Deferred` 渲染循环 + `Deferred::Hooks`（`Main_RenderWorld` / `..._BlendedDecals` 等）+ `Effects11::DrawVolumetricRays` 先例 + `D3D11StateBackup`（详见 §3.8） | 🟡 |
@@ -139,6 +142,34 @@ DispatchCount Util::GetScreenDispatchCount(bool a_dynamic = true);
     `renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV`
   - `prefer16bit = true` 时优先取 16bit 深度副本。
 - 用途：软粒子边缘淡出、深度碰撞、遮挡判断。
+
+**⚠️ 2026-09-29 复核 —— 软粒子其实可以「零绑定」白拿（推荐路径）**：
+
+CS 每帧已经把场景深度 SRV 绑到**像素着色器 `t17`**，feature 无需自己绑：
+
+| 事实 | 位置 |
+| --- | --- |
+| `State::UpdateSharedData()` 末尾执行 `auto* srv = Util::GetCurrentSceneDepthSRV(true); context->PSSetShaderResources(17, 1, &srv);` | `State.cpp:1140-1141` |
+| 每帧调用点（世界渲染 / prepass / 反射） | `Deferred.cpp:255`（`UpdateSharedData(true, false)`）、`:222`、`:202` |
+| `SharedData` 声明 `Texture2D<float4> DepthTexture : register(t17);` | `Common/SharedData.hlsli:377` |
+| 现成的读取 + **线性化** helper：`SharedData::GetDepth(uv)` / `GetScreenDepth(depth)` / `GetScreenDepth(uv)` | `Common/SharedData.hlsli:387-406` |
+| **消费者证据** —— CS 自带着色器在**引擎自己的 PS pass** 里真的读这个槽位 | `package/Shaders/Effect.hlsl:580`（`max(0, SharedData::GetScreenDepth(depth))`）、`package/Shaders/Lighting.hlsl:955-958`（地形混合 `saturate((depthSampledLinear - depthPixelLinear) / 10.0)`） |
+| **边界**：`t17` 会被临时改写 | `Features/CloudShadows.cpp:183` 把 **cubemap 深度**顶到 `t17` 再画云层 ⇒ 软粒子若「恒不淡出 / 恒全淡出」，先怀疑这里；回退方案见 `PLAN.md` §16.3 第 7 条 |
+
+结论：像素着色器里 `#include "Common/SharedData.hlsli"` 后直接写
+`float sceneDepth = SharedData::GetScreenDepth(screenUV);` 就能拿到**视空间线性深度**（单位与世界坐标一致）：
+不需要自己绑 SRV、不需要自己处理 `TERRAIN_BLENDING` 的 R32/R16 分支、不需要自己线性化。
+
+**状态备份的槽位边界（决定谁必须手动解绑）** —— `Effects11Util::D3D11ScopedPostFxBackup`
+（`Features/Effects11/D3D11StateBackup.h:181-184`）：
+
+| 保存范围 | 值 | 对我们的含义 |
+| --- | --- | --- |
+| `kPSSRVs` | 16（PS **t0..t15**） | 我们绑的 PS 贴图 SRV 会被自动恢复 → **PS 侧无需手动解绑** |
+| `kPSCBs` | 2（PS **b0..b1**） | 同上 |
+| `kCSSRVs` / `kCSCBs` | 2 / 2 | 模拟 pass 绑在 CS 0..1 → 自动恢复 |
+| VS 侧 | **只保存 shader**，不保存 CB / SRV | 我们绑的 VS `t0` / `b0` **必须手动解绑**（见 PLAN §10.10） |
+| PS `t17`（深度）/ PS `b5`（SharedData） | **不在保存范围** | 只读使用是安全的；若我们也绑 PS `b5`，它会残留（本来就该绑着，无副作用） |
 
 ### 3.5 粒子光照（`package/Shaders/Particle.hlsl` 已集成）
 

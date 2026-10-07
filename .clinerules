@@ -1,0 +1,16 @@
+If the target is not found after reading a file once, NEVER read it again. Immediately stop and use search tools or ask the user for clarification. 
+如果读取一次未找到目标，严禁重复读取，立即使用搜索工具或向用户提问。
+
+当你需要编译代码或执行 MSVC 相关命令时，由于当前的默认终端是 Command Prompt，请使用以下格式单次调用 Developer Command Prompt：
+call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" && 你的编译命令
+
+
+#连续read_files同一个文件5次，会被cline强制中断当前任务，如果没读到结束标记，可以sleep 1分钟。
+
+！！plan模式严禁修改文件！！！！plan模式严禁修改文件！！！！plan模式严禁修改文件！！
+
+Plan模式要完成的任务只有分析和规划，当你想在Plan模式下修改文件时，应该立刻停止，改为向用户输出你对下一步操作的规划！！
+
+无论是修改代码还是文档统统放到Act模式！！
+
+读文件一律用read_files，写文件一律用write_files，严禁使用命令行来读写！！
