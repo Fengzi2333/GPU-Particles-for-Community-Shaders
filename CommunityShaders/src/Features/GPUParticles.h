@@ -159,26 +159,251 @@ public:
 		uint frameIndex;
 		uint padding0;
 		/**
-		 * @brief Absolute world space eye position of the active camera this frame.
+		 * @brief Absolute world space position of the camera this frame's draw subtracts.
 		 * @details The consumers (RenderVS.hlsl, CullCS.hlsl) subtract it from a
 		 * particle's absolute world position to reach the camera relative space
-		 * CameraView / CameraViewProj consume (section 4.2). It is filled from
+		 * CameraView / CameraViewProj consume (section 4.2). It is normally filled from
 		 * Util::GetEyePosition() (== shadowState->posAdjust.getEye(), the camera the
 		 * engine is rendering with) rather than from the Globals::game::frameBufferCached
-		 * snapshot or shader register(b12). The per frame cache is captured by the
+		 * snapshot or shader register(b12): the per frame cache is captured by the
 		 * Map/Unmap hook and can still hold whichever pass uploaded the engine's per
 		 * frame buffer last, and register(b12) is not guaranteed bound at the vertex
-		 * stage; either one pointing at the wrong camera used to drag particles along
-		 * with the camera in third person and TFC. Only xyz are read, w stays 0.
+		 * stage, so either one pointing at the wrong camera used to drag particles along
+		 * with the camera in third person and TFC. Which of those three sources actually
+		 * lands here is selectable per frame while the panel's Camera Origin probe is
+		 * set (Settings::CameraOriginProbe, docs/particle-emission-pool.md section 17);
+		 * the probe is the only thing that changes it away from the shipping eye. Only
+		 * xyz are read, w stays 0.
 		 */
 		float4 cameraPosAdjust;
+		/**
+		 * @brief Draw time probe position, projected instead of the particle's own by the two
+		 *        injection modes of DebugProjectionMode. Zero, and unread, when the probe is off.
+		 * @details Uploaded after the emission and simulation passes have run, and read only by
+		 * RenderVS.hlsl, so it cannot reach the particle buffer: the panel's ParticlePos readout
+		 * stays exactly what the simulation produced, which is what makes the comparison against
+		 * "where it draws" meaningful (docs/particle-emission-pool.md section 17). The four
+		 * shaders that mirror this block keep it in step; only the vertex shader reads it.
+		 */
+		float4 debugParticlePos;
 	};
 	STATIC_ASSERT_ALIGNAS_16(PerFrameData);
+
+	/**
+	 * @brief How the sprites composite into the frame, from [Emitter] BlendMode.
+	 * @details Only the two order independent modes exist: both can be drawn in any
+	 * order, which is what keeps this feature free of a particle sort. Straight alpha
+	 * blending (src.a * src + (1 - src.a) * dst) does need a back to front sort and is
+	 * therefore deliberately absent - an INI asking for it is warned about rather than
+	 * silently served as additive, see docs/particle-emission-pool.md section 14.
+	 */
+	enum class BlendMode
+	{
+		/** src + dst. The default, and what a fire or a spark wants. */
+		Additive,
+		/**
+		 * @brief src + dst * (1 - src.a), with the sprite premultiplied in the shader.
+		 * @details The mode smoke, dust, blood and fog want: a bright sprite still
+		 * brightens, a dark one darkens instead of adding a grey box, and the opacity
+		 * comes from the alpha channel rather than from the colour.
+		 */
+		Premultiplied
+	};
+
+	/**
+	 * @brief Whether scene geometry occludes this emitter, from [Emitter] DepthTest.
+	 * @details The occlusion pass is the hardware depth test against the main depth buffer,
+	 * not a pixel shader discard, so this is each emitter's door into that state:
+	 *
+	 *   Inherit  follow Settings::DepthOcclusion, the panel's master toggle. An INI that
+	 *            says nothing lands here, which is what keeps the master toggle meaningful.
+	 *   On       occlude even when the master toggle is off.
+	 *   Off      never occlude, even when the master toggle is on: a light shaft, a glow, or
+	 *            any marker that is meant to be seen through geometry.
+	 *
+	 * An unrecognised value is reported at load time and read as Inherit, the same rule
+	 * BlendMode and RenderMode follow. See docs/particle-emission-pool.md section 16.3.
+	 */
+	enum class DepthTest
+	{
+		Inherit,
+		On,
+		Off
+	};
+
+	/**
+	 * @brief Comparison the occlusion depth state is built with.
+	 * @details TEMPORARY PROBE (docs/particle-emission-pool.md section 16.4). The main depth
+	 * buffer is a non reversed Z buffer, so LESS_EQUAL is the derived value - the comparison
+	 * the depth texture is linearized for in SharedData::GetScreenDepth. The opposite reading
+	 * is kept only so one game session can settle it by observation, because a comparison
+	 * pointing the wrong way makes whole emitters disappear rather than look subtly wrong.
+	 */
+	enum class DepthFunc
+	{
+		/** D3D11_COMPARISON_LESS_EQUAL: nearer geometry stores the smaller depth. */
+		LessEqual,
+		/** D3D11_COMPARISON_GREATER_EQUAL: the probe for the opposite reading. */
+		GreaterEqual
+	};
+
+	/** @brief Which screen position the soft particle fade samples the scene depth with. */
+	enum class SoftParticleUV
+	{
+		/**
+		 * @brief The rasterizer's own positionCS.xy, i.e. the depth texel coordinate.
+		 * @details The derived path: the pass sets a full screen viewport on the main render
+		 * target, so the coordinate the pixel shader receives is the one the depth texture is
+		 * laid out in, with no NDC -> UV -> dynamic resolution chain in between.
+		 */
+		PositionCS,
+		/**
+		 * @brief The vertex shader's FrameBuffer::ViewToUV screen UV.
+		 * @details TEMPORARY PROBE: this chain shipped wrong (PLAN.md section 31.9 #1: Softness
+		 * barely moved the result and a bright spot shaped like the player showed up in the
+		 * middle of a particle cluster). Kept only so one game session can compare the two.
+		 */
+		ViewToUV
+	};
+
+	/**
+	 * @brief How RenderVS.hlsl turns a particle's absolute world position into the view
+	 *        position it projects: the shipping path plus four probes.
+	 * @details TEMPORARY PROBE (docs/particle-emission-pool.md section 17). The whole
+	 * conversion is one line in the vertex shader, and its four possible faults - a wrong
+	 * camera position, a subtraction that points the wrong way, a matrix that already
+	 * carries the translation, and a particle buffer that holds something else entirely -
+	 * all look identical from the outside, because every one of them ends in a cloud that
+	 * moves with the camera. Selecting one mode per frame separates them in a single game
+	 * session: the injected position (Settings::InjectX/Y/Z) travels in the per frame block,
+	 * never in the particle buffer, so the simulation's own output is left intact and the
+	 * panel can put "what the simulation produced" and "what gets drawn" side by side.
+	 */
+	enum class DebugProjectionMode
+	{
+		/** The shipping path: viewPos = WorldToView(particle.position - cameraPosAdjust). */
+		Off,
+		/**
+		 * @brief Inject: project the entered position as an absolute world position.
+		 * @details Answers "is the data wrong?": a cloud that still orbits with the camera
+		 * while a fixed world position is projected is not a data problem.
+		 */
+		AbsolutePosition,
+		/**
+		 * @brief Inject: project the entered position as an already camera relative offset.
+		 * @details The probe for "CameraView consumes the absolute position and subtracts
+		 * the camera itself". Entering (0, 0, 500) parks the cloud 500 units in front of
+		 * the camera wherever the camera is; entering (0, 0, 0) puts it on the eye.
+		 */
+		CameraRelativeOffset,
+		/** Probe: no subtraction at all, i.e. the absolute position goes straight in. */
+		NoCameraSubtract,
+		/** Probe: the subtraction points the other way (camera - position). */
+		CameraMinusWorld,
+		/**
+		 * @brief Probe: keep the subtraction but drop the CameraView rotation.
+		 * @details The camera relative position is projected as if it were already view
+		 * space, so the rotation is the only thing removed from the shipping expression.
+		 * The reading is what a rotation can and cannot cause: a cloud that stops
+		 * swinging with the camera has a rotation problem, one that keeps swinging (or
+		 * collapses to a point / leaves the screen, because the position is no longer in
+		 * the space CameraProj expects) does not.
+		 */
+		NoViewRotation,
+		/**
+		 * @brief Probe: apply the CameraView rotation a second time.
+		 * @details The other half of the same question the mode above asks. If the
+		 * shipping expression is already short one transform the frame looks wrong with
+		 * one rotation and right with two. Both variants are deliberately crude: a
+		 * matrix that carries a translation is NOT undone by applying it twice, so this
+		 * is a yes/no, not a correction.
+		 */
+		ViewTwice,
+		/**
+		 * @brief Probe: apply CameraViewInverse (register b12, c28) before the shipping chain.
+		 * @details The "the missing step is an unproject" candidate, made executable rather
+		 * than argued: whatever CameraViewInverse does to the position is visible in the
+		 * same frame, next to the shipping draw, at the same viewpoint.
+		 */
+		InverseViewFirst,
+		/**
+		 * @brief Probe: keep the camera facing quad but shrink it to a dot per particle.
+		 * @details Answers "is the visible mass where the particle centres are?". The quad
+		 * is kept (a zero sized triangle rasterises nothing at all, which would show empty
+		 * sky instead of the centres) and only its extent is reduced, so the cloud becomes
+		 * a sparse set of dots at the exact projected positions. A cloud whose centre of
+		 * mass is NOT the dots' position is displaced by its sprite extent, not by its
+		 * projection.
+		 */
+		NoBillboard,
+		/**
+		 * @brief Probe: expand the quad along the world axes instead of the view axes.
+		 * @details The sprite stops facing the camera and its corners are displaced before
+		 * the camera transform. Same question as the mode above, asked from the other side:
+		 * if the offsets that make up the sprite's size are what moves the cloud, this
+		 * changes the result; if the cloud only ever moves with the camera, they are not.
+		 */
+		WorldAxisBillboard,
+		/**
+		 * @brief Probe: pin every particle of the emitter onto the emission source itself.
+		 * @details Uses emitter.position (the same absolute world point EmitCS.hlsl
+		 * spawns from, re-published before every draw), so the whole cloud is asked to
+		 * draw at one known world point. If that point does not land on the emitter in
+		 * the world, the projection is wrong for a position that cannot itself be wrong.
+		 */
+		EmitterCentre
+	};
+
+	/**
+	 * @brief Which camera position RenderVS.hlsl subtracts from a particle's absolute world
+	 *        position: the shipping source plus the two candidates it replaced.
+	 * @details TEMPORARY PROBE (docs/particle-emission-pool.md section 17). Section 28 chose
+	 * Util::GetEyePosition() over Globals::game::frameBufferCached.GetCameraPosAdjust() because
+	 * the per frame cache is filled by the Map/Unmap hook and can still hold whichever pass
+	 * uploaded the engine's per frame buffer last. Both are per frame values derived from the
+	 * camera, and a cloud displaced by their difference moves with the camera while the terrain
+	 * (which uses register b12) does not - which is the reported symptom. Selecting the source
+	 * per frame turns "which of these three is the right one" into a side by side comparison
+	 * in one session instead of three rebuilds.
+	 */
+	enum class CameraOriginSource
+	{
+		/** Util::GetEyePosition(): shadowState->posAdjust.getEye(), the shipping source. */
+		Eye,
+		/**
+		 * @brief Globals::game::frameBufferCached.GetCameraPosAdjust(): the CPU snapshot of the
+		 *        engine's per frame block, i.e. the register(b12) CameraPosAdjust the engine's
+		 *        own passes read.
+		 * @details The value section 27 shipped first and section 28 replaced. Because it is
+		 * read straight out of the cache this costs nothing per frame - unlike the true
+		 * register(b12) readback in the log line, which stalls the pipeline and therefore only
+		 * runs on diagnostic frames.
+		 */
+		EngineFrameBuffer,
+		/**
+		 * @brief RE::Main::WorldRootCamera()->world.translate: the camera object's own
+		 *        translation column, independent of both constant buffers.
+		 * @details The third opinion in the DIAG line, and the one source that cannot be a
+		 * buffer snapshot of any kind.
+		 */
+		CameraObject
+	};
 
 	/** @brief CPU side view of one INI emitter. */
 	struct EmitterDefinition
 	{
 		std::string name;
+		/**
+		 * @brief File name of the INI this definition was parsed from.
+		 * @details Shown in the settings panel so several emitters can be told apart
+		 * when they all carry the same [Emitter] Name, which the shipped default.ini
+		 * does. Empty for a definition that was not loaded from a file.
+		 */
+		std::string fileName;
+		/** @brief How the sprites composite; see BlendMode. */
+		BlendMode blendMode = BlendMode::Additive;
+		/** @brief Whether scene geometry hides this emitter's particles; see DepthTest. */
+		DepthTest depthTest = DepthTest::Inherit;
 		/** DDS path relative to the game Data folder, empty when the emitter has none. */
 		std::string texturePath;
 		uint32_t maxParticles = 4096;
@@ -238,8 +463,48 @@ public:
 	float burstTimer = 0.0f;
 	/** @brief Bursts fired so far, checked against burstCycles. */
 	int32_t burstsFired = 0;
+	/**
+	 * @brief Bursts an external trigger has asked this emitter for, not served yet.
+	 * @details The event driven half of burst mode (docs/particle-emission-pool.md
+	 * section 7.4). Runtime state, never read from INI: TriggerBurstByName() and its
+	 * siblings increment it, and Draw() turns it into spawns and clears it. It is a
+	 * count rather than a flag so three swings in one frame still produce three bursts,
+	 * and it is deliberately NOT gated by burstCycles: an event driven burst must not be
+	 * held back by the automatic schedule's counter.
+	 */
+	uint32_t pendingManualBursts = 0;
 	/** @brief False until the first frame has recorded a previous world origin. */
 	bool emitterInitialized = false;
+	/** @brief Particles this emitter spawned on the last simulated frame. Panel only. */
+	uint32_t lastSpawnCount = 0;
+	/**
+	 * @brief Live particles in this emitter's pool range, read back from the GPU.
+	 * @details quota - deadCount[i], i.e. the exact freelist occupancy rather than an
+	 * estimate. Only refreshed while the settings panel is open, because it costs a
+	 * staging readback; see GPUParticles::deadCountStaging.
+	 */
+	uint32_t lastAliveCount = 0;
+	/**
+	 * @brief Position of a representative live particle, read back from the GPU. Panel only.
+	 * @details The one number the panel could not show before: the render side has been
+	 * verified end to end, so a cloud that still moves with the camera had to be either the
+	 * particle buffer's contents or the projection, and this is the buffer's side of that
+	 * comparison (docs/particle-emission-pool.md section 17). Absolute world space, exactly
+	 * as SimulateCS.hlsl left it, so it can be put next to ResolveWorldOrigin() directly.
+	 * Filled by Draw() while the settings panel is open; probeParticleValid says whether a
+	 * live slot was found at all, because an emitter with nothing alive has no position to
+	 * report and a stale one would read as a real number.
+	 */
+	float3 probeParticlePosition = float3(0.0f, 0.0f, 0.0f);
+	/** @brief False when the last readback found no live slot in the probe window. */
+	bool probeParticleValid = false;
+	/**
+	 * @brief Live slots the last readback saw in the probe window described by kProbeSlots.
+	 * @details The window only covers the newest slots of the emitter's range, so this is not
+	 * the emitter's live count (lastAliveCount is); it is here so "the window was empty" and
+	 * "the emitter is empty" can be told apart.
+	 */
+	uint32_t probeAliveInWindow = 0;
 	/**
 	 * @brief First pool slot this emitter owns, i.e. the prefix sum of the quotas of
 	 *        every earlier emitter (docs/particle-emission-pool.md section 10, step 3).
@@ -274,6 +539,31 @@ public:
 		bool FrustumCulling = true;
 		/** Global size multiplier applied on top of the emitter size curve. */
 		float Scale = 1.0f;
+		/**
+		 * @brief Master switch for depth occlusion: do scene objects hide particles?
+		 * @details The default every emitter without an explicit [Emitter] DepthTest follows,
+		 * so one toggle answers "do I want this at all" without editing content. The work is
+		 * done by the hardware depth test against the main depth buffer, which clips a
+		 * particle per pixel against whatever geometry covers it (docs/particle-emission-pool.md
+		 * section 16.3). Turning it off restores the pre occlusion look, where particles are
+		 * always drawn over the scene.
+		 */
+		bool DepthOcclusion = true;
+		/**
+		 * @brief Which comparison the occlusion depth state uses; see DepthFunc.
+		 * @details TEMPORARY PROBE (docs/particle-emission-pool.md section 16.4). Stored as the
+		 * underlying int rather than as DepthFunc so the settings file stays a plain JSON
+		 * scalar, the same idiom Upscaling::Settings::upscaleMethod uses.
+		 */
+		int DepthFuncMode = static_cast<int>(DepthFunc::LessEqual);
+		/**
+		 * @brief Which UV the soft particle fade samples the scene depth with.
+		 * @details TEMPORARY PROBE (docs/particle-emission-pool.md section 16.4): PositionCS is
+		 * the derived path and the default, ViewToUV is the vertex shader chain that shipped
+		 * wrong. Kept side by side so one game session can compare them, then the loser is
+		 * deleted. Also an int, for the same settings file reason as DepthFuncMode.
+		 */
+		int SoftParticleUVPath = static_cast<int>(SoftParticleUV::PositionCS);
 		/** Move the emission origin with the player so a fresh install is visible. */
 		bool FollowPlayer = true;
 		/**
@@ -295,6 +585,37 @@ public:
 		 * to it, which makes this the knob to raise when an emitter looks truncated.
 		 */
 		uint32_t ParticleCapacity = kDefaultParticleCapacity;
+		/**
+		 * @brief Which projection RenderVS.hlsl uses for this draw; see DebugProjectionMode.
+		 * @details TEMPORARY PROBE (docs/particle-emission-pool.md section 17). Off is the
+		 * shipping path, so a settings file that has never seen this key behaves exactly as
+		 * before. Stored as the underlying int for the same settings-file reason
+		 * DepthFuncMode and SoftParticleUVPath are.
+		 */
+		int ProjectionProbe = static_cast<int>(DebugProjectionMode::Off);
+		/**
+		 * @brief Which camera position RenderVS.hlsl subtracts this frame; see
+		 *        CameraOriginSource.
+		 * @details TEMPORARY PROBE (docs/particle-emission-pool.md section 17). Eye is the
+		 * shipping source, so a settings file that has never seen this key behaves exactly
+		 * as before. Unlike the projection mode above this one is consumed by Draw() on the
+		 * CPU: it decides which value goes into PerFrameData::cameraPosAdjust, so the whole
+		 * draw (vertex shader, and the CPU side prediction that mirrors it) follows it. Named
+		 * ...Probe rather than after the enum because a member of that name would hide the
+		 * enum inside this class scope.
+		 */
+		int CameraOriginProbe = static_cast<int>(CameraOriginSource::Eye);
+		/**
+		 * @brief Position the two injection modes of DebugProjectionMode project instead of
+		 *        the particle's own.
+		 * @details Three floats rather than one float3 so the settings file keeps holding
+		 * nothing but JSON scalars, the same rule the rest of this struct follows. The
+		 * panel's preset buttons fill it from the camera, the player or the last GPU
+		 * readback, which are the three values worth comparing against.
+		 */
+		float InjectX = 0.0f;
+		float InjectY = 0.0f;
+		float InjectZ = 0.0f;
 	};
 
 	Settings settings;
@@ -332,6 +653,23 @@ public:
 	/** @brief Reloads every emitter INI from disk, replacing the current list. */
 	void LoadEmitters();
 
+	/**
+	 * @brief Asks the named emitter for one burst, served on the next frame.
+	 * @details The event driven half of burst mode (docs/particle-emission-pool.md
+	 * section 7.4): a swing, a cast or a footfall calls one of these instead of waiting
+	 * out [Burst] Interval, and the emitter answers on the next Draw() through the same
+	 * path an automatic burst takes. Matched against [Emitter] Name, not the file name.
+	 *
+	 * @note CPU side only, and game thread only: it writes the emitter list that Draw()
+	 *       also walks. Nothing here touches the D3D state.
+	 * @return Number of emitters the request was recorded on, 0 when nothing matched.
+	 */
+	uint32_t TriggerBurstByName(const std::string& a_name);
+	/** @brief Asks the emitter at a_index in load order for one burst; see the above. */
+	uint32_t TriggerBurstByIndex(size_t a_index);
+	/** @brief Asks every loaded emitter for one burst; see TriggerBurstByName(). */
+	uint32_t TriggerAllBursts();
+
 private:
 	/** @brief Recreates the structured buffer holding all particle state. */
 	void CreateParticleBuffer();
@@ -352,6 +690,10 @@ private:
 	 * (player->GetPosition()) while FollowPlayer is on. Draw() needs the same value
 	 * in order to keep EmitterDefinition::previousWorldPosition in step with what it
 	 * uploads, so both callers share this instead of duplicating the follow logic.
+	 *
+	 * A third branch short circuits both of those: while the panel's source override is
+	 * on (GPUParticles::sourceOverride) the origin is the probe triplet as is, which is
+	 * the channel the three preset buttons write (section 17.9).
 	 */
 	float3 ResolveWorldOrigin(const EmitterDefinition& a_definition) const;
 	/**
@@ -362,13 +704,30 @@ private:
 	 */
 	EmitterData BuildEmitterData(const EmitterDefinition& a_definition, const float3& a_worldOrigin, uint32_t a_emitterIndex, uint32_t a_slotBase, uint32_t a_spawnCount) const;
 	/**
-	 * @brief Number of particles this frame should emit for one emitter.
-	 * @details Time mode only for now: spawnRate * deltaTime, capped by the
-	 * definition's maxSpawnPerFrame and by the emitter's quota. The remainder
-	 * accumulator plus the distance and burst modes are step 2 of
-	 * docs/particle-emission-pool.md section 10.
+	 * @brief Particles the rate modes (rate over time, rate over distance) owe this frame.
+	 * @details Step 2 of docs/particle-emission-pool.md section 10, i.e. the accumulator
+	 * of section 5.1: both rates add into one persistent remainder on the definition,
+	 * the integer part is what gets emitted and the fraction carries over to the next
+	 * frame - which is what lets a rate below one particle per frame still emit instead
+	 * of rounding away to nothing every frame. The per frame cap clips the integer part
+	 * only (section 5.4).
+	 *
+	 * @param a_definition     Emitter state, updated in place.
+	 * @param a_deltaTime      Seconds since the previous frame.
+	 * @param a_travelDistance World units the emission origin moved since the previous
+	 *                         frame: the distance mode's input.
+	 * @param a_totalSlots     The emitter's quota, the hard ceiling on what it may spawn.
 	 */
-	uint32_t ComputeSpawnCount(const EmitterDefinition& a_definition, float a_deltaTime, uint32_t a_totalSlots) const;
+	uint32_t ComputeSpawnCount(EmitterDefinition& a_definition, float a_deltaTime, float a_travelDistance, uint32_t a_totalSlots) const;
+	/**
+	 * @brief Particles a burst owes this frame, 0 when no burst is due.
+	 * @details Step 2 of docs/particle-emission-pool.md section 10, burst mode (section
+	 * 7.2). A burst is a discrete event - a muzzle flash, an eruption, a footfall - so
+	 * the result is deliberately NOT subject to maxSpawnPerFrame, which exists to tame
+	 * the continuous rates; the caller clamps the frame's total to the emitter's quota,
+	 * which is the real ceiling.
+	 */
+	uint32_t UpdateBurst(EmitterDefinition& a_definition, float a_deltaTime) const;
 	/**
 	 * @brief Slot count of the pool the loaded emitters occupy.
 	 * @details Step 3 of docs/particle-emission-pool.md section 10: the sum of every
@@ -379,6 +738,14 @@ private:
 	 * run, so CreateParticleBuffer() still sizes the buffers from it.
 	 */
 	uint32_t ComputeTotalSlots() const;
+	/**
+	 * @brief (Re)builds occludeDepthStates for the current Settings::DepthFuncMode.
+	 * @details Lazy, the same way Draw() compiles its shaders lazily: SetupResources() builds
+	 * them for the initial value and Draw() calls this again when the panel's comparison probe
+	 * moved. A no op when they already match, so the per frame path is one integer compare.
+	 */
+	void EnsureDepthStates();
+
 	/** @brief Loads the DDS declared by the emitter that is currently simulated. */
 	void LoadEmitterTexture();
 
@@ -432,19 +799,133 @@ private:
 	 * a readback stalls the pipeline for the rest of that frame.
 	 */
 	eastl::unique_ptr<Buffer> countStagingBuffer;
+	/**
+	 * @brief Staging mirror of deadCountBuffer, i.e. one live count per emitter.
+	 * @details Filled while the settings panel is open, and only then: the panel shows
+	 * how many particles each emitter actually keeps alive, which is the number that
+	 * makes pool starvation visible (docs/particle-emission-pool.md section 14.5). It is
+	 * also why the model is not forbidden here - reading the freelist occupancy is the
+	 * cheapest possible readback (4 bytes per emitter) compared to walking the particle
+	 * buffer. The panel is a menu, so the stall lands where it cannot be felt.
+	 */
+	eastl::unique_ptr<Buffer> deadCountStaging;
+	/**
+	 * @brief Emitter count deadCountStaging was built for.
+	 * @details The staging buffer has to mirror deadCountBuffer, which is sized by the
+	 * emitter count, so it is recreated when that count changes and never per frame
+	 * (see the Reset() note about per frame resource creation).
+	 */
+	uint32_t deadCountStagingCapacity = 0;
+	/**
+	 * @brief Staging mirror the ParticlePos readout reads an emitter's newest slots through.
+	 * @details kProbeSlots structured slots, mirrored by CopySubresourceRegion out of the
+	 * middle of the particle buffer: the region [slotBase + quota - kProbeSlots, slotBase +
+	 * quota) is where the emitter's freshest particles are (EmitCS.hlsl pops the freelist from
+	 * the top), so the readout reports a particle that is actually part of the visible cloud
+	 * instead of an empty slot. Created with the pool rather than per frame for the reason
+	 * Reset() gives - a frame never allocates a resource - and only filled while the settings
+	 * panel is open, because Map stalls the pipeline.
+	 */
+	eastl::unique_ptr<Buffer> particleProbeStaging;
 	eastl::unique_ptr<ConstantBuffer> emitterCB;
 	eastl::unique_ptr<ConstantBuffer> perFrameCB;
 	winrt::com_ptr<ID3D11BlendState> additiveBlendState;
+	/**
+	 * @brief ONE / INV_SRC_ALPHA, the blend half of GPUParticles::BlendMode::Premultiplied
+	 *        (the shader half of it is renderPSPremultiplied).
+	 */
+	winrt::com_ptr<ID3D11BlendState> premultipliedBlendState;
+	/**
+	 * @brief Depth states the occlusion pass picks between, indexed by Settings::DepthFuncMode.
+	 * @details Both are always built together, so the per frame cost is one pointer swap
+	 * instead of a device call inside the draw loop; depthStateFunc records which comparison
+	 * they were built with so a settings change knows to rebuild them (EnsureDepthStates).
+	 * DepthWriteMask is ZERO and the stencil is untouched: this pass is tested against the
+	 * scene's depth, it must not add to it, or every effect drawn after this one - and every
+	 * other particle - would be measured against a depth no geometry produced.
+	 */
+	winrt::com_ptr<ID3D11DepthStencilState> occludeDepthStates[2];
+	/**
+	 * @brief The state an emitter that is NOT occluded gets while the depth view is bound.
+	 * @details Not a nicety: a null depth stencil state means the D3D11 *default* state, which
+	 * has depth testing enabled and DepthWriteMask ALL. With the main depth stencil view bound
+	 * that would hide every [Emitter] DepthTest = Off emitter behind geometry anyway, and it
+	 * would write particle depths into the scene's buffer for the effects drawn after this
+	 * pass to compare against. So the opt out path needs its own explicit "no test, no write"
+	 * state; a null *view* is the only case where the null state is equivalent.
+	 */
+	winrt::com_ptr<ID3D11DepthStencilState> noDepthTestState;
+	/** @brief Settings::DepthFuncMode value occludeDepthStates was built with, -1 before that. */
+	int depthStateFunc = -1;
+	/**
+	 * @brief Set by Draw() once it has reported whether the occlusion pass can run.
+	 * @details One line per session rather than per frame: it names the main depth stencil
+	 * view, whether the two depth states exist, the comparison and soft particle UV path in
+	 * use, and - the one that is not obvious from the outside - whether the deferred chain's
+	 * depth SRV and that stencil view are two views of the same texture, in which case D3D11
+	 * unbinds the SRV while the draw has the view bound and the soft particle fade reads a
+	 * null slot for that frame (see the note in Draw()).
+	 */
+	bool depthDiagnosticsLogged = false;
+	/**
+	 * @brief Value Draw() writes into the per frame block's spare dword for RenderPS.hlsl.
+	 * @details Bit 0 asks the pixel shader to sample the scene depth with the rasterizer's own
+	 * positionCS instead of the vertex shader's screenUV (Settings::SoftParticleUVPath). It
+	 * rides in PerFrameData::padding0, a word the simulation never reads, rather than as a new
+	 * field: the block is mirrored by four shaders, and growing it for a probe that is going
+	 * away would make every one of them part of the change.
+	 */
+	static constexpr uint32_t kPerFrameFlagSoftUVPositionCS = 1u;
+	/**
+	 * @brief Bit position of the projection probe inside PerFrameData::padding0.
+	 * @details Bits 1-4 of the same spare dword, next to the soft particle UV flag above: the
+	 * value is Settings::ProjectionProbe, i.e. a DebugProjectionMode, and RenderVS.hlsl reads
+	 * it as `(GPUParticles_Flags >> shift) & mask`. It rides in that dword because that is the
+	 * word the two other shaders already treat as free - the block is mirrored by four shaders,
+	 * and a probe that is going away should not grow it. An out of range value is clamped on
+	 * the CPU side, so a hand edited settings file cannot select a mode without a branch.
+	 */
+	static constexpr uint32_t kPerFrameFlagProjectionShift = 1u;
+	/**
+	 * @brief Number of bits kPerFrameFlagProjectionShift reserves; see DebugProjectionMode.
+	 * @details 4 bits (0-15) for the eleven modes the enum now carries, and no more: the dword
+	 * is shared with bit 0 and the two compute shaders declare it, so the width is bounded by
+	 * the room left, not by the enum.
+	 */
+	static constexpr uint32_t kPerFrameFlagProjectionMask = 0xFu;
+	/**
+	 * @brief Slots the ParticlePos readback copies per emitter, i.e. the width of its window.
+	 * @details 32 slots * 48 bytes = 1536 bytes per emitter, copied into a staging mirror that
+	 * is created once with the pool (see CreateParticleBuffer) instead of walking all of it.
+	 * The window sits at the END of the emitter's range on purpose: EmitCS.hlsl pops the
+	 * freelist from the top, so slotBase + quota - 1 is the slot the emitter is currently
+	 * filling and local slot 0 is the one that has been free longest. A window at the start of
+	 * the range would be empty exactly when the emitter is busy.
+	 */
+	static constexpr uint32_t kProbeSlots = 32;
 	winrt::com_ptr<ID3D11VertexShader> renderVS;
 	/** @brief RenderVS.hlsl compiled with GPUPARTICLES_VISIBLE_LIST, draws the compact list. */
 	winrt::com_ptr<ID3D11VertexShader> renderVSCulled;
 	winrt::com_ptr<ID3D11PixelShader> renderPS;
+	/**
+	 * @brief RenderPS.hlsl compiled with GPUPARTICLES_PREMULTIPLIED, one file so the two
+	 *        sprite paths cannot drift apart.
+	 */
+	winrt::com_ptr<ID3D11PixelShader> renderPSPremultiplied;
 	winrt::com_ptr<ID3D11ComputeShader> simulateCS;
 	/** @brief EmitCS.hlsl, refills the slots the simulation retired this frame. */
 	winrt::com_ptr<ID3D11ComputeShader> emitCS;
 	winrt::com_ptr<ID3D11ComputeShader> cullCS;
 	eastl::vector<EmitterDefinition> emitters;
 	uint32_t frameIndex = 0;
+	/**
+	 * @brief Camera position Draw() uploaded this frame (PerFrameData::cameraPosAdjust).
+	 * @details Kept so the settings panel can show the exact value the draw used instead of
+	 * querying the camera again while it renders: DrawSettings() runs after Draw() for the
+	 * same frame, and a second query could differ from what the vertex shader actually saw -
+	 * which is precisely the class of mistake the readout exists to catch.
+	 */
+	float3 lastCameraPos = float3(0.0f, 0.0f, 0.0f);
 	/**
 	 * @brief Slot count the particle and visible list buffers were last created with.
 	 * @details Settings::ParticleCapacity can change at any time (the settings slider, a hand
@@ -470,6 +951,31 @@ private:
 	 * That one frame delay is irrelevant for a readout.
 	 */
 	bool countReadbackRequested = false;
+	/**
+	 * @brief Set by DrawSettings while the "measure on screen" box is ticked.
+	 * @details Guards the pixel diff probe (docs/particle-emission-pool.md section 17, probe I5),
+	 * which resolves the main render target and copies it into a full screen staging texture -
+	 * twice, once either side of the draw - so it is the one probe that can visibly hitch. It
+	 * therefore runs on demand rather than whenever the diagnostics are on, and it is deliberately
+	 * not serialized: a measurement is a session thing, not a setting.
+	 */
+	bool screenMeasureRequested = false;
+	/**
+	 * @brief Set by the panel's source preset buttons, read by ResolveWorldOrigin().
+	 * @details While it is on the emission origin IS Settings::InjectX/Y/Z, verbatim and in
+	 * absolute world space: neither the INI Shape/Position, nor FollowPlayer, nor the Follow
+	 * offset takes part. That is the whole point - before this switch the three preset
+	 * buttons only ever moved the projection probe's input, so pressing "= Player" on a
+	 * source that already sat at the player changed nothing anywhere, and the panel's own
+	 * "World source" line was the proof that they had not moved the source
+	 * (docs/particle-emission-pool.md section 17.9).
+	 *
+	 * Every emitter resolves to the same point while it is on, which is what makes the
+	 * readout unambiguous, and it deliberately does NOT live in Settings: a diagnostic must
+	 * not be able to persist into a hand edited settings file and pin a shipping install's
+	 * emitters to one stale world position. Same discipline as screenMeasureRequested above.
+	 */
+	bool sourceOverride = false;
 	/**
 	 * @brief In-progress value of the capacity slider.
 	 * @details Settings::ParticleCapacity is only written once the edit settles, because the

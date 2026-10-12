@@ -49,6 +49,14 @@ echo RENDER_VS_CULLED_EXIT=%ERRORLEVEL% >> "%LOG%"
 "%FXC%" /nologo /T ps_5_0 /E main /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_ps.bin" "features\GPUParticles\Shaders\GPUParticles\RenderPS.hlsl" >> "%LOG%" 2>&1
 echo RENDER_PS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
+rem Same file again with the premultiplied sprite output the Draw() loop selects for
+rem emitters whose INI asks for BlendMode = Premultiplied. A define variant rather than a
+rem new file, so the packaged shader set is unchanged and no feature ini bump is due -
+rem but it still has to be covered here, because a typo inside that #ifdef would only
+rem ever show up in game.
+"%FXC%" /nologo /T ps_5_0 /E main /D GPUPARTICLES_PREMULTIPLIED=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_ps_premult.bin" "features\GPUParticles\Shaders\GPUParticles\RenderPS.hlsl" >> "%LOG%" 2>&1
+echo RENDER_PS_PREMULTIPLIED_EXIT=%ERRORLEVEL% >> "%LOG%"
+
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SimulateCS.hlsl" >> "%LOG%" 2>&1
 echo SIMULATE_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 

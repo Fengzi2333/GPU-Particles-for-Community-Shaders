@@ -1,3 +1,5 @@
+你是在给游戏写mod，不是在实验室里搓代码玩，设计的时候要从游戏的角度考虑，不要面向结果编程！！
+
 If the target is not found after reading a file once, NEVER read it again. Immediately stop and use search tools or ask the user for clarification. 
 如果读取一次未找到目标，严禁重复读取，立即使用搜索工具或向用户提问。
 

@@ -1,0 +1,184 @@
+# 部署与打包问题（Deployment & Packaging）
+
+> 📚 [文档中心](../README.md) > [issues/](./README.md) > 本文
+>
+> 汇总「部署 / 打包 / MO2 / USVFS / 构建环境」类问题：CS feature 的正确分发形态、
+> 只挂 DLL 的坑、`extern` 只读约定、USVFS 下目录枚举失效。
+> 原出处：`PLAN.md` §12、§13、§14.1–§14.8（本次整理**原样搬移**，仅调整标题层级）。
+> 相关设计：[MVP 蓝图 §10.8 / §10.9](../design/mvp-blueprint.md) · [环境与依赖](../reference/environment.md)
+
+---
+
+## 12. 游戏内验证：shader 编译失败的根因与修复（2026-09-28）
+
+**现象**（`CommunityShaders.log`）：CS `v1-9-0-0` 正常加载、hook 全部装上，但
+**所有 feature 都 `failed to load, feature disabled`**（含 `GPUParticles.ini`），
+并报 `Data\Shaders\RunGrass.hlsl` / `Utility.hlsl` / `DeferredCompositeCS.hlsl` /
+`Menu\BackgroundBlurHorizontal.hlsl` **does not exist**。
+
+**根因**：不是 GPUParticles 的 shader 写错，而是**游戏里只挂了 DLL、没挂 CS 数据包**。
+`Feature::Load()`（`src/Feature.cpp:61`）读的是 `Data\Shaders\Features\<ShortName>.ini`，
+找不到即禁用；而 `RunGrass.hlsl` 等全是 CS `package/Shaders/` 提供的核心 shader。
+MO2 活动 profile **`mod test`** 的 `modlist.txt`：
+```
+318:+CommunityShaderTest                          ← 唯一启用：只含 SKSE\Plugins\CommunityShaders.dll
+1029:-CommunityShaders_AIO                        ← 禁用：本应提供全套 Shaders\
+1030:-community shader aio jiaye                  ← 禁用
+331:-社区着色器嘉嘉分支-CommunityShaders_AIO 11.17  ← 禁用
+```
+→ `Data\Shaders\` 实际为空，于是所有 feature 被禁用 + 核心 shader 缺失。
+
+**修复**：用 fork 构建出的 AIO 树（`CommunityShaders\build\ALL\aio\`，`AIO_BUILD_EXIT=0`）
+覆盖**已启用**的 `CommunityShaderTest`（356 文件 / 272.9 MB），补齐
+`Shaders\Features\GPUParticles.ini`、`Shaders\GPUParticles\*.hlsl`、
+`Shaders\RunGrass.hlsl` 等核心 shader、`SKSE\Plugins\GPUParticles\Emitters\default.ini`、
+新 `CommunityShaders.dll`（21.3 MB）。
+
+**验证进展**（重启游戏，MO2 profile `mod test`）：
+
+- [x] 日志出现 `GPUParticles.ini 1-0-0 successfully loaded`（2026-09-28 用户确认）—— 说明 shader / ini 编译与 feature 加载路径已通，§14.1 的「核心 shader does not exist」已修复。
+- [ ] 日志出现 `[GPU Particles] Loaded 1 emitter(s)`（emitter 解析 / `DataLoaded()` 计数）—— **曾经恒为 0**：USVFS（MO2）下用了非抛出枚举，已修（**§14.8**）；需用**重打后的 addon 包**复验
+- [ ] 菜单出现「GPU Particles」
+- [ ] 粒子可见、改 ini 生效
+
+---
+
+## 13. 打包形态改为「CS 增量 addon」（方向 A，2026-09-28）
+
+**背景**：§12 的修复是用**完整 CS AIO** 覆盖了 MO2 mod `CommunityShaderTest`，
+这不是期望的分发形态。目标改为：GPUParticles 做成 **CS 的增量 addon**，
+不携带 CS 其余内容。
+
+**代码事实（决定 addon 边界）**：
+- GPUParticles 是**编译进 `CommunityShaders.dll` 的 feature**（`Feature.cpp:268`
+  硬编码注册、`Globals.h:43` 前向声明），CS **没有**外部 feature 加载器
+  （`RegisterAllFeatures` / `ADD_FEATURE` 均不存在）。
+- 因此 addon 的本质 = **换一个含 GPUParticles 的 DLL** + 追加 GPUParticles 数据。
+- `GPUParticles.hlsli` → `#include "Common/Random.hlsli"`、
+  `RenderVS.hlsl` → `#include "Common/FrameBuffer.hlsli"`，这两个是 **CS 核心 include**，
+  由基础 CS 提供，addon **不含**。
+
+**Addon 内容（仅 7 个文件）**：
+```
+SKSE\Plugins\CommunityShaders.dll                                  ← 覆盖基础 CS 的 DLL
+SKSE\Plugins\GPUParticles\Emitters\default.ini
+Shaders\Features\GPUParticles.ini
+Shaders\GPUParticles\{GPUParticles.hlsli, RenderVS.hlsl, RenderPS.hlsl, SimulateCS.hlsl}
+```
+
+**构建脚本**：`tools\cs-build-gpuparticles-addon.bat`
+（从 `build\ALL\aio\` 挑出上述文件 → `build\ALL\gpuparticles-addon\`）。
+
+**MO2 部署（profile `mod test`，基础用官方版）**：
+- `+CommunityShaders_AIO`（官方，提供核心 shader / 39 个 feature ini / settings / themes）
+- `+GPUParticles-Addon`（新 mod，`C:\Mod Organizer 2\mods\GPUParticles-Addon`）
+- `-CommunityShaderTest`（已无必要）
+- `-community shader aio jiaye`（暂不兼容 jiaye，用户指示）
+
+> 该组合下全局只有一个 DLL 提供者、一份 GPUParticles 文件，无优先级冲突。
+
+---
+
+## 14. 问题总账（以下 §14.x 原属 `PLAN.md` §14）
+
+> 把散落在各节的坑汇总成「现象 → 根因 → 处置」，避免重复踩。本册收录 §14.1–§14.8；
+> §14.9 / §14.9.1（全黑）见 [deferred-state-backup.md](./deferred-state-backup.md)。
+
+### 14.1 游戏内：所有 feature 被禁用 + 核心 shader 报 `does not exist`
+
+- **现象**：`CommunityShaders.log` 里 CS `v1-9-0-0` 正常加载、hook 全部装上，
+  但**所有 feature 都 `failed to load, feature disabled`**（含 `GPUParticles.ini`），
+  并报 `Data\Shaders\RunGrass.hlsl`、`Utility.hlsl`、`DeferredCompositeCS.hlsl`、
+  `Menu\BackgroundBlurHorizontal.hlsl` **does not exist**。
+- **根因**：**只挂了 DLL、没挂 CS 数据包**。
+  `Feature::Load()`（`src/Feature.cpp`）读的是 `Data\Shaders\Features\<ShortName>.ini`，
+  找不到即禁用；而 `RunGrass.hlsl` 等是 CS `package/Shaders/` 提供的**核心 shader**，
+  不在本 feature 的 `features/` 目录里，自然也不会随 DLL 一起出现。
+- **处置**：见 §12（当时用完整 AIO 补齐）；形态问题见 §13。
+- **教训**：**CS feature 不能「只发 DLL」**。运行期需要的三样东西缺一不可 ——
+  ① 含该 feature 的 `CommunityShaders.dll`；② 该 feature 自己的数据
+  （`Shaders\Features\<ShortName>.ini` + 该 feature 的 shader + 内容 ini）；
+  ③ **基础 CS** 提供的核心 shader 与公共 include（`Common\*.hlsli` 等）。
+
+### 14.2 「能不能像 SKSE 插件那样做成独立 feature DLL？」
+
+- **结论：不能。** GPUParticles 是**编译进 `CommunityShaders.dll` 的 feature**：
+  - `src/Feature.cpp` 的 `GetFeatureList()` 里**硬编码**注册（`globals::features::gpuParticles`，`Feature.cpp:268`）；
+  - `src/Globals.h` 前向声明（`Globals.h:43`）+ `Globals.cpp` 实例定义；
+  - CS **不存在**外部 feature 加载器（没有 `RegisterAllFeatures` / `ADD_FEATURE` 之类的导出接口）。
+- **推论（本项目的固有约束）**：任何新 feature 的「插件化」只能是
+  **换掉 `CommunityShaders.dll`**，即「上游 CS 源码 + 本 feature」的重编译产物。
+  因此 §13 的方向 A 定义为「换 DLL + 追加该 feature 的数据」，而非「独立 DLL」。
+
+### 14.3 用「完整 CS AIO」覆盖是错的形态，应为「增量 addon」
+
+- **问题**：§12 的修复把 fork 打出的 **356 文件 / 272.9 MB 完整 AIO 树**整个覆盖进了一个
+  MO2 mod，等于**把整个 CS 又发行了一遍**，不是期望的分发形态。
+- **处置**：确立 **方向 A —— 增量 addon**：只发 `CommunityShaders.dll`（含 GPUParticles）
+  + GPUParticles 自己的 ini / shader / emitter；其它 feature 与核心 shader 由**基础 CS** 提供。
+  打包脚本 `tools\cs-build-gpuparticles-addon.bat`。详见 §13。
+
+### 14.4 `extern\` 一度被写入 feature 代码与 `build/`（已还原）
+
+- **问题**：把 GPUParticles 代码和 `build/` 写进了 `extern\CommunityShaders`，
+  而它本应是**只读参考**（对照上游 API）。
+- **处置**：已还原 `extern`。约定：`CommunityShaders\`（NewMod 下）= **fork / 唯一构建地**，
+  `extern\` = **只读**（不写、不编译）。见 [environment.md §1.1](../reference/environment.md#11-目录与-extern-只读约定2026-09-28-调整)。
+
+### 14.5 构建环境：submodule / 嵌套 submodule / vcpkg / CMake 版本
+
+- **submodule 拉取失败**：`git submodule update --init` 在本机（git 2.34.1）稳定失败于
+  `could not get a repository handle for submodule 'extern/CommonLibSSE-NG'`。
+  根因：首轮中断在 `.git/modules/<name>` 留下半成品仓库（只有 `objects`/`refs`，
+  缺 `HEAD`/`config`/`index`），而 `.git/config` 已写入注册；清掉残留 + `submodule.*` 段后仍复现。
+  **处置**：改用等价但可用的方式，保持标准 submodule 布局 ——
+  `git clone --separate-git-dir=... ` / `git init --separate-git-dir=...` + 按 SHA fetch。
+- **嵌套 submodule 漏拉**：`extern/CommonLibSSE-NG` 自身还含 `extern/openvr`；
+  单层 `--init` 不会拉它，**链接阶段直接失败**
+  （`openvr_api.lib ... missing and no known rule to make it`）。**处置**：必须 `--recursive`（或手工补齐）。
+- **工具链版本**：CMake 需 ≥ 4.2.0（`cmake_minimum_required`），本机用 `cmake 4.2.3-msvc3`；
+  vcpkg 用 VS 自带的 `VC\vcpkg` 并先 bootstrap 出 `vcpkg.exe`。详见 [MVP 蓝图 §10.9](../design/mvp-blueprint.md)。
+
+### 14.6 构建产物的位置反复
+
+- `Dev-Fast` 预设（`ZIP_TO_DIST=OFF`）会**清空 `dist/`**，把 `ALL` 打出的
+  `dist/GPUParticles-<UTC>.zip` 冲掉；需要时用 `cmake --build --preset=Package`
+  或 `--target Package-GPUParticles` 重新产生。
+- 现在统一规则：**构建只在 `CommunityShaders\` 内进行，产物在 `CommunityShaders\build\<preset>\`**，`extern\` 不编译。见 [environment.md §11](../reference/environment.md#11-环境备注)。
+
+### 14.7 MO2 侧「谁覆盖谁」的认知（**仅供理解，不属于本项目工作范围**）
+
+- 排查 §14.1 时，曾花时间判断 `modlist.txt` 的优先级方向，以及
+  `CommunityShaderTest` / `CommunityShaders_AIO` / `community shader aio jiaye`
+  三者谁覆盖谁 —— 这类问题**一律归用户**（见 [PLAN §15](../PLAN.md#15-工作边界与协作约定用户划定2026-09-28)），本项目不参与判断与调整。
+- 本项目只保证**产物本身**正确、可独立部署、不与他人冲突：
+  - 增量包只含**本 feature 独有**的文件 + 一个 DLL；
+  - **不提供**任何核心 shader / 公共 include（`Common\*.hlsli`），因此不会与基础 CS 打架。
+
+### 14.8 USVFS（MO2）下 emitter 目录扫不到文件 —— 恒报 `Loaded 0 emitter(s)`（已修复，2026-09-28）
+
+- **现象**：MO2（USVFS）下 `Emitters\default.ini` 明明存在，`DataLoaded()` 仍只报
+  `[GPU Particles] Loaded 0 emitter(s)`（即 [MVP 蓝图 §10.8](../design/mvp-blueprint.md) / §12 那两条待验证项的失败形态）。
+- **根因**：`LoadEmitters()` 用的是**非抛出**重载 `std::filesystem::directory_iterator(dir, ec)`。
+  该重载走的是**绕过 USVFS 虚拟化层**的底层枚举 API，MO2 挂载进来的虚拟文件因此**看不见**。
+  CS 自己早就记录过这条约束（`src/CSEditor/LightEditor.cpp:1001-1002`）：
+
+  > *Mirrors LightPlacer's USVFS-safe scanning: relative path (not GetDataPath),
+  > throwing iterator (no error_code), is_directory()/extension() only
+  > (is_regular_file(ec) hits an unhookable API, hiding virtual files).*
+
+  注：`exists(dir, ec)` **不受影响**（`LightEditor` 也用 `ec` 版）；`is_regular_file()`（**不带** `ec`）同样安全
+  —— 只有「枚举」这一步必须用抛出版本。
+- **处置**：改为 `directory_iterator(emitterDirectory)`（抛出重载）+ `try { … } catch (const std::filesystem::filesystem_error& e) { logger::warn("[GPU Particles] Emitter scan error: {}", e.what()); }`，
+  与 CS 内部主流写法一致（`LightEditor` / `FeatureIssues` / `ThemeManager` / `I18n` / `WeatherManager` /
+  `FileSystem.h` 等 **12 处**均为该形态；只有缓存 / RenderDoc / 场景配置等**非虚拟目录**才用 `ec` 版）。
+- **影响面审计**：全库 `directory_iterator` 共 **26 处**，`GPUParticles` 是**唯一**一处
+  「扫游戏 `Data\` 下虚拟目录却用 `ec`」的写法；其余 `ec` 用法都在非虚拟目录，无需改动。
+- **验证**：`tools\cs-build-aio.bat` → `AIO_BUILD_EXIT=0`（DLL `2026-09-28 23:52:27`，21,311,488 B）；
+  `tools\cs-build-gpuparticles-addon.bat` → `GPUPARTICLES_ADDON_DONE`，`build\ALL\gpuparticles-addon\` **7 文件**。
+  实机复验（日志出现 `Loaded 1 emitter(s)`）**已通过**：用户实机日志确认
+  `[GPU Particles] Emitter 'fire_pillar' (4096 particles) loaded` +
+  `Loaded 1 emitter(s) from 'Data\SKSE\Plugins\GPUParticles\Emitters'`，粒子已可见。
+- **教训**：**枚举游戏 `Data\` 下的目录一律用抛出版本 + `try/catch`**；带 `error_code` 的重载在 USVFS 下会
+  **静默漏文件**（不报错、不抛异常，最难排查）。
+

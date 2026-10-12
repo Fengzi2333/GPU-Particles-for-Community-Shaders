@@ -1,883 +1,105 @@
 # 发射子系统与全局粒子池：重构设计（D1 / D2 / D4 / D5 / D6 / D7）
 
-本文是 PLAN.md 的**独立分册**，只覆盖「发射（emission）」与「粒子内存池（pool）」这条线。
-`tech-design.md` 讲的是**整体目标形态**（§5 的分册版），本文讲的是**在这次重构里具体怎么改、按什么顺序改**。
-
-> 与 PLAN.md 的关系与回链：
+> 📌 **本文已按主题拆分**（原文件 130 KB，主体已迁出；下面每个章节只保留同名存根，旧锚点仍可命中）。
 >
-> - 目标形态（模块划分 / 混合模式 / INI 接口）见 `PLAN.md` **§5** 与 `tech-design.md`；
-> - 当前发射器字段现状（`EmitterData` 208 B、`SpawnRate` 未生效）见 PLAN.md **§5.2.1** 与 `tech-design.md` §5.2.1；
-> - 「死列表 / 槽位回收」的原始设想见 PLAN.md **§5.3**；
-> - 视锥剔除（本轮**仍保持注释状态**）见 PLAN.md **§5.8**；
-> - 每帧 `Reset()` 重建资源的性能教训见 PLAN.md **§19**，本文的所有新增 buffer **只允许在 `SetupResources()` / 容量变化时创建一次**。
-
----
+> | 原章节 | 新位置 |
+> |---|---|
+> | 全文导语（本文与 `PLAN.md` / `tech-design.md` 的关系与回链） | [`design/emission-pool.md`](./design/emission-pool.md) 开头 |
+> | §0–§11 设计主体（范围决策 / 现状盘点 / 数据模型 / D4 / D1 / D2·D5·D7 / D6 / 改动清单 / INI / 实施顺序 / 验收） | [`design/emission-pool.md`](./design/emission-pool.md) |
+> | §12–§15 落地记录与踩点（Step 3、多发射器同点、爆发模型、本轮落地） | [`issues/emission-pool.md`](./issues/emission-pool.md) |
+> | §16 深度遮挡 + 软粒子取样修正 | [`issues/soft-particles-depth.md`](./issues/soft-particles-depth.md) |
+> | §17 / §17.9 / §17.11 调试读数与投影探针 | [`issues/debug-probes.md`](./issues/debug-probes.md) |
+> | §17.10 部署路径 | [`reference/deployed-paths.md`](./reference/deployed-paths.md) |
+>
+> 目录地图见 [`README.md`](./README.md)，旧「`particle-emission-pool.md` §N」→ 新路径对照见
+> [`SECTION_INDEX.md`](./SECTION_INDEX.md#emit-n)。
+>
+> 与 `PLAN.md` 的关系（原导语摘要）：目标形态（模块划分 / 混合模式 / INI 接口）见 `PLAN §5` 与
+> [`design/tech-design.md`](./design/tech-design.md)；「死列表 / 槽位回收」的原始设想见 `PLAN §5.3`；
+> 视锥剔除见 [`design/culling-indirect.md`](./design/culling-indirect.md)；每帧 `Reset()` 重建资源的性能教训见
+> [`issues/performance.md`](./issues/performance.md)（本线的所有 buffer **只允许在 `SetupResources()` /
+> 容量变化时创建一次**）。
 
 ## 0. 本轮范围与锁定决策
 
-| 编号 | 主题 | 决策 | 状态 |
-|---|---|---|---|
-| **D1** | 发射模型 | 余数累加器 + 三种模式（Time / Distance / Burst）+ 子帧插值 + `MaxSpawnPerFrame` 上限 | 🟡 部分实现：仅固定速率 Time 模式；余数 / Distance / Burst 见 §10 Step 2 |
-| **D2** | 粒子内存池 | 全局池（`ParticleCapacity`）+ 每发射器配额（`MaxParticles`）+ 预检 / 分配 / 回收 | 🟡 进行中：池与 freelist 已建，配额 / FCFS 分配见 §10 Step 3 |
-| **D4** | 插值空间 | **世界空间**。`EmitterData.position` 改存世界坐标，新增 `prevPosition`；子帧插值在**世界空间**完成，粒子 `position` 全程保持世界坐标，只在**消费端**（`RenderVS` / `CullCS`）减当前相机位置（取自 `PerFrameData::cameraPosAdjust`，见 §4.6；早先的实现写的是 `FrameBuffer::CameraPosAdjust`） | ✅ 已实现 |
-| **D5** | 多发射器 | 前缀和槽位区间（硬分区）+ 每发射器 freelist + **每发射器独立 dispatch / draw**；保留单 `emitter` CB 架构（**不引入** emitter 表；`EmitterData::emitterIndex` 只做 freelist 分段寻址，不做查表） | 🚧 进行中：shader 侧已就绪，CPU 逐发射器循环见 §10 Step 3 |
-| **D6** | 爆发 | 随 D5 一起做：`[Burst] Count / Interval / Cycles`；默认把一次爆发的 `Count` 个粒子**沿本帧路径均匀铺开**（点扩散延后） | ⬜ 未开始（§10 Step 2） |
-| **D7** | 超配 | **先到先得（FCFS）硬截断**，按 INI 装载顺序；池耗尽 → `logger::warn` + 丢弃/截断后续发射器 | ⬜ 未开始（§10 Step 3） |
-| **D3** | 贴图数组 | 每发射器贴图（纹理数组 / 图集） | ⏸️ **延后**，本文不涉及 |
-
-**一句话概括本轮目标**：把「死亡即重生（恒满槽）」的占位实现，换成「按 `SpawnRate` 精确发射 + 多发射器共享一个全局池 + 世界空间子帧插值」的真实发射子系统。
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#0-本轮范围与锁定决策)（D1–D8 决策表）。
 
 ## 1. 现状盘点：为什么当前发射还不够用
 
-这一节把**真实代码**摆出来，后面每一处改动都能对回这里。
-
-### 1.1 发射 = 「死亡即重生」，`SpawnRate` 完全没生效
-
-`features/GPUParticles/Shaders/GPUParticles/SimulateCS.hlsl` 目前**一个 dispatch 同时干发射与模拟**：
-
-```hlsl
-[numthreads(64, 1, 1)] void main(uint3 dispatchThreadID : SV_DispatchThreadID)
-{
-    uint slotIndex = dispatchThreadID.x;
-    if (slotIndex >= emitter.maxParticles) return;
-
-    ParticleData particle = particles[slotIndex];
-    if (particle.maxLife <= 0.0 || particle.life >= particle.maxLife) {
-        particle = GPUParticles_Spawn(seed);   // ← 死了就地重生
-    } else {
-        particle.velocity += emitter.gravity * deltaTime;
-        particle.position += particle.velocity * deltaTime;
-        particle.life     += deltaTime;
-    }
-    particles[slotIndex] = particle;
-}
-```
-
-后果（PLAN.md §5.2.1 / §17 已记录）：
-
-| 现象 | 根因 |
-|---|---|
-| `SpawnRate = 256/s` 形同虚设 | 没有任何代码读它；`BuildEmitterData` 上传了，shader 不消费 |
-| 恒有 `MaxParticles`（默认 4096）个活粒子 | 槽位一空就立刻重生，**任何时候都是满载** |
-| 粒子数量无法「细水长流」地控制 | 没有「本帧该发几个」的概念，只有「这个槽死没死」 |
-
-**结论**：D1 的核心不是「调参」，而是**把发射从「per-slot 事件」改成「per-emitter 速率积分」** —— 这必须引入一个 `EmitCS` pass。
-
-### 1.2 只有 `emitters.front()` 参与模拟
-
-`GPUParticles::Draw()`：
-
-```cpp
-const auto& definition = emitters.front();                       // ← 只取第一个
-const uint32_t activeParticles = std::min(definition.maxParticles, bufferCapacity);
-...
-context->Dispatch((activeParticles + kThreadGroupSize - 1) / kThreadGroupSize, 1, 1);
-```
-
-`LoadEmitters()` 与 `LoadEmitterTexture()` 也只用 `emitters.front()`。
-⇒ **多发射器 = 现在只能画一个**；D5 要把它改成「遍历所有发射器，各自一段槽位区间、各自 dispatch / draw」。
-
-### 1.3 单 buffer + 单 `activeParticles`，没有「配额」概念
-
-`CreateParticleBuffer()` 只有一个 `particleBuffer`，大小 = `GetParticleCapacity()`（默认 1048576）；
-`EmitterDefinition::maxParticles` 在解析时被 `std::min(..., GetParticleCapacity())` 夹住（`LoadEmitterIni`），
-但它**既不是硬预留、也不与其它发射器协调** —— 因为在单发射器模型下根本不需要协调。
-
-⇒ D2 要做的是：**全局池 + 每发射器配额（硬分区）**，让 N 个发射器在同一个 buffer 里各占一段。
-
-### 1.4 当前坐标系：**相机相对**，且没有上一帧位置
-
-`GPUParticles::BuildEmitterData()`：
-
-```cpp
-float3 worldOrigin = a_definition.position;                 // 或 FollowPlayer 的玩家世界坐标
-...
-const auto& cameraPosAdjust = globals::game::frameBufferCached.GetCameraPosAdjust();
-const float3 origin = worldOrigin - float3(cameraPosAdjust.x, cameraPosAdjust.y, cameraPosAdjust.z);
-data.position = origin;                                     // ← 存进 GPU 的是「相机相对」坐标
-```
-
-⇒ 现在的 `EmitterData.position` **是相机相对坐标**。发射器移动时，如果直接对相机相对坐标做子帧插值，
-会让整个发射器在相机移动时将粒子"拖走"（因为相机相对原点每帧都在平移）。
-D4 因此要求：**存世界坐标，插值后、写入前再减一次 `CameraPosAdjust`**（用本帧的相机位置）。
-
-### 1.5 剔除（CullCS）当前**整体注释**，本轮仍不打开
-
-- `CreateShaders()`：`cullCS` / `renderVSCulled` 的编译被注释；
-- `SetupResources()` / `Draw()`：`CreateCullingResources()`、cull pass、`DrawInstancedIndirect` 全部注释；
-- `Draw()` 里 `cullParticles` 的定义与所有分支被注释，实际路径恒为 `DrawInstanced(4, activeParticles, 0, 0)`。
-
-⇒ **本文的所有改动都不依赖 CullCS**。多发射器时，每个发射器的 draw 也走「全量区间 + `DrawInstanced`」即可
-（由 `slotBase` + 配额决定 instance 数）。**是否重新启用剔除留给后续单独一轮**，不要和 D1/D2/D4 混做。
-
-### 1.6 布局铁律（务必遵守，否则「参数看起来乱掉」）
-
-`src/Features/GPUParticles.h` 的 `EmitterData` 与 `GPUParticles.hlsli` 的 `EmitterData` **必须逐字段一致**：
-
-- C++ 侧走 **constant buffer 打包规则**（成员不跨 16 B 行；`float3` + `float` 恰好填满一行）；
-- 现有断言只钉了 4 个 offset + 总大小 208（见 1.7）；**新增字段必须同步补断言**；
-- `STATIC_ASSERT_ALIGNAS_16` **只校验总大小**，字段顺序写错它不会报错 —— 这正是断言存在的理由。
-
-### 1.7 现有 `EmitterData` 布局（208 B，作为改动基线）
-
-| offset | 类型 | 字段 | 语义 |
-|---|---|---|---|
-| 0 | float3 | `position` | 发射原点（**当前：相机相对**） |
-| 12 | float | `radius` | 球体发射半径 |
-| 16 | float3 | `direction` | 主发射方向（世界空间向量） |
-| 28 | float | `spread` | 0 = 沿 direction，1 = 整个半球 |
-| 32 | float3 | `gravity` | 恒定世界空间加速度 |
-| 44 | float | `spawnRate` | 每秒粒子数（**当前未使用**） |
-| 48 | float | `lifeMin` | |
-| 52 | float | `lifeMax` | |
-| 56 | float | `softness` | 深度淡出距离 |
-| 60 | float | `softenNearFade` | 近处淡出 |
-| 64 | float4[4] | `sizeKeys` | 四点尺寸曲线 |
-| 128 | float4[4] | `colorKeys` | 四点颜色曲线 |
-| 192 | float2 | `speedMinMax` | 初速范围 |
-| 200 | uint | `maxParticles` | **当前：本发射器槽位数** |
-| 204 | uint | `textureIndex` | `0xFFFFFFFF` = 程序化贴图 |
-
-现有断言：
-
-```cpp
-static_assert(offsetof(EmitterData, sizeKeys)     == 64);
-static_assert(offsetof(EmitterData, colorKeys)    == 128);
-static_assert(offsetof(EmitterData, speedMinMax)  == 192);
-static_assert(offsetof(EmitterData, textureIndex) == 204);
-static_assert(sizeof(EmitterData) == 208);
-```
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#1-现状盘点为什么当前发射还不够用)（死亡即重生 / 只有 `front()` / 单 buffer / 相机相对 / CullCS 注释 / 布局铁律 / `EmitterData` 208 B 基线）。
 
 ## 2. 目标分层（Layer 0 / 1 / 2）
 
-```
-┌─ Layer 0：全局池（每帧一次，CPU 侧预检）
-│    ParticleCapacity 个槽位  →  按发射器顺序切成若干连续区间
-│    slotBase_i / quota_i 由前缀和得出，硬分区，互不重叠
-│
-├─ Layer 1：每发射器状态（CPU，每帧）
-│    acc_i（余数累加器） / prevPosition_i（上帧世界原点）
-│    nextBurstTime_i（爆发计时） / spawnCount_i（本帧发射数）
-│
-└─ Layer 2：每帧 GPU pass（逐发射器）
-     EmitCS(i)      ← 消费 freelist_i，按 spawnCount_i 发射，写世界坐标 - CameraPosAdjust
-     SimulateCS(i)  ← 只处理区间 [slotBase_i, slotBase_i + quota_i)，死亡 push 回 freelist_i
-     Draw(i)        ← DrawInstanced(4, aliveOrQuota_i)
-```
-
-关键点：**Layer 0 的切分只在装载 / 容量变化时重算**，每帧只做一次 O(发射器数) 的薄循环，
-不做任何 CPU 侧读回，也不重建 buffer（对齐 §19 的教训）。
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#2-目标分层layer-0--1--2)。
 
 ## 3. 数据模型
 
-### 3.1 `EmitterData`：208 → **240 B**（只在尾部追加，不重排）
-
-不重排任何既有字段（重排会让所有旧 offset 断言 + HLSL 同步全部失效），**只在末尾追加两行**：
-
-| offset | 类型 | 字段 | 语义 |
-|---|---|---|---|
-| 208 | float3 | `prevPosition` | **上帧**发射原点（**世界坐标**） |
-| 220 | float | `spawnRateDistance` | 距离模式：每世界单位发射数（0 = 关闭） |
-| 224 | uint | `slotBase` | 本发射器在全局池中的起始槽位（硬分区） |
-| 228 | uint | `maxSpawnPerFrame` | 本帧发射数上限（防止 `dt` 抖动造成瞬时爆量） |
-| 232 | uint | `spawnCount` | **本帧实际要发射的粒子数**（CPU 每帧算好写入） |
-| 236 | uint | `emitterIndex` | 本发射器在 `deadCount[]` 中的下标（**只用来索引 freelist 头，不是 emitter 表查询**） |
-
-> ⚠️ `position` 与 `prevPosition` 的语义都要改成**世界坐标**（见 §4.2）。
-> `maxParticles`（offset 200）语义收紧为 **per-emitter 配额 `quota_i`**（不再只是"想要的槽位数"，而是"池里真实分到的那一段"）。
-> `spawnRate`（offset 44）语义明确为 **Time 模式速率**。
-
-**必须同步新增的断言**（C++ 侧，紧跟现有 5 条）：
-
-```cpp
-static_assert(offsetof(EmitterData, prevPosition)      == 208, "prevPosition must sit at offset 208");
-static_assert(offsetof(EmitterData, slotBase)          == 224, "slotBase must sit at offset 224");
-static_assert(offsetof(EmitterData, spawnCount)        == 232, "spawnCount must sit at offset 232");
-static_assert(offsetof(EmitterData, emitterIndex)      == 236, "emitterIndex must sit at offset 236");
-static_assert(sizeof(EmitterData) == 240, "EmitterData must stay 240 bytes, see GPUParticles.hlsli");
-```
-
-**`GPUParticles.hlsli` 侧**：`EmitterData` 同步追加这 6 个字段（顺序 / 类型一致）。
-`ConstantBufferDesc<EmitterData>` 会自动按新大小分配 —— 无需手工改字节数。
-
-### 3.2 `ParticleData`：**保持不变（64 B）**
-
-硬分区模型下，每个发射器的槽位区间**由 `slotBase` + 配额决定**，`SimulateCS`/`RenderVS` 通过
-（`slotBase + 局部下标`）访问，**不需要** per-particle 的 `emitterIndex` 查表。
-因此 `emitterIndex` 继续闲置（恒 0），`padding` 保留，**不改结构、不改两处 `static_assert`**。
-这是一次刻意的取舍：换取「不引入 emitter 表 / 不引入 `emitterIndex` 间接寻址」的实现简单性（对齐 D5 锁定决策）。
-
-### 3.3 CPU 侧结构增补
-
-**`EmitterDefinition`**（`src/Features/GPUParticles.h`）追加：
-
-```cpp
-// 发射模式与参数（对应 INI [Emission]）
-float spawnRateDistance = 0.0f;     // 距离模式：每世界单位发射数
-uint32_t maxSpawnPerFrame = 64;     // 本帧上限（保守默认，可被 INI 覆盖）
-// 上一帧的世界原点，用于 Distance 模式测距与子帧插值（运行期状态，不来自 INI）
-float3 previousWorldPosition = float3(0.0f, 0.0f, 0.0f);
-// 爆发（对应 INI [Burst]）
-uint32_t burstCount = 0;            // 0 = 无爆发
-float burstInterval = 1.0f;         // 秒
-int32_t burstCycles = -1;           // -1 = 无限
-// 运行期发射状态（每帧更新）
-float emissionAccumulator = 0.0f;   // 余数累加器 acc_i
-float burstTimer = 0.0f;            // 距下一次爆发的计时
-int32_t burstsFired = 0;            // 已触发次数（配合 burstCycles）
-bool emitterInitialized = false;    // 首帧标志：prev 未初始化前不得用于插值（见 §4.3）
-```
-
-> 这些**运行期状态**刻意放在 `EmitterDefinition` 上（而非全局静态），因为 `LoadEmitters()` 会重建 list；
-> 若放在别处会与 `emitters` 的生命周期脱节。
-
-**`Settings`**：本轮**不新增字段**（`MaxSpawnPerFrame` 的全局默认可用常量，见 §5.4）。
-
-### 3.4 池与 freelist 缓冲（新增，只在 `SetupResources()` / 容量变化时创建）
-
-| 资源 | 类型 | 大小 | 说明 |
-|---|---|---|---|
-| `particleBuffer` | `StructuredBuffer<ParticleData>`（UAV+SRV） | `ParticleCapacity` | **已有**，不改 |
-| `deadListBuffer` | `RWStructuredBuffer<uint>`（UAV） | `ParticleCapacity` | **新增**。按发射器分区，区 i = `[slotBase_i, slotBase_i+quota_i)`，区内元素存**局部下标** `0..quota_i-1` |
-| `deadCountBuffer` | `RWStructuredBuffer<uint>`（UAV） | `发射器数` | **新增**。每个元素 = 该发射器 freelist 的栈顶指针 `head_i` |
-| `deadCountStaging` | `Buffer`（STAGING，可选） | `发射器数` | 调试用；本轮可**不做** |
-
-初始化（CPU 侧，`CreateParticleBuffer()` 内一并完成，**每帧不做**）：
-
-- `deadList`：区 i 内第 k 个元素 = `k`（即 `0..quota_i-1`）→ 全槽空闲；
-- `deadCount[i] = quota_i`（`head_i` 指向栈顶外一位）；
-- **实现提醒**：`Buffer.h` 的 `StructuredBufferDesc(UINT, bool)` 重载**不适用于此**（注释见
-  `CreateCullingResources()` 第 544-549 行），`deadListBuffer` / `deadCountBuffer` 需按
-  `CreateParticleBuffer()` 的样子**手工填 `D3D11_BUFFER_DESC`**（`DEFAULT` + `SHADER_RESOURCE|UNORDERED_ACCESS` + `BUFFER_STRUCTURED`）。
-
-> 区间大小与粒子槽位区间**完全一致**（都是 `slotBase_i` 起、`quota_i` 个），所以一个 `deadListBuffer`
-> 就能承载所有发射器的 freelist，无需为每个发射器各建一个 buffer。
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#3-数据模型)（`EmitterData` 208→240 B / `ParticleData` 不变 / CPU 结构增补 / 池与 freelist 缓冲）。
 
 ## 4. D4：世界空间子帧插值
 
-### 4.1 Shader 侧事实（已核实，无需改）
-
-- `FrameBuffer.hlsli` 的 `PerFrame` cbuffer（`register(b12)`）**已经**带这两个槽：
-
-  ```hlsl
-  float4 CameraPosAdjust        : packoffset(c40);   // 本帧眼睛位置
-  float4 CameraPreviousPosAdjust : packoffset(c41);  // 上帧眼睛位置（w = fDRClampOffset）
-  ```
-
-- C++ 侧访问器：`Globals.h:186 GetCameraPosAdjust()` / `Globals.h:188 GetCameraPreviousPosAdjust()`（`const float4&`）。
-- `RenderVS.hlsl` 用 `FrameBuffer::CameraView` 把粒子位置提升到裁剪空间 —— 它消费的就是**相机相对空间**。
-
-> ⚠️ **2026-10-02 修正（见 §4.4）**：早先这里写的「只需改发射这一步，`SimulateCS` / `RenderVS` / `RenderPS` 一律不动」
-> 是**错的**。粒子若在出生时就被减到相机相对空间，`SimulateCS` 会**跨帧**在相机相对坐标上积分，
-> 而该坐标系每帧随相机漂移 ⇒ 第三人称转视角时粒子被镜头拖拽（贴相机 + 拖尾）。
-> 正确做法是**粒子全程存绝对世界坐标**，只在消费端减相机，见 §4.4。
-
-### 4.2 变更点
-
-| 位置 | 现在 | 改成 |
-|---|---|---|
-| `BuildEmitterData()` | `data.position = worldOrigin - CameraPosAdjust` | `data.position = worldOrigin`（**世界坐标**） |
-| `EmitterData` | 只有 `position` | 增 `prevPosition`（**上帧世界坐标**） |
-| `EmitCS` | 不存在 | 世界空间 `lerp(prevPosition, position, t_j)`，`particle.position` **保持世界坐标**写入 |
-| `RenderVS` / `CullCS` | 直接消费 `particle.position` | 消费前减本帧相机位置（**唯一一处**空间换算；取值来源见 §4.6） |
-
-`EmitCS` 写入片段（示意）：
-
-```hlsl
-RWStructuredBuffer<ParticleData> particles : register(u0);
-
-// 发射位置：世界空间子帧插值
-float3 worldOrigin = lerp(emitter.prevPosition, emitter.position, t_j);
-// spawn 抖动（球体/锥体）同样是世界空间偏移
-float3 spawnPos    = worldOrigin + GPUParticles_RandomPointInSphere(seed) * emitter.radius;
-
-particle.position = spawnPos;   // ← 保持世界坐标；减相机推迟到消费端
-
-// RenderVS.hlsl（消费端，唯一一次空间换算）：
-// float3 viewPosition = FrameBuffer::WorldToView(particle.position - GPUParticles_CameraPosAdjust.xyz);  // 取值来源见 §4.6
-```
-
-> **为什么整个仿真都必须留在世界空间**：相机相对坐标每帧都在动（相机移动 / 转向都会让 `CameraPosAdjust` 变化）。
-> 不只是**插值**：`SimulateCS` 的 `position += velocity * dt` 若跑在相机相对坐标上，就是把上一帧（相对旧相机）
-> 的坐标当基准继续累加，而本帧渲染又按**新相机**投影它。第三人称相机绕角色转时，这份「参考系漂移」正好
-> 表现为**粒子被镜头拖拽**（贴相机 + 拖尾）；第一人称相机与角色几乎重合，才看不出。
-> 把 `position` 全程留在世界空间、只在消费端减一次相机，才是这个问题的正解。
-
-> **速度 / 重力不受影响**：`velocity` 和 `gravity` 都是**向量**，与坐标系原点无关，仍是世界空间方向，不需要任何改动。
-
-### 4.3 首帧与"瞬移"处理（CPU 侧，`Draw()` 每帧计算 `prevPosition`）
-
-```cpp
-// 每帧在写 EmitterData 之前：
-if (!definition.emitterInitialized) {
-    definition.previousWorldPosition = worldOrigin;   // 首帧：prev == cur，插值退化为原地
-    definition.emitterInitialized = true;
-}
-data.prevPosition = definition.previousWorldPosition;
-data.position     = worldOrigin;
-definition.previousWorldPosition = worldOrigin;       // 本帧结束时 cur 变成下帧的 prev
-```
-
-- **首帧**：`prev == cur` ⇒ `lerp` 结果等于 `cur`，不会出现"从原点飞来"的鬼影；
-- **FollowPlayer 瞬移 / 传送**：若两帧间距骤大，可在 `|cur - prev|` 超过阈值时同样令 `prev = cur`（可选，见 §11 待定项）。
-
-### 4.4 修正：粒子全程存世界坐标，相机相对空间只在消费端瞬时使用（2026-10-02）
-
-§4.1 早先的结论「只需改发射这一步、`SimulateCS` 一律不动」是**错的**，实机验证在此暴露：
-
-| 项 | 内容 |
-|---|---|
-| 现象 | 第一人称正常；**第三人称**粒子源贴住相机、转视角留下拖尾 |
-| 根因 | `EmitCS` 在出生时把 `particle.position` 减到**相机相对空间**，`SimulateCS` 随后**跨帧**在这个坐标上 `+= velocity * dt`。相机相对空间的参考点（`CameraPosAdjust`）每帧随相机变化，而粒子的相对坐标只在出生时算过一次 ⇒ 上一帧的坐标被本帧的新相机投影，粒子被镜头拖拽。第一人称相机与角色几乎重合、`CameraPosAdjust` 基本不动，故不可见 |
-| 修复 | `EmitCS` **不再减** `CameraPosAdjust`，`particle.position` 全程保持**绝对世界坐标**；`SimulateCS` 的世界空间积分因此正确；**唯一**一次空间换算挪到消费端 —— `RenderVS.hlsl`（`WorldToView`）与 `CullCS.hlsl`（视锥测试）各自减当前相机位置（**相机值的取值来源见 §4.6**） |
-| 附带 | `EmitCS.hlsl` 不再 `#include "Common/FrameBuffer.hlsli"`，`Draw()` 也去掉了给 EmitCS 绑 `register(b12)` 的那两行；`register(b12)` 仍为 `RenderVS` / `CullCS` 绑定，但现在**只**供 `FrameBuffer::CameraView` / `CameraProj` 等**矩阵**使用（相机位置改由 `register(b1)` 的 `PerFrameData::cameraPosAdjust` 提供，见 §4.6） |
-| 未动 | `SimulateCS.hlsl`（积分写法不变，只是 `position` 现在真的是世界坐标）、`RenderPS.hlsl`、取点 `ResolveWorldOrigin()`（见 §4.5） |
-
-> 教训：**相机相对空间是「每帧漂移」的参考系，只能当渲染时的瞬时投影坐标用，绝不能跨帧持久化并累积**。
-> 任何要被多帧修改的状态（粒子 `position`）都必须存在**绝对世界坐标**里。
-
-### 4.5 取点复查（同日一并核对）
-
-| 项 | 结论 |
-|---|---|
-| 取点实现 | `ResolveWorldOrigin()` 用 `player->GetPosition()`（= `TESObjectREFR::data.location`，**绝对世界坐标**、人称无关） |
-| 要不要改成 `Get3D(false)`（身体根节点）？ | **不需要**。`data.location` 与 `Get3D(false)->world.translate` 同为绝对世界坐标、同空间；`data.location` 不依赖 3D 加载，更稳，且与 INI `Position` 同空间 |
-| 为何不用 `Get3D()`（无参）？ | 无参在第一人称返回**第一人称机位节点**（≈眼睛），减相机后 ≈ 0 ⇒ 源贴眼睛、不可见 |
-| 取点是否是本次第三人称故障的原因？ | **不是**。第三人称贴相机完全由「相机相对空间跨帧漂移」解释；取点已正确 |
-| `prevPosition` 更新顺序 | 复核 `Draw()`：`BuildEmitterData()`（读**上一帧**的 `previousWorldPosition`）先于 `previousWorldPosition = worldOrigin` ⇒ 顺序正确，无额外一帧拖尾 |
-
-### 4.6 二次修正：相机位置改由 CPU 提供（`register(b1)`，2026-10-02）
-
-§4.4 的「消费端减相机」方向正确，但**减的相机值取自 `register(b12)`**（引擎 `perFrame` buffer），
-这在 **VS 阶段不可靠**：GPUParticles 是全 CS **唯一在 VS 阶段读 `b12`** 的 feature，
-`b12` 里那份 `CameraPosAdjust` 与同块 `CameraView` 可能不同帧 / 非主相机。结果第一人称正常
-（相机 ≈ 角色，误差 ≈ 0），**第三人称 / `TFC` 下源被拉到「玩家与相机之间的固定比例位置」**。
-
-| 项 | 内容 |
-|---|---|
-| 新数据源 | `Draw()` 每帧填 `perFrame.cameraPosAdjust`，经 `PerFrameCB`（`register(b1)`）下发。**首版**取 `globals::game::frameBufferCached.GetCameraPosAdjust()`，**实机被否**（见 §4.7）；**现用** `Util::GetEyePosition()`（== `shadowState->GetRuntimeData().posAdjust.getEye()`） |
-| 消费端 | `RenderVS.hlsl` / `CullCS.hlsl` 读 `GPUParticles_CameraPosAdjust.xyz`（**不再**读 `b12` 的 `CameraPosAdjust`） |
-| 矩阵 | `CameraView` / `CameraProj` 仍走 `b12`（纯旋转 + 透视，不含相机世界位置，错帧影响远小于位置） |
-| `PerFrameData` | 追加一个 `float4`（16 B → 32 B）；`SimulateCS` / `EmitCS` / `RenderVS` / `CullCS` 四份 `PerFrameCB` 副本同步 |
-| 架构不变 | `particle.position` 仍是**绝对世界坐标**；本修正只换**相机值的来源**，不把相机相对坐标跨帧持久化（那会回到 §4.4 的拖尾） |
-
-> 详见 `docs/PLAN.md` §27。
-
-### 4.7 三次修正：相机值改取渲染器 shadow state 的眼睛位置（2026-10-02）
-
-§4.6 首版的数据源 `frameBufferCached` 快照**被实机否定**：第三人称 / `TFC` 下源仍跟相机。
-原因是该快照由 `Map` / `Unmap` hook 抓取，而 `GPUParticles::Draw()` 跑在 deferred 末尾，
-此前 shadow / water / cubemap 等 pass 也会 `Map` / `Unmap` 引擎的 per frame buffer，
-缓存因此可能停在**非本帧主相机**上。
-
-修正是最小改动，只换取值来源：
-
-| 项 | 内容 |
-|---|---|
-| 现数据源 | `Util::GetEyePosition()`（== `shadowState->GetRuntimeData().posAdjust.getEye()`）：渲染器 shadow state 里引擎**当前正在用的**相机眼睛位置，不随 `Map` / `Unmap` 时序漂 |
-| 同类范例 | `GrassCollision.cpp:43`（VS 阶段）、`TerrainBlending.cpp:268`、`Skylighting.cpp:196`、`DynamicCubemaps.cpp:324` 都用它做相机相对换算 |
-| 未动 | `PerFrameData` 布局、`PerFrameCB`（`register(b1)`）绑定、`b12` 的 `CameraView` / `CameraProj`、`EmitCS` / `SimulateCS` / `CullCS` / `RenderPS` 逻辑 |
-
-> 详见 `docs/PLAN.md` §28。
-
-### 4.8 取点语义修正：FollowPlayer 关闭时 offset 不再折叠（2026-10-02）
-
-§4.5 / §4.6 / §4.7 都在纠「相机值取自哪里」，但三次相机来源（`register(b12)` →
-`frameBufferCached` → `Util::GetEyePosition()`）在**第三人称 / `TFC` 下表现完全一致**，
-说明故障不在相机来源，而在**取点 `ResolveWorldOrigin()` 的 offset 施加逻辑**。
-
-| 项 | 内容 |
-|---|---|
-| 旧行为 | `FollowOffsetX/Y/Z` **只在 `settings.FollowPlayer == true` 的分支内**应用到 `worldOrigin`：FollowPlayer **关闭时 offset 被整段丢弃**（折叠回裸 INI `Shape/Position`）；UI 三个滑块被 `ImGui::Indent()` 缩进并裹在同一 `if` 内，关闭后看不到也改不了，范围仅 ±512 |
-| 新行为 | `offset` 在分支**之外**解析一次，`worldOrigin = a_definition.position + offset`（关闭时）与 `worldOrigin = playerPos + offset`（开启时）**都叠加** ⇒ 关闭 FollowPlayer 不再折叠；滑块**始终可见、不缩进**；范围 **−4096 ~ 4096** |
-| 与 §4.4 / §4.6 / §4.7 的关系 | 只改**取点**（emission origin）在 CPU 侧的合成，**不动**「粒子全程存世界坐标 + 消费端减相机」的架构 |
-| 不动 shader | 本改动纯 CPU 侧（`GPUParticles.cpp` / `GPUParticles.h`），shader 一字未改 |
-
-> 详见 `docs/PLAN.md` §29。§4.6 / §4.7 的「相机来源」根因结论已被三次实机一致表现否决（见 §29），保留作历史记录。
-
-### 4.9 相机链逐段排除收口：λ 现象不是「相机数据错」（2026-10-05）
-
-§4.4–§4.8 一路在纠「相机值取自哪里 / 取点怎么合成」，但它们都**默认相机链上有一环是错的**。
-`PLAN.md` §30 改用逐段实测（GPU 侧 `b12` staging 回读 + VS 槽位绑定检查），把这个前提也排除：
-
-| 环节 | 实测 | 结论 |
-|---|---|---|
-| `b12` `CameraView` 旋转 | `gpuB12rot == camW2Crot` | ✅ 主相机 |
-| `b12` `CameraView` 平移 | `viewT=(0,0,0,1)` | ✅ 纯旋转（无「双重减相机」） |
-| `b12` `CameraPosAdjust` | `gpuPosAdjust == eye == cam` | ✅ |
-| `b1` `cameraPosAdjust` | `eye == cam` | ✅ 同源 |
-| VS 槽 12 绑定 | `vsIsEngine=true` | ✅ == `*globals::game::perFrame` |
-| `SetCameraData` 前后 | 无变化 | ✅（`b12` 本就对） |
-
-⇒ 位置 / 旋转 / 平移 / 绑定 / 帧时序**全部逐值验证正确**：§4.6 / §4.7 的「相机来源」与「`b12` 矩阵」两条根因
-**最终排除**；§4.4 的「粒子全程世界坐标 + 消费端减相机」架构本身没有问题。
-
-**剩余唯一未验证的渲染输入：GPU 侧粒子 buffer 的 `particle.position`**（§30 的日志只回读了 CPU 侧
-`ResolveWorldOrigin()` 的返回值）。另一条线索：实机 `world − player = (0,0,64)`（`FollowOffsetZ` 默认值），
-emitter 天然落在「玩家 → 相机」连线上 λ≈0.27。判读与下一步见 `docs/PLAN.md` **§30.7**。
-
-**补记（2026-10-06，对齐 Gemini 的 `PLAN.md` §31）**：上面「唯一未验证」其实**漏了一项** ——
-`b12` 的 `CameraProj`（投影矩阵）**从未回读**（DIAGM 只验旋转，DIAGB 只回读 `CameraView` + `CameraPosAdjust`）。
-§31 据此提出「deferred 末尾 `CameraProj` 是 stale 投影 ⇒ 透视错配 ⇒ 视觉 λ 假象」。但：
-（a）§31 正文把「修复」误写成**已实施**，实际 `PerFrameData` 无 `cameraViewProj`、`RenderVS.hlsl` 未改、探针仍在；
-（b）其修复方案用 `frameBufferCached` 取投影，而 §28 已证该 Map/Unmap 快照不可靠（正是 §30 淘汰的来源）；
-（c）`CameraView` 与 `CameraProj` 在**同一 buffer**，前者已证对，故「仅 `CameraProj` stale」需 §31 未论证的机制。
-现已在 `GPUParticles.cpp` `DIAGB` 内**新增 `CameraProj` 对角回读**（`gpuProjDiag` / `cacheProjDiag` / `camProjScale`），
-判读见 `docs/PLAN.md` **§31.1**：若 `gpuProjDiag` 跟随 `camProjScale`（主相机投影对角）则 stale 假设排除，
-否则须为 GPUParticles 自备投影（用主相机数据，**不用** `frameBufferCached`）。该探针与 DIAG / DIAGM 同为诊断专用，
-根因确认后一并移除（§30.4）。
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#4-d4世界空间子帧插值)（§4.1–§4.9，含「相机相对空间跨帧漂移」与相机链逐段排除收口）。
 
 ## 5. D1：发射核心（余数累加器 + 三模式 + cap）
 
-### 5.1 累加公式（每发射器、每帧、CPU 侧）
-
-```
-acc_i += spawnRate_i        * dt                              // Time 模式
-       + spawnRateDistance_i * length(cur_i - prev_i)         // Distance 模式（世界空间测距，故必须在世界坐标下算）
-
-count_i = floor(acc_i)
-acc_i  -= count_i                 // 余数保留到下一帧，避免"低速率 > 0 却永远发不出"
-count_i = min(count_i, maxSpawnPerFrame_i)
-count_i = min(count_i, quota_i)   // 不能超过自己的池区间
-```
-
-要点：
-
-1. **余数累加器 `acc_i` 必须持久**（存在 `EmitterDefinition` 上，见 §3.3），否则低速率（如 0.5/s）会因
-   `floor(0.5) = 0` 每帧归零而**永远发不出**。
-2. **Distance 模式必须用世界坐标测距**：这也是 `prevPosition` 存在的第二个理由（第一个是子帧插值）。
-3. `count_i` 写进 `EmitterData.spawnCount`，`EmitCS` 的 dispatch 组数由它决定。
-
-### 5.2 三种模式（可叠加：Time 与 Distance 可同时开，Burst 独立）
-
-| 模式 | 触发量 | 关键参数（INI） | 说明 |
-|---|---|---|---|
-| **Time** | `spawnRate × dt` | `[Emission] SpawnRate` | 现有字段，语义正式生效 |
-| **Distance** | `spawnRateDistance × 位移` | `[Emission] SpawnRateDistance`（**新增**） | 拖尾 / 车轮痕 / 飞行轨迹 |
-| **Burst** | 计时间隔触发 `burstCount` 个 | `[Burst] Count / Interval / Cycles` | 见 §7 |
-
-### 5.3 子帧时间 `t_j`（让本帧发射的粒子"分布在这一帧内"）
-
-同一帧里发射的 `count_i` 个粒子**不该全部落在同一瞬间**，否则高速移动的发射器会变成"一串同样的点"。
-做法：第 `j` 个线程（`j ∈ [0, count_i)`）用
-
-```
-t_j = (j + 0.5) / count_i          // ∈ (0, 1)
-```
-
-去插值，得到 `worldOrigin_j = lerp(prev_i, cur_i, t_j)`（见 §4.2），并且：
-
-```
-该粒子的初始 life 偏移 = (1 - t_j) * dt      // 越晚生成的粒子，"已经活了"的时间越短
-```
-
-> 这样粒子会沿本帧的运动路径铺开，而不是"瞬移一步再吐出所有粒子"。
-> `t_j` 的另一种取法（加抖动 `+ 随机量/count`）可作为后续调参项，**默认先用上式**。
-
-### 5.4 `MaxSpawnPerFrame`
-
-- 作用：`dt` 抖动（卡顿、加载、断点调试）时，`floor(acc)` 可能瞬间变成一个很大的数，
-  一次性把配额打满并造成视觉"爆喷"。`maxSpawnPerFrame` 给它一个上限。
-- 默认值：**64**（保守；对应 60 fps 下约 3840/s 的上限，够大多数发射器用）。
-- 溢出策略：**直接截断**（`count = min(count, maxSpawnPerFrame)`），不排队、不跨帧补偿 —— 与 D7 的 FCFS 精神一致。
-- 来源：INI `[Emission] MaxSpawnPerFrame`（**新增**），缺省用常量 `kDefaultMaxSpawnPerFrame = 64`。
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#5-d1发射核心余数累加器--三模式--cap)。
 
 ## 6. D2 / D5 / D7：全局池 + 每发射器配额 + 硬分区 + FCFS
 
-### 6.1 三个动作：预检 → 分配 → 回收（都在 `LoadEmitters()` 完成，**不在每帧**）
-
-`GPUParticles::LoadEmitters()` 末尾追加三个阶段（**帧内绝不做**，对齐 §19 教训）：
-
-```
-① 预检（precheck）
-   demand_i = min(definition.maxParticles, ParticleCapacity)      // 需求先各自夹一次
-   totalDemand = Σ demand_i
-   if (totalDemand > ParticleCapacity)                            // 池不够
-       logger::warn("[GPU Particles] Pool exhausted: {} demanded > {} capacity, truncating by INI order", ...)
-
-② 分配（alloc，FCFS 前缀和）
-   cursor = 0
-   for i in 0..N-1:                       // ← 按装载顺序，先到先得
-       quota_i     = min(demand_i, ParticleCapacity - cursor)     // 池不够就截断到 0
-       slotBase_i  = cursor
-       cursor     += quota_i
-       if (quota_i < demand_i) logger::warn("... emitter '{}' truncated {} -> {}", ...)
-
-③ 回收/重建（仅当 totalSlots ≠ bufferCapacity）
-   totalSlots = cursor
-   if (totalSlots != bufferCapacity) → CreateParticleBuffer()（重建 buffer + 初始化 freelist）
-```
-
-> **`CreateParticleBuffer()` 只在尺寸变化时调用**（`totalSlots != bufferCapacity`），
-> 与现在 `Draw()` 里的容量变化重建条件并列，不引入新的每帧路径。
-
-### 6.2 硬分区（prefix-sum 槽位区间）
-
-```
-全局池（particleBuffer，容量 = ParticleCapacity）
-┌────────────┬────────────┬───────────┬────────────────────────┐
-│ emitter 0  │ emitter 1  │ emitter 2 │        空闲尾部         │
-│ [0, q0)    │ [q0, q1)   │ ...       │                         │
-└────────────┴────────────┴───────────┴────────────────────────┘
-     ↑ slotBase_i               ↑ totalSlots                ↑ ParticleCapacity
-```
-
-- **硬分区**：区间一旦切好，发射器之间**互不侵占**（不会出现"emitter 0 用光了 emitter 1 的槽"）；
-- `slotBase_i` + `quota_i`（写进 `EmitterData`）就是发射器 i 的全部内存视野；
-- **空闲尾部**（`[totalSlots, ParticleCapacity)`）**闲置**，不参与任何 dispatch / draw。
-
-### 6.3 freelist 时序（一帧延迟回收，天然规避同帧竞争）
-
-每个发射器 i 的 freelist 是 `deadListBuffer` 中区 `[slotBase_i, slotBase_i + quota_i)`，
-栈顶指针是 `deadCountBuffer[i] = head_i`。**初始** `head_i = quota_i`，区内第 k 项 = `k`（局部分配下标）。
-
-一帧内的顺序（**Emit 在 Simulate 之前**，两者是**两个独立 dispatch**）：
-
-| 步骤 | 对 freelist 的操作 | 说明 |
-|---|---|---|
-| `EmitCS(i)` | **pop**：`old = InterlockedAdd(head_i, -1)`；`old <= 0` ⇒ 回滚 `+1` 并放弃本次发射；否则 `local = deadList[slotBase_i + old - 1]` | 只消费**上一帧**死掉的槽 |
-| `SimulateCS(i)` | **push**：粒子死亡时 `deadList[slotBase_i + InterlockedAdd(head_i, +1)] = localSlot`（并置 `maxLife = 0`） | 本帧死的槽，下帧才可能被复用 |
-
-> **为什么不会同帧竞争**：Emit 与 Simulate 是两个先后执行的 dispatch（D3D11 会为共用 UAV 排序）。
-> 帧 N 的 Emit **只** pop（此时 Simulate 尚未跑，没有本帧 push 干扰）；帧 N 的 Simulate **只** push。
-> 于是帧 N 的 push 恰好是帧 N+1 的 Emit 可 pop 的 —— 这就是 PLAN.md **§5.3** 设想的"一帧延迟回收"。
-
-> **兜底**：若某发射器一帧内发的比回收的多（`spawnCount_i > head_i`），Emit 会在 `head_i` 触底时**放弃多出的发射**（不覆盖活粒子）。这正是"配额"该有的硬边界。
-
-### 6.4 D7 超配：先到先得（FCFS）硬截断
-
-- 顺序 = **INI 文件装载顺序**（`std::filesystem::directory_iterator` 的顺序；同一目录内的顺序不保证稳定，**若要严格可复现的顺序，需显式按文件名排序**，见 §11 待定项）。
-- 池不够时：**靠前的发射器优先拿满**，靠后的被截断到 `quota_i`，必要时截到 0；
-- 每次截断都 `logger::warn`，日志内容包含：发射器名、需求、实得、池总量；
-- **不做**任何"按比例削减 / 轮转 / 动态抢占"——D7 明确要求 FCFS + 硬截断。
-
-> 好处：行为**可预测、可复现、易解释**；坏处：一个超大发射器放前面会饿死后面的发射器（这是刻意的取舍，写进公开文档即可）。
-
-### 6.5 每帧循环（`Draw()` 从"只处理第一个"改为"遍历所有"）
-
-```
-for each emitter i:
-    ── CPU：更新发射状态（§5.1 / §4.3 / §7），填 EmitterData（含 spawnCount / slotBase / emitterIndex）
-    emitterCB->Update(data_i)
-    ── Pass 1a：EmitCS(i)      Dispatch(ceil(spawnCount_i / 64))        // spawnCount_i == 0 则跳过
-    ── Pass 1b：SimulateCS(i)  Dispatch(ceil(quota_i / 64))
-             局部线程 j ↔ 全局槽 slotBase_i + j
-    ── Pass 2：Draw(i)         DrawInstanced(4, quota_i, 0, 0)          // 全量区间（剔除仍关闭）
-```
-
-- `SimulateCS` 需要知道 `slotBase_i`：从 `emitter.slotBase` 读，`globalSlot = emitter.slotBase + j`；
-- `RenderVS` 同样用 `SV_InstanceID + slotBase`（或直接把 `slotBase` 放进 `EmitterData` 供 VS 读取 —— VS 本来就绑了 `EmitterCB@b0`）；
-- **每发射器独立 dispatch / draw** = D5 锁定的方案（**不**引入 emitter 表 + `emitterIndex` 间接寻址）。
-
-> **纹理（D3）仍是单张**：现在 `particleTexture` 只加载 `emitters.front()` 的贴图，`textureIndex` 恒为 0/`kNoTexture`。
-> 多发射器时，**非首个发射器暂时共用首发射器的贴图或退化为程序化贴图** —— 这是已知限制，D3（纹理数组）单独一轮解决。
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#6-d2--d5--d7全局池--每发射器配额--硬分区--fcfs)。
 
 ## 7. D6：爆发（随 D5 一起做）
 
-### 7.1 INI schema
-
-```ini
-[Burst]
-Count    = 0        ; 0 = 无爆发；> 0 = 每次触发的粒子数
-Interval = 1.0      ; 两次爆发之间的秒数
-Cycles   = -1       ; 触发次数上限；-1 = 无限
-```
-
-### 7.2 触发逻辑（CPU，每发射器）
-
-```
-if (burstCount > 0 && (burstCycles < 0 || burstsFired < burstCycles)):
-    burstTimer -= dt
-    if (burstTimer <= 0):
-        burstTimer += burstInterval        // 用 += 而非 = 0，避免长时间卡顿时"欠账"丢失
-        burstsFired++
-        burstSpawnThisFrame += burstCount  // 叠加进本帧 spawnCount
-```
-
-### 7.3 与子帧铺开的配合（默认行为）
-
-一次爆发在**帧内某一瞬间**发生，但帧是离散的。默认做法：把这次爆发的 `Count` 个粒子
-**沿本帧的世界空间路径均匀铺开**（复用 §5.3 的 `t_j`）：`t_j = (j + 0.5) / burstCount`，
-位置 = `lerp(prev_i, cur_i, t_j)`，初始 `life` 偏移 = `(1 - t_j) * dt`。
-
-> **点扩散（全部落在同一个精确时刻的同一位置）延后**，因为它需要「爆发时刻 → 帧内插值参数」的精确映射，
-> 收益有限而复杂度高。当前"沿路径铺开"已经能让高速/移动中的爆发看起来连续。
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#7-d6爆发随-d5-一起做)（含 §7.4 自动挡 / 手动挡两个入口与信号 API 契约）。
 
 ## 8. 改动清单（文件级）
 
-### 8.1 `CommunityShaders/src/Features/GPUParticles.h`
-
-| 项 | 改动 |
-|---|---|
-| `EmitterData` | 尾部追加 `prevPosition` / `spawnRateDistance` / `slotBase` / `maxSpawnPerFrame` / `spawnCount` / `emitterIndex`；新增 4 条 offset/大小断言（总 240 B） |
-| `EmitterDefinition` | 追加 §3.3 的 10 个字段（发射参数 + 运行期状态） |
-| 常量 | 新增 `static constexpr uint32_t kDefaultMaxSpawnPerFrame = 64;` |
-| 成员 | 新增 `eastl::unique_ptr<Buffer> deadListBuffer;` / `deadCountBuffer;` |
-| 注释 | `EmitterData.position` 的注释由「render space」改为「**world space**」；`maxParticles` 注释改为「**per-emitter quota**」 |
-
-### 8.2 `CommunityShaders/src/Features/GPUParticles.cpp`
-
-| 函数 | 改动 |
-|---|---|
-| `LoadEmitters()` | 末尾追加 **预检 / 分配 / 回收** 三阶段（FCFS 前缀和 + `logger::warn`），产出每发射器 `slotBase_i` / `quota_i`；必要时重建 buffer |
-| `LoadEmitterIni()` | 解析 `[Emission] SpawnRateDistance` / `MaxSpawnPerFrame`、`[Burst] Count / Interval / Cycles` |
-| `BuildEmitterData()` | **不再**减 `CameraPosAdjust`（`position`/`prevPosition` 存世界坐标）；填 `slotBase` / `maxSpawnPerFrame` / `spawnCount` / `emitterIndex`；`spawnRateDistance` 一并写入 |
-| `CreateParticleBuffer()` | 一并创建并**初始化** `deadListBuffer` / `deadCountBuffer`（手工填 `D3D11_BUFFER_DESC`，见 §3.4）；粒子 buffer 大小按 `totalSlots` |
-| `Draw()` | 由「只处理 `emitters.front()`」改为 **逐发射器循环**（§6.5）：更新 CPU 发射状态 → `EmitCS` → `SimulateCS` → `Draw` |
-| `CreateShaders()` | 追加编译 `EmitCS.hlsl`；失败时整体降级（与现有 `renderVS/renderPS/simulateCS` 同处理） |
-
-### 8.3 `CommunityShaders/features/GPUParticles/Shaders/GPUParticles/`
-
-| 文件 | 改动 |
-|---|---|
-| `EmitCS.hlsl` | **新建**。`u0` = particles（RW）、`u1` = deadList、`u2` = deadCount；读 `EmitterCB@b0` / `PerFrameCB@b1`；**不需要** `FrameBuffer`（粒子保持世界坐标，见 §4.4） |
-| `SimulateCS.hlsl` | **去掉"死亡即重生"分支**；`slotIndex = emitter.slotBase + dispatchThreadID.x`；粒子死亡时 `push` 回 freelist 并置 `maxLife = 0`；不再需要 `GPUParticles_Spawn`（迁到 `EmitCS`） |
-| `GPUParticles.hlsli` | `EmitterData` 同步追加 6 个字段；`GPUParticles_Spawn` 若被 `EmitCS` 复用则保留，否则迁走 |
-| `RenderVS.hlsl` | fallback 路径**不改索引**：`slotIndex = instanceID` 保持不变，`+ slotBase` 交给 `DrawInstanced` 的 `StartInstanceLocation`（见 §10 Step 3）；投影前减当前相机位置（见 §4.4 / §4.6） |
-| `CullCS.hlsl` | 视锥测试前减当前相机位置（见 §4.4 / §4.6；当前整体注释，本轮不启用） |
-
-### 8.5 `CommunityShaders/features/GPUParticles/Shaders/Features/GPUParticles.ini`
-
-| 项 | 改动 |
-|---|---|
-| `[Info] Version` | `1-1-0` → **`1-2-0`**（本轮 shader 集合新增 `EmitCS.hlsl`） |
-
-沿 `PLAN.md` **§20** 的既有约定：**shader 集合变了就抬 feature ini 版本号**，用户与打包都能一眼看出数据包内容不同。
-这不只是标注 —— `Feature::Load()`（`src/Feature.cpp:83-100`）拿数据包里的版本与**构建期烘焙**
-的 `FeatureVersions::FEATURE_MINIMAL_VERSIONS`（`CMakeLists.txt` glob `features/*/Shaders/Features/*.ini`
-→ `cmake/FeatureVersions.h`）比对，数据包版本低于烘焙值即报错禁用。于是
-「只换 DLL、没换数据包」的旧安装会**明确报版本过旧**（并提示用户去更新数据包），
-而不是静默地少编译一个 `EmitCS.hlsl`、在运行期才崩。
-
-> 门禁脚本同步：`tools/cs-check-shaders.bat` 的 stage 列表也要跟着 shader 集合走，
-> 本轮已从 5 项加到 **6 项**（新增 `EMIT_CS_EXIT`）。
-> 顺带修掉该脚本一个**预存缺陷**：`where fxc` 失败时（即没跑过 `vcvars64.bat` 的 shell）会回退到
-> 带空格的 SDK 路径（`C:\Program Files (x86)\Windows Kits\...\fxc.exe`）却没加引号，
-> 6 项会**全部**以 `9009`（`'C:\Program' 不是内部或外部命令`）收场，**看起来像 shader 报错其实不是**。
-> 实测过程留档：先补 5 处引号 → `5/6` 通过、只剩 `CULL_CS_EXIT=9009`；补上第 6 处（`CullCS`）后 **6/6**。
-> 现在所有调用都写成 `"%FXC%"`。判定纪律依旧：看 `_shader-check.log` 末尾的 6 个 `*_EXIT=`。
-> 该日志新增一行 `FXC=` 记录本次实际解析到的编译器（`FXC=fxc` = PATH 命中，绝不会出现 9009），
-> 便于区分「没找到 fxc」与「shader 有错」。
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#8-改动清单文件级)。
 
 ## 9. INI schema 增补
 
-在现有 `[Emission]` 段后追加（保持 `default.ini` 现有的"注释即文档"风格）：
-
-```ini
-[Emission]
-; Particles per second (time mode). Emitted by a remainder accumulator, so a
-; fractional rate such as 0.5 still works: the leftover carries to the next frame.
-SpawnRate           = 256
-; Distance mode: particles per world unit travelled. 0 turns it off. Useful for
-; trails behind moving emitters. Time and distance mode can be combined.
-SpawnRateDistance   = 0.0
-; Hard cap on how many particles one emitter may spawn in a single frame. Keeps a
-; frame spike (a stall, a load, a breakpoint) from dumping the whole quota at once.
-MaxSpawnPerFrame    = 64
-
-[Burst]
-; Periodic bursts on top of the continuous rate. Count = 0 disables bursts.
-; Interval is in seconds, Cycles limits how many bursts fire (-1 = unlimited).
-; The particles of one burst are spread evenly along the frame's path, so a burst
-; from a moving emitter still looks continuous.
-Count               = 0
-Interval            = 1.0
-Cycles              = -1
-```
-
-> `MaxParticles`（`[Emitter]` 段）语义收紧：从"想要多少槽位"变为"**在全局池中最多分到多少**"；
-> 池不够时按 INI 顺序先到先得（§6.4），被截断时会写 `logger::warn`。
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#9-ini-schema-增补)。
 
 ## 10. 实施顺序（3 步，每步都能独立编译）
 
-> **每一步结束后都应能编译通过**（`cs-build-task.bat`，输出直接打到控制台），
-> 便于把"编译错误"与"运行期行为"两类问题分开定位。**本轮不以实机验证为前提**（先保证编译与逻辑自洽）。
-
-### Step 1 —— 地基（D4 空间 + freelist + EmitCS + SimulateCS 回收，**单发射器 + Time 模式**）✅ 已完成
-
-1. `EmitterData` 加字段 + 断言 + HLSL 同步；
-2. `BuildEmitterData()` 改为世界坐标 + `prevPosition`；
-3. 新建 `EmitCS.hlsl`（只做 Time 模式 + freelist pop + 世界空间插值）；
-4. `SimulateCS.hlsl` 去掉重生、`+slotBase`、死亡 push；
-5. `CreateParticleBuffer()` 建 freelist；`CreateShaders()` 编译 `EmitCS`；
-6. `Draw()` 单发射器：Emit → Simulate → Draw；
-7. `features/GPUParticles/Shaders/Features/GPUParticles.ini` 版本 `1-1-0` → `1-2-0`（shader 集合变了，理由见 §8.5）。
-
-**验收**：编译通过；游戏内粒子仍能出现（数量由 `SpawnRate` 决定，不再是"恒满槽"）。
-
-### Step 2 —— 完整发射（D1 余数 + Distance + Burst + `MaxSpawnPerFrame` + INI）🟡 进行中
-
-1. `EmitterDefinition` / `LoadEmitterIni()` 补 `SpawnRateDistance` / `MaxSpawnPerFrame` / `[Burst]`；
-2. `Draw()` 的 CPU 侧实现 §5.1 累加公式 + §7.2 爆发；
-3. `EmitCS` 支持 `t_j` 铺开 + 爆发（复用同一 `spawnCount` 通道）。
-
-**验收**：`SpawnRate = 0.5` 能真的每秒发 0.5 个；`SpawnRateDistance` 生效；爆发按 Interval 触发。
-
-### Step 3 —— 多发射器（D2/D5/D7 池 + 配额 + FCFS + 每发射器循环）🚧 实施中
-
-本步定死 CPU / shader 的分工：**CPU 完全拥有池的切分与每帧发射量，shader 只从 `EmitterData`
-读回 `slotBase` / `emitterIndex` / `maxParticles` / `spawnCount`**。`EmitCS.hlsl` 已经用
-`emitter.slotBase + deadList[...]` 取全局槽位，`SimulateCS.hlsl` 已经用
-`emitter.slotBase + dispatchThreadID.x` 遍历本发射器的槽，所以本步**只改 CPU 侧，shader 一行不动**。
-
-1. `EmitterDefinition` 加 `slotBase`（本发射器在全局池中的起始槽）与 `quota`（FCFS 分配到的槽数）；
-2. `LoadEmitterIni()` **去掉** `maxParticles` 的 `std::min(..., GetParticleCapacity())` 夹取：保留 INI 的
-   原始请求量，真正的截断交给第 3 步的 FCFS；
-3. `LoadEmitters()`：`directory_iterator` 的结果**先按文件名排序**（§6.4 的 FCFS 要可复现），再按顺序做
-   前缀和分配：`slotBase_i = Σ_{k<i} quota_k`、`quota_i = min(requested_i, capacity - slotBase_i)`；
-   任何被截断的发射器写一条 `logger::warn`；
-4. `ComputeTotalSlots()` 改为 **Σ`maxParticles` 再夹 `ParticleCapacity`**（== Σ`quota` == `min(Σrequested, capacity)`；用请求量以便 `Draw()` 能感知容量双向变化，见 §12.5），不再是 `front().maxParticles`；
-5. `CreateParticleBuffer()` 把 freelist 修正为**局部索引**（见下方陷阱）；
-6. `BuildEmitterData()` 的 `textureIndex` 按发射器给：仅首发射器绑定 `particleTexture`（index 0），
-   其余退化为 `kNoTexture`（程序化贴图，D3 延后）；
-7. `Draw()` 把 `emitters.front()` 换成 **for 循环遍历每个发射器**：每轮取 `definition`，
-   `ComputeSpawnCount(..., definition.quota)` → `BuildEmitterData(..., emitterIndex, definition.slotBase, spawnCount)`
-   → 更新 CB → `Emit`(dispatch `spawnCount`) → `Simulate`(dispatch `definition.quota`) → `Draw`；
-   收尾用 `DrawInstanced(4, definition.quota, 0, definition.slotBase)`；
-8. `default.ini` 补文档键。
-
-> **陷阱：freelist 必须是局部索引。** `CreateParticleBuffer()` 现在写的是 `initialDeadList[slot] = slot`
-> （全局索引）、`deadCount[0] = totalSlots`。单发射器（`slotBase == 0`）下两者和局部索引等价，所以
-> 现在看不出问题；一旦多发射器，`EmitCS` 算的是 `slotBase + entry`，全局 entry 会让后一个发射器
-> **覆盖前一个的槽**。第 5 步要改成第 i 段 `[slotBase_i, slotBase_i + quota_i)` 的 entry 存
-> `0..quota_i-1`，并把 `deadCount[i]` 初始化为 `quota_i`。
-
-> **`RenderVS.hlsl` 不需要改。** 顶点着色器用 `slotIndex = instanceID` 索引粒子 buffer，而
-> `DrawInstanced` 的第 4 个参数 `StartInstanceLocation` 会把 `SV_InstanceID` 的起点抬到
-> `definition.slotBase`，等于由引擎替它做"加 slotBase"。§7 表里原先写的"改 `+ emitter.slotBase`"作废：
-> 那种写法只有 shader 内能拿到当前发射器 slotBase 时才必要，而 `StartInstanceLocation` 更省，
-> 也不会牵动已注释的 `CullCS` 路径。
-
-**验收**：放多个 INI，各自按配额发射；把 `ParticleCapacity` 调小到不够用时，日志出现 FCFS 截断告警，前面发射器优先。
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#10-实施顺序3-步每步都能独立编译)（Step 1 地基 / Step 2 完整发射 / Step 3 多发射器）。
 
 ## 11. 验收标准与待定子决策
 
-### 11.1 验收标准（本轮）
-
-| # | 标准 |
-|---|---|
-| 1 | `SpawnRate` 精确生效（含小数）：`0.5/s` 的长周期内计数符合预期，余数不丢 |
-| 2 | 发射粒子沿本帧路径铺开（移动发射器不出现"一串同点"） |
-| 3 | 相机移动 / 快转时，粒子**不随镜头被拖拽**（D4 世界空间插值） |
-| 4 | 多个 emitter INI 各自生效；超出池容量时按 INI 顺序 FCFS 截断并打警告 |
-| 5 | 编译零诊断；每帧**不**重建任何 GPU buffer（`Reset()` 仍为空实现，对齐 §19） |
-
-### 11.2 待定子决策（实现时确认，不影响主结构）
-
-| 项 | 选项 | 决定 |
-|---|---|---|
-| INI 装载顺序是否显式排序 | 保持 `directory_iterator` 原序 / 按文件名排序 | **按文件名排序**（FCFS 需可复现；见 §6.4、§10 Step 3） |
-| 传送 / 瞬移时是否强制 `prev = cur` | 阈值判断 / 不做 | 初版**不做**（FollowPlayer 连续移动，瞬移极少） |
-| `t_j` 是否加抖动 | `(j+0.5)/count` / 加随机 | 初版 `(j+0.5)/count`，留作调参 |
-| `deadCountStaging`（调试读回） | 做 / 不做 | **不做**（避免引入读回停顿） |
-| 邻接发射器贴图（D3） | 共用首张 / 程序化 | 非首发射器**退化为程序化贴图**（最不意外） |
-| 是否重新启用 CullCS | 本轮启用 / 延后 | **延后**单独一轮（见 §1.5） |
-
-### 11.3 已知限制（写进公开文档）
-
-- 本轮**不引入** emitter 表 / `emitterIndex` 间接寻址（D5 决策）；
-- 每发射器贴图为单张，多发射器共用或降级为程序化贴图（D3 延后）；
-- 池耗尽时**后到的发射器会被饿死**（FCFS 的刻意取舍）。
-
----
+> 📦 **本节已移出** → [`design/emission-pool.md`](./design/emission-pool.md#11-验收标准与待定子决策)。
 
 ## 12. Step 3 落地记录与踩点（本轮）
 
-> 本节记录实现 Step 3 时确认的事实、必须修掉的隐患，以及顺带发现的遗留问题，作为 review 与回链。
+> 📦 **本节已移出** → [`issues/emission-pool.md`](./issues/emission-pool.md#12-step-3-落地记录与踩点本轮)（含 §12.5 容量缩小时 freelist 越界闪退复盘）。
 
-### 12.1 已确认的 shader 契约（本步不改 shader）
+## 13. 多发射器同点渲染定位：A+B+C 探针（2026-10-07）
 
-| 文件 | 现状 | 含义 |
-|---|---|---|
-| `EmitCS.hlsl` | `slotIndex = emitter.slotBase + deadList[deadIndex]` | freelist 的 entry 必须是**局部索引** |
-| `SimulateCS.hlsl` | `slotIndex = emitter.slotBase + dispatchThreadID.x` | 每发射器只 dispatch 自己的 `quota` 个线程 |
-| `GPUParticles.hlsli` | `EmitterData` 已含 `slotBase` / `emitterIndex` / `maxParticles` / `spawnCount` | 常量块字段齐了 |
-| `RenderVS.hlsl` | `slotIndex = instanceID`（不加 `slotBase`） | `slotBase` 由 `DrawInstanced` 的 `StartInstanceLocation` 抬升 |
+> 📦 **本节已移出** → [`issues/emission-pool.md`](./issues/emission-pool.md#13-多发射器同点渲染定位abc-探针2026-10-07)（§13.6 修法 D 定案）。
 
-### 12.2 必须在 Step 3 修掉的隐患
+## 14. 爆发触发模型与「INI 不许骗人」：本轮范围与已核实事实（2026-10-08）
 
-1. **freelist 全局 vs 局部索引**：`CreateParticleBuffer()` 现在写 `initialDeadList[slot] = slot`（全局）。
-   单发射器（`slotBase == 0`）下无害，多发射器下会让后一个发射器覆盖前一个的槽；改为第 i 段存
-   `0..quota_i-1`。
-2. **`deadCount` 初值**：现在 `deadCount[0] = totalSlots`、其余为 0；改为 `deadCount[i] = quota_i`。
-3. **`LoadEmitters()` 顺序**：`directory_iterator` 无序 → FCFS 结果不可复现；Step 3 先按文件名排序。
-4. **`ComputeTotalSlots()` 单一来源**：现在读 `front().maxParticles`；Step 3 改为 **Σ`maxParticles`（请求量）再夹
-   `ParticleCapacity`**（数值上 == Σ`quota` == `min(Σrequested, capacity)`），否则
-   `CreateParticleBuffer()` / `Draw()` 的容量判断仍以首发射器为准。**用请求量而不是 Σ`quota` 的原因见 §12.5**：
-   `quota` 只在 `LoadEmitters()` 里更新，若以它为准，`Draw()` 就检测不到容量**变大**，被 FCFS 饿死的发射器不会恢复。
+> 📦 **本节已移出** → [`issues/emission-pool.md`](./issues/emission-pool.md#14-爆发触发模型与ini-不许骗人本轮范围与已核实事实2026-10-08)（含 14.7 Step A/B/C）。
 
-### 12.3 顺带发现的遗留问题（不属于本步，别顺手改）
+## 15. 本轮落地记录与踩点（2026-10-08）
 
-- 高度雾 / 软粒子改动一度让 GPUParticles 的像素着色器**编译失败**：`ExponentialHeightFog.hlsli`
-  引用 `SampColorSampler`，而 GPUParticles 的 PS 没有声明该采样器。**已修**：`RenderPS.hlsl` 在
-  `#include ExponentialHeightFog.hlsli` **之前**声明了 `SampColorSampler`，`fxc ps_5_0` 与
-  `tools\cs-check-shaders.bat` 均为 `EXIT=0`（只剩上游 fog 的无害 `X4000`）。检查脚本原先的 include
-  根只挂了 `package\Shaders`（仅含 `Common`/`Menu`），解析不了跨 feature 的 fog 头，已改为挂
-  `build\ALL\aio\Shaders`（实机真正编译的打包树）。
-- `RenderVS.hlsl` 的软粒子 `screenUV` 与最终描画目标可能存在半像素错位（待实机验证）。
-- 当前绘制未绑定深度缓冲（`OMSetDepthStencilState(nullptr, 0)`），粒子不会穿墙遮挡。
+> 📦 **本节已移出** → [`issues/emission-pool.md`](./issues/emission-pool.md#15-本轮落地记录与踩点2026-10-08)。
 
-### 12.4 本轮落地清单（Step 3）
+## 16. 深度遮挡 + 软粒子取样修正（2026-10-08）
 
-| 文件 | 改动 |
-|---|---|
-| `src/Features/GPUParticles.h` | `EmitterDefinition` 追加 `slotBase` / `quota`（运行期，非 INI） |
-| `src/Features/GPUParticles.cpp` | `LoadEmitterIni()` 去掉 `maxParticles` 的 `ParticleCapacity` 夹取；`LoadEmitters()` 按文件名排序 + FCFS 前缀和分配并 `logger::warn`；`ComputeTotalSlots()` 改 **Σ`maxParticles` 再夹 `ParticleCapacity`**（== Σ`quota`）；`CreateParticleBuffer()` 的 freelist 改**局部索引**、`deadCount[i] = quota_i`；`BuildEmitterData()` 的 `maxParticles` 取 `quota`、`textureIndex` 仅首发射器给 0；`Draw()` 的 Emit / Simulate / Render 全改逐发射器循环，`DrawInstanced(4, quota, 0, slotBase)`；重建块内 **`LoadEmitters()` 置于 `CreateParticleBuffer()` 之前**（容量缩小时防止 freelist 越界，见 §12.5） |
-| `tools/cs-check-shaders.bat` | include 根 `package\Shaders` → `build\ALL\aio\Shaders` |
-| `package/.../Emitters/default.ini` | 补 `MaxParticles` 的池 / FCFS 语义注释 |
-| **未改** | 全部 shader（`EmitCS` / `SimulateCS` / `RenderVS` / `RenderPS` / `CullCS` / `GPUParticles.hlsli` 已支持多发射器） |
+> 📦 **本节已移出** → [`issues/soft-particles-depth.md`](./issues/soft-particles-depth.md#附particle-emission-poolmd-16--深度遮挡--软粒子取样修正设计细节版2026-10-08)。
 
-### 12.5 实机踩点：容量缩小时闪退（freelist 越界写）
+## 17. 调试读数与投影探针（2026-10-09）
 
-> 记录一次实机崩溃的根因与修复，作为回链（D2 / D5）。
+> 📦 **本节已移出** → [`issues/debug-probes.md`](./issues/debug-probes.md#附particle-emission-poolmd-17--调试读数与投影探针设计细节版2026-10-09)（读数表 / 5 模式 / 日志判读 / 门禁 / 实机待验）。
 
-**现象**：放 3 个 emitter（各 `MaxParticles=4096`，默认容量下日志 `occupying 12288 pool slot(s)`），
-在游戏内把 `ParticleCapacity` 从默认值拉到 **1024** 后**闪退**；`CommunityShaders.log` 停在重建后第一帧的
-`Origin: ... spawnCount=4 slotBase=0`，之后再无输出。
+### 17.9 发射源改写与 1/30 帧 off-by-one（2026-10-09 晚）
 
-**根因**：`Draw()` 的重建块原本是 **先 `CreateParticleBuffer()`、后 `LoadEmitters()`**：
+> 📦 **本节已移出** → [`issues/debug-probes.md`](./issues/debug-probes.md#179-发射源改写与-130-帧-off-by-one2026-10-09-晚)。
 
-- 拉小容量后 `ComputeTotalSlots()` 返回 `min(Σquota=12288, 1024) = 1024`，与 `bufferCapacity=12288` 不等，
-  于是**正确地**触发了重建；
-- 但 `CreateParticleBuffer()` 遍历的还是**上一轮**的 `emitters`（`quota` 仍是 `4096×3`，因为 `LoadEmitters()`
-  排在它后面），而 `initialDeadList` 已按新的 `totalSlots=1024` 分配。`initialDeadList[slotBase + local] = local`
-  的写入落在 `slotBase = 0 / 4096 / 8192` 三段上，即写到了 `[4096..12287]` ——
-  **越界写一个只有 1024 个元素的 `eastl::vector` → 堆损坏 → 闪退**。
-- 附带隐患：旧的 `ComputeTotalSlots() = Σquota` 里 `quota` 只在 `LoadEmitters()` 更新，所以容量**变大**时
-  `min(Σquota, capacity)` 不变，`Draw()` 检测不到变化，被 FCFS 饿死的发射器无法恢复（见 §12.2 第 4 点）。
+### 17.10 部署路径单独成册（2026-10-09 晚）
 
-**修复**（两处，均在 `src/Features/GPUParticles.cpp`）：
+> 📦 **本节已移出** → [`reference/deployed-paths.md`](./reference/deployed-paths.md)（三份树 / 拷贝清单 / live ini 才是权威副本 / `Emitters\backup\` 不被扫描的依据 / 哈希核对配方）。
 
-1. `ComputeTotalSlots()` 改用 **Σ`maxParticles`（INI 请求量）再夹 `ParticleCapacity`**。请求量是 INI 内容、不随
-   容量变化，因此该值能**双向**反映 `ParticleCapacity`（缩小 / 放大都会变），`Draw()` 的容量判断恢复可靠。
-   FCFS 之后 Σ`quota` 恰等于 `min(Σrequested, capacity)`，与它数值一致，`CreateParticleBuffer()` 仍可用它定尺寸。
-2. `Draw()` 重建块**先 `LoadEmitters()`、再 `CreateParticleBuffer()`**：先按新容量重算每发射器 `quota`，再按新
-   `quota`（此时 `Σquota == totalSlots`）填 freelist / `deadCount`，彻底消除"用旧 quota 填新尺寸 buffer"的越界。
+### 17.11 干预式投影探针：每一项都能单独切掉（2026-10-10）
 
-**验证**：`tools/cs-build-task.bat` 零诊断、DLL 复制到 `build\ALL\aio\SKSE\Plugins\`；实机复测——
-缩小容量 → 无闪退、日志出现 FCFS 截断告警；放大容量 → 先前被饿死的发射器恢复配额。
-
-> 备注：`LoadEmitters()` 会清空并重建 `emitters`，所以容量变化时会重置运行期状态（`prevPosition` / 余额累加器）。
-> 这是既有设计（重建本就走这条路径），本轮不改；若后续实机发现粒子"瞬移"，再单独处理（对齐 §11.2 的瞬移子决策）。
+> 📦 **本节已移出** → [`issues/debug-probes.md`](./issues/debug-probes.md#1711-干预式投影探针每一项都能单独切掉2026-10-10)（11 模式表 / `Camera Origin` 三选项 / 位预算 / 订正 / 实机待验）。

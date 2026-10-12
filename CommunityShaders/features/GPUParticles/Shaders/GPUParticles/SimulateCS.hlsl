@@ -21,6 +21,10 @@ cbuffer PerFrameCB : register(b1)
 	// but the block must stay byte for byte identical to that struct and to the
 	// copies in EmitCS.hlsl / RenderVS.hlsl / CullCS.hlsl.
 	float4 GPUParticles_CameraPosAdjust;
+	// The projection probe's injected position (docs/particle-emission-pool.md section 17).
+	// Declared here only to keep the block identical to PerFrameData; RenderVS.hlsl is its one
+	// consumer, and a simulation that read it would defeat the point of the probe.
+	float4 GPUParticles_DebugParticlePos;
 };
 
 // Advances one slot per thread. Thread j owns local slot j of this emitter, i.e.

@@ -1,11 +1,14 @@
 # 技术方案：新 GPU 粒子系统（PLAN §5 独立版）
 
-本文是 PLAN.md 的 §5「技术方案」独立版。文中出现的 §6 / §9 等交叉引用仍指 PLAN.md 的对应章节；PLAN.md 的 §5 位置保留一份简表与回链。
+> 📚 [文档中心](../README.md) > design/ > 本文
 
-> 「方向 A」（贴图采样 / 软粒子 / 颜色·尺寸曲线）的**实施计划**（改动文件、实施顺序、验收、决策点）见 PLAN.md **§16**；
-> 性能问题与优化路线见 PLAN.md **§17**；版本基线与「全黑」结论见 PLAN.md **§18**；
-> 掉帧根因（`Reset()` 每帧重编译）与修复见 PLAN.md **§19**；
-> **§5.8 视锥剔除的落地**（改动清单 / 实现细节 / 验证记录 / 实机步骤）见 PLAN.md **§20**。
+本文是 [`PLAN.md`](../PLAN.md) 的 §5「技术方案」独立版。文中出现的 §6 / §9 等交叉引用仍指 `PLAN.md` 的对应章节；`PLAN.md` 的 §5 位置保留一份简表与回链。
+
+> 「方向 A」（贴图采样 / 软粒子 / 颜色·尺寸曲线）的**实施计划**（改动文件、实施顺序、验收、决策点）见 [`design/appearance-features.md`](./appearance-features.md)；
+> 性能问题与优化路线见 [`issues/performance.md`](../issues/performance.md)；
+> 版本基线见 [`reference/environment.md`](../reference/environment.md)，「全黑」结论见 [`issues/deferred-state-backup.md`](../issues/deferred-state-backup.md)；
+> 掉帧根因（`Reset()` 每帧重编译）与修复见 [`issues/performance.md`](../issues/performance.md)；
+> **§5.8 视锥剔除的落地**（改动清单 / 实现细节 / 验证记录 / 实机步骤）见 [`design/culling-indirect.md`](./culling-indirect.md)。
 
 ## 5. 技术方案：新 GPU 粒子系统
 
@@ -113,12 +116,33 @@ struct EmitterData {
 > - **MVP 决定（已定，见 §9）**：第一版**只实现 `Additive`**，天然规避排序难题；`Alpha` / `Premultiplied` 留到"能力扩展"阶段。
 > - **软粒子（soft particle）**：像素着色器采样 CS 场景深度，与粒子片元深度做差做边缘淡出 —— 体积光的必要前提（MVP 之后）。
 
-#### 5.4.1 软粒子实现（2026-09-29 复核：CS 已把深度绑到 PS `t17`）
+#### 5.4.1 软粒子实现（2026-09-29 复核：CS 已把深度绑到 PS `t17`）——**2026-10-08 修订：UV 改走 `positionCS`，并新增深度遮挡**
 
 > **状态：已落地**（2026-09-29）。落点：`src/Features/GPUParticles.cpp`（解析 `[Appearance] Softness` /
-> `SoftenNearFade`）、`features/GPUParticles/Shaders/GPUParticles/RenderVS.hlsl`（`TEXCOORD1` 屏幕 UV +
-> `TEXCOORD2` 视空间深度）、`RenderPS.hlsl`（`SharedData::GetScreenDepth`）。
+> `SoftenNearFade`）、`features/GPUParticles/Shaders/GPUParticles/RenderPS.hlsl`（`SharedData::GetScreenDepth`，
+> 粒子自身深度由 **PS 自己的 `SV_POSITION.z`** 得出，见下方 2026-10-09 修订）。
 > 实施细节、布局与验证记录见 `PLAN.md` **§16.3** / **§16.8**。
+
+> **2026-10-09 修订**（详见 `PLAN.md` **§36.2** / `docs/particle-emission-pool.md` **§17.5**）：
+> `viewDepth` 这条 VS `TEXCOORD2` → PS 的通道**整体删除**。它由 `-viewPosition.z` 得到，
+> 而那个符号**依赖视空间手性**（前向为 −Z 才成立），实测得到的是负值 ⇒ `fade` 恒 1 ⇒
+> **软粒子静默失效**。现在 PS 用 `SharedData::GetScreenDepth(input.positionCS.z)`：
+> `SV_POSITION.z` 就是写进深度缓冲的值（遮挡 pass 把它交给硬件深度测试），与场景深度过的是
+> **同一个**线性化 ⇒ 相减不含任何手性假设。`screenUV`（`TEXCOORD1`）保留，仅作 `Soft Particle UV`
+> 探针的对照路径。同轮还新增了「投影探针 + 面板读数」这一整套调试工具（`§17.2`–`§17.4`）。
+
+> **2026-10-08 修订**（详见 `PLAN.md` §35 / `docs/particle-emission-pool.md` §16）：
+> 1. **取样点换了**：`FrameBuffer::ViewToUV` 那条 NDC→UV 链实测**错位**（`PLAN.md` §31.9 #1：`Softness`
+>    改了没反应、`Softness = 1000` 时粒子团中央出现「玩家影子」）。默认改为 **PS 里用 `positionCS.xy`
+>    直接 `Load` 深度纹理** —— 视口是全屏 ⇒ 它**就是**深度纹素坐标，不经 NDC→UV→动态分辨率换算。
+>    旧路径保留为**临时探测开关**（面板 `Soft Particle UV`），实机对照一次后删掉错的那条。
+> 2. **新增深度遮挡**：`GPUParticles::Draw()` 把
+>    `depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].views[0]` 绑成 OM 的 DSV，并挂一个
+>    `DepthWriteMask = ZERO` 的深度状态（`LESS_EQUAL`，非 reversed Z），逐发射器可覆盖
+>    （`[Emitter] DepthTest = Inherit | On | Off`）。用的是**硬件逐像素深度测试**，不是 PS `discard`。
+> 3. **两个绑定的互斥**：D3D11 不允许同一纹理同时是 DSV 与 SRV，绑 DSV 时运行时会**静默解绑**
+>    同一资源上的 SRV ⇒ 必须把 `t17` 读深度与 DSV 的关系当成一条**待观测项**（TB 开启时 `t17` 是它
+>    自己的 16 位深度副本，不冲突），并在 Draw() 结束后重绑 `t17`。
 
 曾经设想的写法是「feature 自己调 `Util::GetCurrentSceneDepthSRV(false)` 拿 R32_FLOAT → 自己绑到 PS → 自己线性化」。
 **复核后不采用**，因为 CS 已经把这件事做完了：
@@ -135,9 +159,19 @@ struct EmitterData {
 ```hlsl
 #include "Common/SharedData.hlsli"
 
-// particleDepth：VS 传入的视空间正深度（-viewPosition.z）
-// screenUV     ：VS 传入的屏幕 UV（FrameBuffer::ViewToUV）
-float sceneDepth = SharedData::GetScreenDepth(screenUV);
+// particleDepth：像素自己的 NDC 深度（SV_POSITION.z）过同一个线性化 ——
+//                 与场景深度同域、同量纲，不含任何视空间手性假设
+// screenUV     ：VS 传入的屏幕 UV（FrameBuffer::ViewToUV）—— 实测错位，仅探测用
+const uint  kSoftUVPositionCS = 1u;   // GPUParticles_Flags 的 bit0
+float particleDepth = SharedData::GetScreenDepth(input.positionCS.z);
+float sceneDepth;
+if ((GPUParticles_Flags & kSoftUVPositionCS) != 0u) {
+    // 默认路径：光栅化自己的像素坐标 == 深度纹素坐标（视口全屏）
+    float raw = SharedData::DepthTexture.Load(int3(int2(input.positionCS.xy), 0)).x;
+    sceneDepth = SharedData::GetScreenDepth(raw);
+} else {
+    sceneDepth = SharedData::GetScreenDepth(screenUV);
+}
 float fade = saturate((sceneDepth - particleDepth) / emitter.softness);
 color *= fade;
 ```
@@ -145,7 +179,11 @@ color *= fade;
 要点：
 
 1. **同一空间直接相减**：`GetScreenDepth` 内部是 `CameraData.w / (-depth * CameraData.z + CameraData.x)`，
-   得到的是**视空间线性深度**，与 `-viewPosition.z` 同量纲，无需额外变换。
+   得到的是**视空间线性深度**。粒子这一侧**不再**由 VS 传 `-viewPosition.z` ——
+   那个符号依赖视空间手性、且实测把 `fade` 变成了恒 1（软粒子静默失效）；
+   现在用像素自己的 `SV_POSITION.z`（**就是**写进深度缓冲的值，遮挡 pass 证明了它与缓冲同域）
+   过**同一个** `GetScreenDepth()`，
+   详见 `docs/particle-emission-pool.md` **§17.5** / `PLAN.md` **§36.2**。
 2. **不必处理 `TERRAIN_BLENDING` 分支**：`UpdateSharedData` 传入 `prefer16bit = true`，拿到的永远是
    `R16_UNORM` 视图；`SharedData::DepthTexture` 声明为 `Texture2D<float4>` 并用 `.Load()`，
    unorm 会自动归一化 —— 这正是 `D3D.h` 中 `prefer16bit` 注释所称的「pixel shaders via slot 17」用法。
@@ -156,6 +194,10 @@ color *= fade;
    `t17`（深度）与 `b5`（SharedData 所在 CB 槽）不在保存范围，因此读深度不会与备份 / 恢复冲突。
 6. **深度不可用时的兜底**：原始深度读到 `0` 时 `GetScreenDepth` 返回极大值（远平面），
    `fade` 自然为 1（不淡出）—— 可接受，无需特判。
+7. **与遮挡的耦合（2026-10-08 新增）**：遮挡绑 `kMAIN` 的 DSV，而软粒子读 `t17`。两者是
+   **同一张纹理**时 D3D11 只允许其中之一（资源级互斥）：绑 DSV 会把 `t17` 的 SRV 静默解绑，
+   软粒子当帧 `fade` 行为不可信。`GPUParticles::Draw()` 因此打**一行**诊断（DSV 是否拿到、
+   两个深度状态是否建好、`t17` 与 DSV 是否同资源）并在结束后重绑 `t17`。
 
 **三种混合的具体含义与取舍**（= 配置文件 `BlendMode` 字段的可选值，**写进公开文档**）：
 

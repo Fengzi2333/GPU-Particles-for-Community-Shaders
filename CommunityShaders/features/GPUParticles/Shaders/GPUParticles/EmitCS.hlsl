@@ -37,6 +37,9 @@ cbuffer PerFrameCB : register(b1)
 	// but the block must stay byte for byte identical to that struct and to the
 	// copies in SimulateCS.hlsl / RenderVS.hlsl / CullCS.hlsl.
 	float4 GPUParticles_CameraPosAdjust;
+	// The projection probe's injected position (docs/particle-emission-pool.md section 17):
+	// declared only to keep the block identical to PerFrameData, read only by RenderVS.hlsl.
+	float4 GPUParticles_DebugParticlePos;
 };
 
 // Returned by GPUParticles_AcquireSlot() when the emitter already holds its whole
@@ -123,6 +126,9 @@ ParticleData GPUParticles_Spawn(uint seed, float3 worldOrigin)
 	// position stays in absolute world space here: SimulateCS.hlsl integrates it in
 	// that same space, so a moving camera never leaks into the particle motion. The
 	// camera relative conversion is done by the consumers (RenderVS.hlsl and
-	// CullCS.hlsl), each subtracting the current FrameBuffer::CameraPosAdjust.
+	// CullCS.hlsl), each subtracting PerFrameData::cameraPosAdjust - our own per frame
+	// block, filled by GPUParticles::Draw() - and NOT FrameBuffer::CameraPosAdjust out
+	// of the engine's register(b12) block, which is not guaranteed to hold the active
+	// camera for those stages (docs/particle-emission-pool.md section 28).
 	particles[slotIndex] = particle;
 }

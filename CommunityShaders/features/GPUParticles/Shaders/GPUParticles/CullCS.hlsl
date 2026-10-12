@@ -39,6 +39,9 @@ cbuffer PerFrameCB : register(b1)
 	uint GPUParticles_FrameIndex;
 	uint GPUParticles_Padding0;
 	float4 GPUParticles_CameraPosAdjust;
+	// The projection probe's injected position (docs/particle-emission-pool.md section 17):
+	// declared only to keep the block identical to PerFrameData, read only by RenderVS.hlsl.
+	float4 GPUParticles_DebugParticlePos;
 };
 
 [numthreads(64, 1, 1)] void main(uint3 dispatchThreadID : SV_DispatchThreadID)

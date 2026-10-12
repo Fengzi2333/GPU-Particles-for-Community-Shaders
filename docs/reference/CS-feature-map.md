@@ -1,6 +1,8 @@
 # CommunityShaders 特性对照表（CS Feature Map）
 
-> 配套文档：[`PLAN.md`](./PLAN.md)（主方案）。
+> 📚 [文档中心](../README.md) > reference/ > 本文
+>
+> 配套文档：[`PLAN.md`](../PLAN.md)（总纲） · [`design/tech-design.md`](../design/tech-design.md)（技术方案）。
 > 本文系统梳理 CommunityShaders（CS）已有的能力，逐条对照本项目 **GPU 粒子系统**的
 > 设计需求，标注「🟢 直接复用 / 🟡 参考改写 / 🔴 自研」，用于**避免重复造轮子**，
 > 并作为后续开发时的**速查参考**。
