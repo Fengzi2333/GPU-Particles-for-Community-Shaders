@@ -26,6 +26,37 @@ struct ParticleData
 	float3 padding;      // keeps the struct at 64 bytes
 };
 
+// The per emitter data the RENDER path needs.
+//
+// Why a second struct: EmitterData is a constant buffer, and the constant buffer
+// packing rules give a float3 sixteen bytes while a structured buffer gives it
+// twelve. The same field list therefore has two different layouts, and a single
+// declaration cannot serve both. This one is written for a structured buffer and
+// every member is a float4 or a uint4, so it happens to have the same layout as a
+// constant buffer would give it - which is what lets the render path read the
+// emitters out of one buffer and index them by the particle's emitterIndex.
+//
+// The render path needs it because several emitters are now drawn in ONE call:
+// the vertex shader no longer has a per emitter constant buffer to read, so it
+// looks the emitter's curves up here, and the pixel shader looks the sprite's
+// texture slice and the soft particle distances up here.
+//
+// Mirrored by GPUParticles::EmitterRenderData in src/Features/GPUParticles.h.
+struct EmitterRenderData
+{
+	float4 sizeKeys[4];   // four point size curve, same stops as EmitterData::sizeKeys
+	float4 colorKeys[4];  // four point RGBA tint curve
+	float4 position;      // emission origin in world space; the projection probe reads it
+	float4 softParams;    // x = softness (depth fade distance), y = softenNearFade
+	uint4 slotParams;     // x = sprite index in the texture array (the slice the shader samples), y = emitter index, z = pool slot base, w = quota
+	float4 uvScale;       // x, y = the sprite's size relative to the texture array slice
+	// The lighting. x = the lit amount (0 = the sprite is self lit, 1 = the scene's
+	// lighting decides its colour), y = the shadow strength (0 = the shadow map is
+	// not read at all), z = the emissive amount (how much light the particle makes
+	// itself) and w is reserved.
+	float4 lightParams;
+};
+
 struct EmitterData
 {
 	float3 position;     // emission origin, absolute world space; consumers subtract PerFrameData::cameraPosAdjust
@@ -55,6 +86,23 @@ struct EmitterData
 	uint maxSpawnPerFrame;   // hard cap on the particles spawned in a single frame
 	uint spawnCount;         // particles EmitCS.hlsl should spawn this frame
 	uint emitterIndex;       // index into the per emitter freelist heads
+	// Data driven shape block. Mirrors GPUParticles.h:ShapeDefinition field for field;
+	// EmitCS.hlsl derives the local frame from direction and samples the volume or the
+	// surface according to shapeMode. Nothing here is per emitter kind: the same fields
+	// describe every shape, and pointCloud entries arrive through EmitCS.hlsl's t0.
+	float3 halfExtents;      // Box half extents in the emitter's local frame
+	float shapeHeight;       // Cone / Cylinder height along +Z
+	float3 shapeScale;       // local scale applied to point cloud entries
+	float shapeJitter;       // volume jitter radius around point cloud entries
+	uint shapeType;          // 0 Sphere, 1 Box, 2 Cone, 3 Cylinder, 4 PointCloud, 5 Mesh
+	uint shapeMode;          // bit0 Volume, bit1 Surface, bit2 Sequential
+	float surfaceBias;       // surface probability when both mode bits are set
+	uint pointCount;         // point cloud entries; 0 falls back to a sphere
+	// Render group bookkeeping. x is the first entry this emitter owns inside its
+	// render group's sorted list; the sort passes offset their array accesses with
+	// it, which is what lets several emitters share one histogram and one set of
+	// per bin counters - and therefore lets the whole group be sorted as one list.
+	uint4 groupParams;
 };
 
 // Four point, evenly spaced linear curve: keys[i] is the value at t = i / 3.

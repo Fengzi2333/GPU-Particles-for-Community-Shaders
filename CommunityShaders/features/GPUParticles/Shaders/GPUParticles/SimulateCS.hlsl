@@ -25,6 +25,14 @@ cbuffer PerFrameCB : register(b1)
 	// Declared here only to keep the block identical to PerFrameData; RenderVS.hlsl is its one
 	// consumer, and a simulation that read it would defeat the point of the probe.
 	float4 GPUParticles_DebugParticlePos;
+	// The matrices RenderVS.hlsl projects with, copied verbatim out of the engine's per frame
+	// buffer by GPUParticles::Draw() (docs/issues/camera-space-saga.md section 39.11). Declared
+	// for the same layout reason as the field above; this pass reads none of them - the simulation
+	// stays in absolute world space and never involves the camera at all.
+	row_major float4x4 GPUParticles_CameraView;
+	row_major float4x4 GPUParticles_CameraProj;
+	row_major float4x4 GPUParticles_CameraViewProj;
+	row_major float4x4 GPUParticles_CameraViewInverse;
 };
 
 // Advances one slot per thread. Thread j owns local slot j of this emitter, i.e.

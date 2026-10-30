@@ -406,8 +406,15 @@ void Deferred::DeferredPasses()
 	if (globals::features::effects11.loaded)
 		globals::features::effects11.DrawVolumetricRays();
 
+	// The particles themselves are drawn in the post processing pass, after the
+	// scene's ambient occlusion and its fog have been composited: those read the
+	// BACKGROUND geometry's depth, so particles that were in the colour buffer
+	// before the composite inherit the background's occlusion contour and the
+	// background's fog. What happens here is the capture of the viewport the scene
+	// was rasterised with, which the post processing pass needs because it runs
+	// with the viewport of whatever the engine did last.
 	if (globals::features::gpuParticles.loaded)
-		globals::features::gpuParticles.Draw();
+		globals::features::gpuParticles.OnDeferredPassEnded();
 }
 
 void Deferred::EndDeferred()
@@ -573,6 +580,14 @@ void Deferred::CopyShadowLightData()
 
 	ID3D11ShaderResourceView* srv = directionalShadowLights->srv.get();
 	context->PSSetShaderResources(98, 1, &srv);
+
+	// The frame this directional shadow data was uploaded on. It is recorded by the
+	// PRODUCER - the pass that writes the buffer - so it cannot be a consumer's
+	// guess dressed up as one. The GPUParticles shadow diagnostic prints it next
+	// to the frame it measured on, which is what tells "the data is stale" apart
+	// from "the data is wrong" (docs/design/lighting-parameter-audit.md).
+	if (globals::state)
+		directionalShadowLightFrame = globals::state->frameCount;
 }
 
 void Deferred::ClearShaderCache()

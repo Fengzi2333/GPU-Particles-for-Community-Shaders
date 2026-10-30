@@ -2,6 +2,7 @@
 
 #include "../I18n/I18n.h"
 #include "Deferred.h"
+#include "GPUParticles.h"
 #include "HDRDisplay.h"
 #include "Hooks.h"
 #include "State.h"
@@ -1673,6 +1674,18 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 {
 	auto& upscaling = globals::features::upscaling;
 	auto upscaleMethod = upscaling.GetUpscaleMethod();
+
+	// The particles are drawn first, before the upscale and before the tone
+	// mapping: the scene's ambient occlusion and its fog are composited into the
+	// colour buffer before this point and read the BACKGROUND geometry's depth,
+	// so particles that were already in the colour buffer inherit the
+	// background's occlusion contour and the background's fog. Drawing them here
+	// keeps them out of that composite and still leaves them in front of the tone
+	// mapping.
+	//
+	// This hook owns the engine call site, so the GPU particles feature draws
+	// through it instead of installing a second patch on the same instruction.
+	globals::features::gpuParticles.DrawForPostProcess(a_target);
 
 	if (upscaling.ShouldUseFrameGenerationThisFrame())
 		upscaling.CopySharedD3D12Resources();

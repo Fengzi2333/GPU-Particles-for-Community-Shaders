@@ -4,8 +4,10 @@
 >
 > 「开了 Follow Player 反而一个粒子都看不见」开始的连环排查：从坐标空间误用、相机相对换算，
 > 到 `b12` 的 `CameraView` 矩阵、绘制时未绑深度缓冲。含 §22–§31 全过程。
-> **§39（2026-10-11）**：仍在进行中的「粒子云相对地形漂移」——定位到粒子那次 draw 的**视图变换**，
-> 并给出「矩阵自包含」的修法方向与设计讨论。
+> **§39（2026-10-11）**：「粒子云相对地形漂移」——定位到粒子那次 draw 的**视图变换**，
+> 并把矩阵改为**自包含**（三份来源 + 面板 `Matrix Source` 切换，实现与门禁见 §39.10）。
+> **§40（2026-10-18）是最终结论**：矩阵 / 相机 / 投影链全部正确，真正错的是粒子 pass
+> **自己设的 viewport**（NDC→像素这一层，所有 NDC 空间探针都看不到它）。修法与教训见 §40.4/§40.5。
 > 原出处：`PLAN.md` §22–§31（本次整理**原样搬移**，仅调整标题层级；§39 为新增，无原出处）。
 > 相关设计：[MVP 蓝图](../design/mvp-blueprint.md) · [技术方案](../design/tech-design.md) · [外观功能](../design/appearance-features.md)
 
@@ -150,6 +152,12 @@ CS 的每个 feature 都显式减掉眼睛位置（`LightLimitFix::SetLightPosit
 ---
 
 ## 24. 任务：暂时停用自定义视锥剔除（CullCS，2026-10-01 续）
+
+> **2026-10-18 恢复后又停用**：§40 定位到视口根因后曾恢复剔除（改为每发射器一次、不再读 `register(b12)`，
+> 见 [design/culling-indirect.md §20.15](../design/culling-indirect.md)），但实机发现引擎 / CS 自身剔除 +
+> 硬件深度测试已经覆盖可见性，自建剔除没有收益，且开启时 `Upscaling::EncodeTexture` 计时出现未解释的累积。
+> 结论：**不需要额外剔除**，代码整块保留注释，见 [§20.16](../design/culling-indirect.md)。
+> 下面保留 2026-10-01 的停用记录。
 
 > 背景：引擎自身的视锥剔除已经能把屏幕外粒子挡在绘制之前，[§20](../design/culling-indirect.md) 引入的自定义 CullCS
 > 剔除因此成了重复劳动，还额外带来两份运行时着色器编译（CullCS.hlsl 与 RenderVS.hlsl
@@ -1042,3 +1050,425 @@ context->OMSetDepthStencilState(nullptr, 0);
 **§39.7 第 1 步的判据**：若两次 draw 的 slot 12 是同一个缓冲且 `CameraView` 逐元素相同，则本节的绑定假设被否，
 嫌疑回到「粒子 pass 实际读到的缓冲内容在 draw 前被覆写」——两种情形都指向同一个修法（自包含），
 所以**修法不必等判别结果**，但判别结果决定是否还有第二处要改。
+
+### 39.9 落地方案（2026-10-11，用户已定：三份矩阵都注入 + GUI 切换，实测决定）
+
+§39.8 否掉了两段式；§39.4 的槽位差异则说明**不能靠"绑对一次 b12"来解决**——唯一稳的做法是
+**让粒子 pass 自包含**：把矩阵放进我们自己的 `PerFrameData`（`register(b1)`），shader 完全不读 `b12`。
+由于"哪一份矩阵才是地形真正在用的"无法靠推理定案，**三份都注入，并在面板里做运行期切换**，
+一次游戏会话内四种组合即可对照（沿用 §38 的"可干预开关"方法论）。
+
+| # | 源 | 取值 | 用途 |
+|---|---|---|---|
+| 0 | **缓存快照（默认）** | `frameBufferCached.GetCameraView()` / `GetCameraProj()`（jittered） | 与出处一致，改动最小 |
+| 1 | **相机对象自建** | `RE::Main::WorldRootCamera()->GetRuntimeData().worldToCam` + 由 `GetCameraProjUnjitteredInverse()` 反解 | 唯一不依赖任何缓冲快照 / Map-Unmap 时序 |
+| 2 | **剔除抖动** | `frameBufferCached` 的 unjittered 版本（`GetCameraView` + 反解的 unjittered proj） | 排除抖动矩阵造成的单帧差 |
+
+`PerFrameData` 因此扩容为（48 → 240 B，全部 16 B 对齐，仍满足常量缓冲打包规则）：
+
+```text
+float2 deltaTimeAndTime;  uint frameIndex;  uint padding0;      // 0..15
+float4 cameraPosAdjust;                                          // 16..31
+float4 debugParticlePos;                                         // 32..47
+float4x4 cameraView;        // 源相关                                48..111
+float4x4 cameraProj;        // 源相关                               112..175
+float4x4 cameraViewProjUnjittered;  // 给 RenderPS 的雾用            176..239
+```
+
+同时把 `Source::CameraViewProj` 这条渲染路径从 shader 里移除，改由 CPU 写入**同一个选择器**决定的
+`cameraView` / `cameraProj`，避免"选择器被绕过"这类新坑。`EmitCS` / `SimulateCS` / `CullCS` 三处块布局
+必须同步扩容（它们不读矩阵，但布局必须逐字节一致）。
+
+**修完的验收判据**（§39.7 第 1 步改为可自动判定，不再依赖目测）：
+
+1. `Mode = Emitter centre` + `Position = player`，绕着玩家转一圈：云钉在玩家身上，屏幕位移 **< 2 px**；
+2. 四个矩阵源各切一次，**记录"相对地形的位移"**，位移为 0 的那一个就是地形真正在用的那对矩阵；
+3. `DIAG` 的 `probeNdc` 与屏幕实测像素一致（±2 px）。
+
+> 本轮**只改文档**，代码改动等这份设计确认后单独提交；改动前的门禁命令按
+> [`reference/deployed-paths.md`](../reference/deployed-paths.md) 执行。
+
+### 39.10 落地记录（2026-10-11，三份矩阵 + GUI 切换已实现并通过门禁）
+
+按用户决定（"取哪个矩阵不好说，都写上，GUI 加切换，测过才知道"）实现。
+
+**矩阵源（`GPUParticles::MatrixSource`）**
+
+| # | 枚举值 | 取值 | 角色 |
+|---|---|---|---|
+| 0 | `CachedUnjittered` | `frameBufferCached.GetCameraView()` + `GetCameraProjUnjitteredInverse().Invert()` | 参考（默认，未抖动） |
+| 1 | `CameraObject` | `WorldRootCamera()->worldToCam`（行归一化）+ 由 `NiFrustum` 重建投影 | 唯一非缓冲快照来源 |
+| 2 | `CachedJittered` | `frameBufferCached` 的 `GetCameraView()` + `GetCameraProj()` | 探针（旧 b12 那一份） |
+
+无法解析（相机对象缺失 / 视锥不可用）时**回落到参考对**，而不是上传半空矩阵：错的投影会画出错的云，
+空矩阵什么都不画。
+
+**块布局（`PerFrameData` 48 → 304 B，全部 16 B 对齐）**
+
+```text
+  0..15   float2 deltaTimeAndTime; uint frameIndex; uint padding0;
+ 16..31   float4 cameraPosAdjust;
+ 32..47   float4 debugParticlePos;
+ 48..111  float4x4 cameraView;
+112..175  float4x4 cameraProj;
+176..239  float4x4 cameraViewProjUnjittered;
+240..303  float4x4 cameraViewInverse;
+```
+
+`GPUParticles.h` 用 `static_assert(offsetof(...))` 把上面每个偏移与 `sizeof == 304` 钉住；
+`RenderVS.hlsl` 声明到 `cameraViewInverse`（探针 7 用它），`EmitCS` / `SimulateCS` / `CullCS`
+三处同步声明到同一长度（不读矩阵，但布局必须逐字节一致），`RenderPS.hlsl` 仍只声明前 16 B。
+
+**改动清单**
+
+| 文件 | 改动 |
+|---|---|
+| `src/Features/GPUParticles.h` | 新增 `enum class MatrixSource`；`Settings::MatrixSourceProbe`（进 JSON）；`PerFrameData` 追加 4 个 `float4x4` + 5 条 `static_assert`；新增 `ResolveCameraMatrices()` 声明与 `lastPerFrame` / `lastPerFrameValid` 成员 |
+| `src/Features/GPUParticles.cpp` | 新增 `viewMatrixInverse()`（正交矩阵转置）；新增 `ResolveCameraMatrices()` 三分支；`Draw()` 填充矩阵与逆、保存 `lastPerFrame`；`DIAG` 增 `matrixSrc=`，新增 **DIAGM** 行同时打印 `b1ViewRot` / `b12ViewRot`（行归一化）与两侧投影对角线；`DrawSettings()` 新增 **Matrix Source** 下拉框；CPU 侧 NDC 预测改用 `ProjectToNdcUploaded()`（读我们自己的块）；**移除** VS 的 `register(b12)` 绑定（PS 仍绑，供雾的编译期引用） |
+| `features/.../RenderVS.hlsl` | 删除 `#include Common/FrameBuffer.hlsli`；块扩到 304 B；`WorldToView` → `mul(GPUParticles_CameraView, …)`；`CameraProj` → `GPUParticles_CameraProj`；探针 7 改用我们自己的逆矩阵；`ViewToUV` 改由 `positionCS` 推导 |
+| `features/.../CullCS.hlsl` | 删除 FrameBuffer include；块同步；`viewProj = mul(GPUParticles_CameraProj, GPUParticles_CameraView)` |
+| `features/.../EmitCS.hlsl` / `SimulateCS.hlsl` | 块同步扩容（仅声明与注释，不读矩阵） |
+| `RenderPS.hlsl` | **未改动**：只声明前 16 B；雾走 `GetExponentialHeightFogNoVolumetric`，其 `useScreenPosition = false` ⇒ 不执行 `GetSceneDepthForFog`，故不读 `FrameBuffer::CameraViewProj` |
+
+**门禁实测**
+
+| 检查 | 结果 |
+|---|---|
+| fxc 7 个 stage（`vs_5_0` ×2、`ps_5_0` ×2、`cs_5_0` ×3） | **全部 EXIT=0**；只有两条历史 warning（`ExponentialHeightFog.hlsli:46` X4000）与一条历史 `EmitCS` X4000 |
+| `tools\cs-build-task.bat` | `TASK_BUILD_EXIT=0`（0 error / 0 warning） |
+| `tools\cs-prepare-shaders.bat` | `PREPARE_SHADERS_EXIT=0` |
+| `tools\cs-build-gpuparticles-addon.bat` | `GPUPARTICLES_ADDON_DONE`（DLL + 5 个 shader + `GPUParticles.ini` + `default.ini`） |
+
+**实机验收（待用户执行）**：站定 → `Mode = Emitter centre` + `Position = player` → 绕玩家转一圈，
+云应钉在玩家身上（屏幕位移 **< 2 px**）；然后**四个矩阵源各切一次**，记录"相对地形的位移"，
+位移为 0 的那一个就是地形真正在用的那对矩阵。日志侧对照 `DIAG matrixSrc=` 与 `DIAGM` 的
+`b1ViewRot` / `b12ViewRot`：两者若不等，说明共享寄存器的内容确实与我们的块不同。
+
+> ⚠️ 一条**未闭合**的遗留：§39.9 曾提出删掉 `GPUParticles.cpp` 的
+> `SetCameraData(WorldRootCamera(), 1)`（§30.1 已证其对位置 inert）。本轮**未删**——它与"矩阵来源"
+> 没有因果关系，留待矩阵源定案后一并清理。
+
+### 39.11 纠错：§39.10 那三个矩阵源**全部是错的**，重做为"零推导"取法
+
+用户实机把三个源各试一次，结论：**三个都不对**。逐条复盘后确认**全部是 §39.10 自己的 bug**，
+不是引擎的问题，必须落档以免再犯：
+
+| 源 | 用户现象 | 根因（我的错） |
+|---|---|---|
+| `Cached unjittered`（当时的面板默认） | `world=player` **找不到云**；`world=camera` 云在相机上 | 我对 `GetCameraProjUnjitteredInverse()` 又求了一次逆。**引擎把未抖动投影只以"逆"的形式存着**——它的对角是投影对角的**倒数**（`0.8391 / 0.47199 = 1/1.19175, 1/2.11867`）。再逆一次得到退化的半空矩阵：`world−eye = 0` 仍能投到屏幕中心（所以"云在相机上"可见），而距相机 319 单位的云被压没了（所以"找不到云"）。**两个现象同源于一个坏投影** |
+| `Camera object (worldToCam + frustum)` | 极远、`render=(0,0,0)` 时像在世界原点，旋转影响最重 | 我用 `fRight−fLeft` 当宽高比、`fTop−fBottom` 当视角，再把后者当半角 `tan`。**这两个量在原版里不是这个含义**，投影尺度整体错掉 |
+| `Cached jittered` | 仍有旋转 bug | 它读的 `GetCameraView()`/`GetCameraProj()` **就是旧出货路径读的同一对值** ⇒ 复现旧症状是预期的，不含新信息 |
+
+**同时撤回 §39.4 / §39.5 / §39.9 的一个错误推论**：我曾断言"地形深度 draw 的 slot12 是紧凑布局、
+与粒子的 `FrameBuffer` 全布局不是同一个缓冲"。用户 dump 里那两行 `ScreenProj @0` / `ViewProj @128`
+**就是** `FrameBuffer` 的成员（`CameraViewProj` 正在 128，`CameraViewProjUnjittered` 在 192 = 64+128），
+RenderDoc 只是只列该 draw 引用到的成员。**"共享寄存器被换过"这条没有任何直接证据。**
+
+**重做后的取法（零推导）**
+
+| 决策 | 内容 |
+|---|---|
+| 取源 | **每帧从引擎 per-frame 缓冲回读**（`ReadEnginePerFrameBuffer()` 复用为参考源），逐字节拷贝 `CameraView` / `CameraProj` / `CameraViewProj` / `CameraViewInverse`。不求逆、不重建、不归一化 |
+| 不再有"三个源" | `MatrixSource` 只剩两项，且**只决定表达式怎么算**，不决定取哪份矩阵：`CachedPair`（`mul(cameraProj, mul(cameraView, p))`）与 `TerrainViewProj`（引擎预乘的 `mul(cameraViewProj, p)`，即地形几何 draw 用的那一个） |
+| 块布局 | `PerFrameData` 304 B：`cameraView@48` / `cameraProj@112` / **`cameraViewProj@176`** / `cameraViewInverse@240`（原来的 `cameraViewProjUnjittered` 位置改为引擎预乘矩阵，^C++ 侧与 4 个 shader 同步） |
+| 选择器 | bit 5（`kPerFrameFlagTerrainViewProj`），与 bit 0（软粒子 UV）、bits 1-4（投影探针）共用 `padding0` |
+| 诊断 | `DIAG` 新增 `enginePos=`（引擎缓冲自己的 `CameraPosAdjust`）与 **`probeNdcTerrain`**（同一点用预乘矩阵投影的 NDC），并**移除**那两个只差 0.01 单位、无法区分任何东西的 `render`/`playerRender`；`DIAGM` 新增 `b1/b12ViewProjDiag` 与 **`pairDiff`**＝引擎预乘矩阵与两矩阵之积的逐元素最大差 |
+| CPU 侧预测 | `ProjectToNdcUploaded()` 走我们上传的块，与绘制完全同源 |
+
+**判读规则**：`pairDiff ≈ 0` 且两个 `probeNdc` 一致 ⇒ 两个表达式等价，若云仍漂则**矩阵不是变量**，
+必须转查粒子输入/减数；`pairDiff` 大 ⇒ 引擎的预乘矩阵与两矩阵之积不一致，问题在"乘法/取源"这一侧。
+
+> ⚠️ **代价**：参考源现在每帧做一次 `CopyResource` + `Map` 的 staging 回读（4 KiB），
+> 会引入 CPU–GPU 同步。这是"拿到引擎真正在用的矩阵"的唯一办法，属于本轮探针的临时代价；
+> 定案后应改为一次性取矩阵（或把 `CameraViewProj` 作为唯一路径）。
+
+**门禁（本轮重做后实测）**
+
+| 检查 | 结果 |
+|---|---|
+| fxc 7 个 stage | **全部 EXIT=0**（仅历史 warning） |
+| `tools\cs-build-task.bat` | `TASK_BUILD_EXIT=0`（0 error / 0 warning） |
+| `tools\cs-prepare-shaders.bat` + `cs-build-gpuparticles-addon.bat` | `PREPARE_SHADERS_EXIT=0` / `GPUPARTICLES_ADDON_DONE` |
+
+**实机验收（待用户执行）**：同一视点，`Matrix Source` 两项各切一次，看云相对**地形特征**的位置是否变化，
+并把 `DIAGM` 整行贴回（`pairDiff` 是关键）；再把 `DIAG` 的 `probeNdc` / `probeNdcTerrain` 与画面实测位置对照。
+
+### 39.12 实测复核：矩阵与投影**全对**，测量工具精度不够（2026-10-13）
+
+用户按 §39.11 重测，两个源各一帧，日志如下（节选关键字段）：
+
+| 字段 | `matrixSrc=cachedPair`（frame=8370） | `matrixSrc=terrainViewProj`（frame=18180） |
+|---|---|---|
+| `origin` / `eye` / `b12Pos` / `enginePos` / `cached` / `cam` | `(2025.74, 2002.06, 7295.61)` **六者相等**（`b1MatchesB12=true`） | `(2031.65, 2015.31, 7295.42)` **六者相等** |
+| `world` / `player` | `(2020.98, 1993.18, 6976.34)` | 同 |
+| `b1ViewRot` vs `b12ViewRot` | **逐元素相同** | **逐元素相同** |
+| `b1ProjDiag` vs `b12ProjDiag` | `(1.191754, 2.118673, 1.000042, 0)` **相同** | 同 |
+| `pairDiff`（引擎预乘 vs 两矩阵之积） | **0.000000** | **0.000000** |
+| `DIAGR` | `peak=(0.479,0.464) cell=(11,6) mag=155` | `peak=(0.021,0.036) cell=(0,0) mag=0` |
+
+**逐位复算（`mul` 全按 HLSL `row_major`）**
+
+| 量 | cachedPair | terrainViewProj |
+|---|---|---|
+| view 空间 `(r, u, fwd)` | `(−9.557, 3.190, 319.27)` | `(−23.305, 7.776, 319.08)` |
+| clip = `mul(CameraProj, view)` 与 `mul(CameraViewProj, p)` 之差 | **0.0（完全一致）** | **0.0** |
+| NDC | `(−0.035823, +0.021752)` | `(−0.087193, +0.052212)` |
+| 预测像素（2560×1440） | **(1234.1, 704.3)** | **(1168.4, 682.4)** |
+
+**结论一：矩阵、相机位置、粒子世界位置三者逐位正确，两个投影表达式在数值上完全等价**
+（`pairDiff = 0`，clip 差为 0）。既然两个表达式给出同一个 clip 坐标，那么"`terrainViewProj` 找不到云、
+`cachedPair` 找得到"**不可能**由投影解释——它是一条**独立的异常**，与投影无关，需单独查
+（`terrainViewProj` 那帧 `DIAGR` 的 `mag=0` 意味着差分图全空，即云**一个像素都没落上**）。
+
+**结论二（更重要）：我们的测量工具精度不够，过去的"偏角"数据不可用于亚像素判断。**
+`DIAGR` 是 **24×14** 的亮度网格 ⇒ 在 2560×1440 上**每格约 107×103 像素**。它给出的
+"peak 像素"本质上是格子中心，误差量级 ±50 像素。因此：
+
+- `cachedPair` 帧：预测 (1234.1, 704.3) vs peak (1226.2, 668.2)，差 `(7.9, 36.2)` 像素
+  —— **完全在格子粒度之内**，既不能证明有偏差，也不能证明没有；
+- **此前一切基于 `DIAGR` peak 推断"15° 偏转"的论证都超出该工具的分辨率**，必须重做。
+
+**新增探针 `DIAGV`（像素级实测）**
+
+| 项 | 内容 |
+|---|---|
+| 目的 | 把"云到底落在哪个像素"从"最亮格子"升级为**精确像素**，分辨率 < 1 px |
+| 实现 | `GPUParticles::clipProbeBuffer`（`RWStructuredBuffer<uint>`，3 字）由 `RenderPS.hlsl` 写：word0 = `(y << 12) \| x`（覆盖到的最大像素）、word1 = 该片元的线性视空间深度、word2 = 写入标志；`Draw()` 在绘制前 `ClearUnorderedAccessViewUint`、绘制后 `CopyResource` 到 staging 并 `Map` 回读，打一行 `DIAGV` |
+| 为什么在**像素**阶段 | D3D11 **没有顶点阶段 UAV 槽**（`ID3D11DeviceContext` 无 `VSSetUnorderedAccessViews`），第一次实现即因此编译失败；写在 PS 反而更准——拿到的是**光栅化后的真实像素**，也顺带覆盖了视口变换可能带来的偏差 |
+| 绑定 | OM UAV 槽 1（`OMSetRenderTargetsAndUnorderedAccessViews`，`D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL`），与粒子纹理 `t0`/雾的 `u0` 不冲突；绘制前绑、绘制后解绑再回读 |
+
+**门禁（本轮）**：fxc 7 stage 全 `EXIT=0`；`TASK_BUILD_EXIT=0`（0 error / 0 warning）；
+`PREPARE_SHADERS_EXIT=0`；`GPUPARTICLES_ADDON_DONE`。
+
+**下一步（一次即可定案）**：同一视点、`Mode = Emitter centre`，读 `DIAGV` 的 `px` 与 `DIAG` 的
+`probeNdc` 换算像素相比：
+
+- 两者一致（< 2 px）⇒ 投影与绘制**完全正确**，此前"相对地形漂移"的判据必须改用像素级对比重测；
+- 两者不一致 ⇒ 差值就是真正要修的量，且已经精确到像素；
+- `wrote=0` ⇒ 该投影下没有任何片元落屏，配合 `terrainViewProj` 的 `mag=0` 一起查。
+
+**踩坑（2026-10-13）**：`DIAGV` 第一次实机**一行都没有**，原因是回读被我写在了
+`if (measureFrame)` 的分支语义旁边、并且缓冲区取不到时**静默跳过**——"没有这一行"与"这一行报 0"
+无法区分，浪费了一轮实测。修法：① 清空缓冲改为**无条件**执行（回读在诊断帧必跑，留着上一帧的值
+就是报错数据）；② 缓冲区任一为空时打 **warn** 并附带三个指针名；③ 回读成功时把原始三个 word 一并打印。
+凡"探针可能不存在"的地方都必须自己出声，否则读数缺失会被当成读数正常。
+
+**真正的根因（2026-10-13 第二次实测）**：加了 warn 之后立刻定位到 `uav=0x0` ——
+**`Buffer` 类不会在构造时创建视图**，必须显式调用 `clipProbeBuffer->CreateUAV(desc)`。
+漏掉这一步是**静默失败**：缓冲区建出来了、`resource` 非空、只有视图为空，于是像素阶段的每次写入
+都落到未绑定的 UAV 槽上，唯一症状就是"读数不出现"。已在 `CreateParticleBuffer()` 补上
+`D3D11_UNORDERED_ACCESS_VIEW_DESC`（`Format = UNKNOWN` / `BUFFER` 维度 / `NumElements = kClipProbeWords`）。
+
+同时修掉 warn 刷屏：它原本落在 `diagFrame` 判断之外，于是每帧都打（用户看到的"之前没有的报错"
+就是它）；现在 warn 与回读都只在诊断帧执行（1/30 帧）。
+
+**教训**：CS 里凡是"新建 `Buffer` 之后要用 UAV"的地方，都必须显式建视图；
+"缓冲区指针非空"**不等于**"视图可用"。
+
+### 39.13 探针修正：像素与深度必须同源 + 一条硬矛盾（2026-10-14）
+
+**修正前的旧版探针有一个设计错误**：`word0` 用**两个 `InterlockedMax`** 分别取最大 x 与最大 y，
+那是**包围盒的两个不同角**；`word1` 是**最后写入者**的深度。把两者当作"同一个片元"联立是无效的
+——前两轮据此推出的"转置""旋转 25°"等结论**全部作废**。
+
+**新版（00:10:36 构建）**：每个片元把 `(深度键 << 24) | (y << 12) | x` 打进**同一个 word**，
+用 `InterlockedMin` 只保留**最靠近相机的片元**。因此存活 word 里的像素与深度**必然同源**，
+`word1` 存该片元的精确 float 深度。这才使"实测像素 + 实测深度 vs CPU 预测"成为可判定的联立。
+
+**同一帧里唯一被数据硬性支撑的结论**（`frame=1710`，一般视角）：
+
+| 量 | 值 |
+|---|---|
+| `diag(P·V)`（按日志矩阵复算） | `(-0.612333, -0.574350, -0.527302, -15.000636)` |
+| 日志 `b1ViewProjDiag` | `(-0.612501, -0.574391, -0.527306, -15.000636)` ✅ 吻合 |
+| `V[2] · (world − eye)`（正确的线性深度） | **381.93** |
+| `DIAGV word1` 实测线性深度 | **333.21** |
+| 用正确矩阵预测的像素 | **(1202, 1104)** |
+| `DIAGV word0` 实测像素 | **(1125, 1421)** |
+
+⇒ **CPU 侧矩阵、相机位置、世界位置三者自洽（预测与日志吻合），但渲染器实际产出的
+深度与像素都不是该表达式的结果。** 这正是"渲染器用的变换"与"日志里的矩阵"不一致的直接证据，
+也是旋转 bug 应当被锁定的方向。
+
+> ⚠️ 上表两个实测值取自**旧版探针**，因此**不能**直接当作"同一点"联立（见上面的设计错误）。
+> 新版探针的第一次读数才是可用于联立的数据；在此之前不要用 39.13 的数做进一步推断。
+
+**探针的第三次修正（2026-10-14 00:18:46）**：把深度键放到**低位**的版本实测 `raw=(0,…,1)`，
+即 `word0` 被**初始值 0 永久锁死**。原因是上一版把深度键放在 bit 24-31：`InterlockedMin` 保留最小值，
+而缓冲被清成 0，**任何键都不可能小于 0**，于是第一个写入者就赢定了（且它的像素恰为 0）。结论：
+**用 `InterlockedMin` 做"最近优先"时，比较键必须位于最低位**；放在高位等于把选择权交给了初值。
+现版本布局为 `bits 0-9 深度键 | bits 10-20 x | bits 21-31 y`。
+
+**另一条必须记住的量纲问题**：`word1` 的深度来自 `SharedData::GetScreenDepth(positionCS.z)`，
+那是**场景深度缓冲的线性化结果**，取决于引擎的深度缓冲与 `posScale`，**不是**我们投影矩阵算出的
+视空间 z。因此它只能作为**一致性检查**，不能当作"投影矩阵的独立测量"。上一版把它与像素当同源联立
+之所以得不到结论，一半原因在此。
+
+---
+
+## 40. 破案：视口变换（NDC→像素，2026-10-18）
+
+> 本文档此前 §22–§39 把这条 bug 归到"矩阵来源 / 相机位置 / 投影链"。§40 是**最终结论**：
+> 那三样从头到尾都是对的，错的只有一处——我们自己给粒子 pass 设的 **viewport**。
+
+### 40.1 症状（用户视角，最终版）
+
+- 把 emitter 挂到引擎节点后，粒子不落在节点上：一会儿在柱子右侧墙角、一会儿跑到桌子下、一会儿又在桌上；
+- **只转相机**就能看到它"移动"，停下后又"吸附"回去；
+- 挂钩子（附魔台 `EnchantingWorkStation`，z=6976）和挂蜡烛辉光（`OrbOrangeGlow01`，z=7057.81）表现一致。
+
+### 40.2 决定性证据：同一帧里三个数互相对不上
+
+用 `Debug: tint particles magenta`（面板开关，PS 直出纯品红）确认：**画面里的白球就是本 feature 画的粒子**
+（开品红后白球消失、原位出现品红方块）。同一帧屏幕数据（`Temp\debug capture tint\tint particle on.png`）：
+
+| 量 | 值 |
+|---|---|
+| CPU 黄叉（我们上传的矩阵，NDC→DisplaySize） | `(1086.4, 399.2)` |
+| 品红方块（GPU 实际画出的粒子） | 约 `(1627, 585)` |
+| **差** | **≈ (540, 186) px** |
+
+而在 NDC / clip 空间里，**所有**量都一致：
+
+- `b1ViewRot == b12ViewRot`、`pairDiff = 0.000000`；
+- `DIAGV`：VS 报的球心 NDC 与 PS 实际光栅化像素差 < 2 px；
+- 引擎自己的 `NiCamera::WorldPtToScreenPt3` 与 CPU 投影（y 约定修正后）差 < 1 px。
+
+⇒ 唯一没有被任何探针覆盖的一步，就是 **NDC → 像素的视口变换**。
+
+### 40.3 根因
+
+`GPUParticles::Draw()` 之前**自己造了一个全屏视口**：
+
+```cpp
+D3D11_VIEWPORT viewport{ 0.0f, 0.0f,
+                         (float)mainTextureDesc.Width, (float)mainTextureDesc.Height, 0.0f, 1.0f };
+context->RSSetViewports(1, &viewport);
+```
+
+而引擎在本帧渲染场景时用的是**另一个视口矩形**（动态分辨率：场景渲染在 MAIN 的子矩形里，最后升采样到全屏）。
+两者不一致导致：
+
+1. 场景几何按 `viewport_engine` 做 NDC→像素，升采样后与屏幕一致；
+2. 我们的粒子被映射到**整张 MAIN**，升采样之后相对场景被**按比例放大 + 偏移**（不是单纯平移）；
+3. 相机移动时视口/DR 状态变化，这个比例与偏移随之变化 —— 表现就是"跟着相机走、停下吸附"；
+4. 所有探针都在 clip/NDC 空间里比较，**视口错误对它们完全不可见** —— 于是出现"数据全对、画面不对"。
+
+### 40.4 修法（已落地）
+
+`GPUParticles.cpp:3258-3268`（视口），绑定在 `:3459`：
+
+```cpp
+UINT viewportCount = 1;
+D3D11_VIEWPORT viewport{};
+context->RSGetViewports(&viewportCount, &viewport);          // 继承引擎当前视口
+if (viewportCount == 0 || viewport.Width <= 0.0f || viewport.Height <= 0.0f) {
+    /* 拿不到时才回退到主纹理尺寸 */
+}
+```
+
+结果：黄叉与粒子重合，附魔台/蜡烛两处均正确。
+
+### 40.5 为什么会绕这么久（必须记住的教训）
+
+1. **探针全在同一坐标系里自证**：`DIAGV` 写的是 `positionCS`（视口**之前**）；`DIAGR` 是屏幕差分，
+   但拿它与同坐标系的预测比；overlay 的十字把 NDC 用 `DisplaySize` 换算（等价于全屏视口）；
+   引擎函数也返回 NDC。**没有一层测量视口变换**，而 bug 只在那里。
+2. **错误的参考系比没有更糟**：我画的"引擎红叉"用错了 y 约定（引擎返回 y 自下而上），
+   制造了"引擎与我们对不上"的假象，浪费了数轮。
+3. **像素级自证必须跨坐标系**：让 GPU 自己报"光栅化到哪个像素"（`positionCS`/品红），
+   再与 CPU 的 NDC→像素比较；同一帧一分开，就只剩视口这一种解释。
+4. **用户的眼睛是最早、最准的证据**："只转相机就动"从一开始就是视口/DR 类错误的典型指纹，
+   被日志的"一致"压了太多轮。
+
+### 40.6 防再犯
+
+- 自定义 pass **禁止**按 RT 尺寸自设视口；一律 `RSGetViewports` 继承，或显式取引擎视口。
+- 新探针至少覆盖两层：**clip/NDC** 与 **NDC→像素（含升采样/DR）**；只测一层等于自证。
+- overlay 若画在最终画面上，NDC→屏幕必须走与绘制**相同的视口链**，否则它永远显示"正确"。
+- 完整写法的节点附着测试步骤见 [`node-attachment-test.md`](./node-attachment-test.md)（该功能保留）。
+
+---
+
+## §41 阴影采样三处缺陷（1-13-4）
+
+### 现象
+
+用户的 Box 云团在**固定世界锚点**（11894.6, -71871.5, 6064.3）上，随视角**整体变暗/变亮**，并有锐利分界。
+1-13-3 的 Utility draw 捕获显示：official LS 与 descriptor LS 三次差 ≤ 3e-6（矩阵与相机都对），
+receiverZ .229649/.129225/.471260，source main 线性深度 .222948/.120662/.463642，bias .0045，
+VSM mip1 mean .282183/.181216/.514328、variance .001859/.002486/.001866；Raw VSM .0002/1/1，fade 全 1。
+
+用户**静置后**拍摄，9–12 帧的差不是主因；相机位置随第三人称俯仰移动。
+
+### 根因
+
+**① 采样器漏设 `MaxLOD`（P1）**
+`GPUParticles.cpp` 的 `D3D11_SAMPLER_DESC samplerDesc{}` 没设 `MaxLOD`，默认 0。
+`MaxLOD = 0` 会把**每次** mip 请求夹到 mip 0，而阴影图的两个 cascade 分居 mip 0（cascade 1）与 mip 1（cascade 0），
+生产用 `SampleLevel(LinearSampler, uv, 1u - cascadeIndex)` 读 —— **cascade 0 读到的是 cascade 1 的 moments**。
+这不是两个 cascade 的读数互换，而是 cascade 0 也被迫读 mip0，用 cascade 0 的坐标采 cascade 1 数据；两级投影随相机更新，错误配对可导致云团整体明暗变化。
+
+**② 级联覆盖没有判据（P2）**
+`VolumetricShadows.hlsli` 的 2D 点采样路径无条件 `saturate(xy)` 后采样：越界点读的是**图边缘**，
+混合也无条件把无效级联混进来。
+
+**②′ 级联选择被当成了「只准读这一级」（P2，收口时补上）**
+覆盖判据落地后，「只读被覆盖的级联」只在**混合区间**成立：非混合时（`cascadeSelect` 恰好 0 或 1）
+另一级根本不看。于是**首选不覆盖、另一级覆盖**的点被答成 1.0 —— 那是「什么都没读」，
+不是那一级的读数。级联选择说的是**偏好哪一级**，不是「禁止另一级」。
+
+**③ ESRAM 阴影图无条件参与合并（P2）**
+`DownsampleShadowCS.hlsl` 无条件读 ESRAM 并 `min()`。ESRAM SRV 为空时读作 0 深度（**最近**的深度），
+`min()` 把它选进每个 texel ⇒ 整张阴影图说「全被遮挡」。当前截图 ESRAM valid = 1，**本项不是现场主因**。
+
+**④ 锚点探针提交前不查输入可用性（P2）**
+空 t18 被读成「完全被遮挡」并发布为 valid；回读迟到时旧的 valid 还能覆盖当前的缺失状态。
+根因是**判定没有共享**：提交闸门与回读各写各的，两者可能对「输入缺失」给出不同答案。
+
+**⑤ Utility 探针样本不记归属（P2）**
+样本不带锚点身份，换点后旧点数据冒充当前锚点。更细一层：**已完成的**样本也属于某个 revision，
+而面板只在回读那一刻问过一次 —— 换锚点后、下一次回读回来之前，面板一直显示旧锚点的读数。
+
+### 处置
+
+- ① sampler 描述抽到 `CommunityShaders/src/Utils/LinearClampSampler.h`，显式设 `MinLOD = 0` / `MaxLOD = D3D11_FLOAT32_MAX`；
+  生产与离线回归**共用同一个头文件**（回归量的是生产自己的 sampler）。
+- ② `VolumetricShadows::IsInsideShadowMapVolume` 成为覆盖判据的**唯一实现**：只读被覆盖的级联、
+  两者都覆盖才混合、一级都没覆盖就不读图；有效区行为与距离 fade 不变。诊断的 cascade 视图改为反映**实际被读的级联**
+  （`usedCascades` 位掩码）。3D 射线路径不在本轮范围。
+- ②′ **首选不覆盖时去看另一级**：覆盖了就读它（与是否混合无关），不覆盖才答 1.0。
+  「实际来自哪一级」由 `VolumetricShadows::GetActualCascade()` **从掩码派生**，不另存一个数 ——
+  于是掩码与实际级联不可能互相矛盾。
+  （顺带发现：fxc 对给 `VSMShadow2DResult` 加成员会报 X4000「可能未初始化」，所以走派生而不是加字段。）
+- ③ ESRAM 的可用性由**资源本身**报告（未绑定的视图没有尺寸），不可用时降级为主图单独出图；
+  **合法深度 0 照常合并**。
+- ④ 判定抽到**共享头文件** `CommunityShaders/src/Features/GPUParticlesShadowAnchorDecision.h`
+  （`GPUParticlesShadowAnchor::DecideShadowAnchor`）：提交闸门与回读**两处都调它**，所以「能不能提交」与
+  「能不能显示」不可能互相矛盾；**输入缺失不是 GPU 故障**，输入回来就再跑。
+  离线回归 `run_shadow_anchor_decision_probe.ps1` 直接 include 同一个头文件，并检查生产确实在两处调用它。
+- ⑤ 归属进生产状态 `GPUParticlesUtilityProbe::SampleState`：回读时 `AcceptReadback()` 决定收不收，
+  **每次画面板时** `CanDisplay()` 再问一次「它还属于当前锚点吗」；面板同时显示锚点的 enabled / captured / revision。
+
+### 证据（离线，红/绿）
+
+| 探针 | 旧行为 | 新行为 |
+|---|---|---|
+| `run_shadow_sampler_probe.ps1`（新增，WARP） | `MaxLOD=0` ⇒ cascade 0 读到 mip 0：读数 1.0000000，**FAIL** | `MaxLOD=3.4e38` ⇒ cascade 0 读到 mip 1：读数 0.0000178，**PASS** |
+| `run_shadow_camera_probe.ps1`（四种模式） | 旧行为（永远采样夹边）：consistent/divergent/spatial/coverage **全部 FAIL**（110–162 项） | 四种模式全 **0**；coverage 模式覆盖到「都不覆盖 / 只有 0 / 只有 1 / 都覆盖」四种组合 |
+| `run_shadow_camera_probe.ps1` coverage 模式（去掉回退后重跑） | 去掉 ②′ 的回退：`the used cascades and the oracle disagree` / `the actual cascade and the oracle disagree` / `the shadow and the oracle disagree` 等**成片 FAIL**；另外三模式仍 0（回退只影响覆盖不同的情形） | 回退在位：四种模式全 **0**；且**非混合**区间也覆盖到「都不覆盖 / 只有 0 / 只有 1」三种组合 |
+| `run_downsample_shadow_probe.ps1`（新增，WARP，真实生产 shader） | ESRAM 缺失 ⇒ moments (0, 0) 而非 (0.75, 0.5625)，**FAIL** | 三种情形（缺失 / 都在 / 合法零值）× 两级输出全 **PASS** |
+| `run_shadow_anchor_decision_probe.ps1`（新增，直接 include 生产判定） | 旧判定（不看输入就显示 / 把缺失当故障）：**4 项 FAIL**（`a completed measurement was shown although the shadow input is missing now` / `the missing input was reported as a GPU failure` ×2 / `the missing input was treated as a failure that stops the probe for good`） | 四项行为全 **PASS**（缺失不提交、缺失不显示、恢复可再测、缺失不是 GPU 故障），并校验生产在两处调用该判定 |
+| `run_utility_probe_sample_probe.ps1`（扩写） | 去掉渲染时的归属校验：`FAIL: the completed sample of the old anchor is still shown after the anchor was replaced` | pending 与**已完成**两种归属都 **PASS**：换锚点后旧样本不再显示，新锚点的新样本正常显示 |
+
+合同见[阴影采样与诊断合同](../design/lighting-parameter-audit.md#18-阴影采样与诊断的合同1-13-4)。
+
+### 实机验收（2026-10-29）
+
+**状态：已闭合，当前粒子接收光照 / 阴影与自发光能力完成。**
+
+用户在 1-13-4 交付后明确回报：“现在粒子能正确的接受光照和阴影，自发光也正确，这部分feature可以认为完成，落档吧”。据此关闭本轮光照 / 阴影异常与该能力的实机待验收状态；不是仅凭离线探针或编译通过宣称完成。
+
+本次闭环的关键已证缺陷是 sampler 漏设 `MaxLOD`，使 cascade 0 的坐标采到 cascade 1 的 moments；覆盖回退、ESRAM 缺失降级及诊断有效性同时加固。用户回报是整包复测结果，不代表每项边界降级都被单独实机触发验证，也不提供新的逐帧数值或性能结论。
+
+验收仅覆盖当前接收光照、接收阴影与 `Emissive` 自发光；不等同于粒子投射阴影、粒子作为光源照亮环境、IBL / 集群点光或 3D 射线路径已完成。功能边界见[粒子光照设计](../design/particle-lighting.md)。

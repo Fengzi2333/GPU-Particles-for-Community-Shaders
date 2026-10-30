@@ -1,21 +1,55 @@
 #include "GPUParticles.h"
 
+#include <Windows.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
+#include <fstream>
+#include <sstream>
+#include <tuple>
 
+#include <DirectXTex.h>
+
+#include "Deferred.h"
 #include "Effects11/D3D11StateBackup.h"
+#include "GPUParticlesSpritePrep.h"
+#include "GPUParticlesShadowAnchorDecision.h"
+#include "GPUParticlesUtilityProbe.h"
+#include "GPUParticlesStateBackup.h"
+#include "HDRDisplay.h"
+#include "ScreenSpaceGI.h"
+#include "Skylighting.h"
+#include "Upscaling.h"
 #include "Utils/D3D.h"
+#include "Utils/FileSystem.h"
 #include "Utils/Game.h"
+#include "Utils/LinearClampSampler.h"
+#include "VolumetricShadows.h"
+
+#include "../I18n/I18n.h"
+
+#define I18N_KEY_PREFIX "feature.gpu_particles."
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
+	GPUParticles::NodeAttachmentSpec,
+	emitterFile,
+	source,
+	path,
+	label,
+	rotateDirection,
+	anchor)
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	GPUParticles::Settings,
 	Enabled,
 	FrustumCulling,
 	Scale,
+	UseTextureColor,
 	DepthOcclusion,
 	DepthFuncMode,
 	SoftParticleUVPath,
@@ -23,17 +57,314 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	FollowOffsetX,
 	FollowOffsetY,
 	FollowOffsetZ,
+	DepthSort,
 	ParticleCapacity,
 	ProjectionProbe,
 	CameraOriginProbe,
+	MatrixSourceProbe,
+	DebugTintMagenta,
 	InjectX,
 	InjectY,
-	InjectZ)
+	InjectZ,
+	Attachments)
 
 namespace
 {
+	/**
+	 * @brief Saves one pixel shader sampler slot and puts the previous one back.
+	 * @details Effects11Util::D3D11ScopedPostFxBackup - the state backup this feature
+	 * draws inside - captures the pixel shader's sampler 0 only, so the sprite sampler
+	 * bound at s1 needs its own save and restore. Same Get / Set / Release pattern the
+	 * shared backup uses, because the slot belongs to the context.
+	 */
+	class ScopedPixelSamplerSlot
+	{
+	public:
+		ScopedPixelSamplerSlot(ID3D11DeviceContext* a_context, UINT a_slot) :
+			context(a_context),
+			slot(a_slot)
+		{
+			context->PSGetSamplers(slot, 1, &saved);
+		}
+
+		~ScopedPixelSamplerSlot()
+		{
+			if (!context)
+				return;
+			context->PSSetSamplers(slot, 1, &saved);
+			if (saved)
+				saved->Release();
+		}
+
+		ScopedPixelSamplerSlot(ScopedPixelSamplerSlot const&) = delete;
+		ScopedPixelSamplerSlot& operator=(ScopedPixelSamplerSlot const&) = delete;
+
+	private:
+		ID3D11DeviceContext* context = nullptr;
+		UINT slot = 0;
+		ID3D11SamplerState* saved = nullptr;
+	};
+
+	/**
+	 * @brief Saves one pixel shader resource slot and puts the previous one back.
+	 * @details The shared backup the particle pass draws inside covers the pixel
+	 * stage's t0..t15 and b0..b1 only, so the slots past that - the volumetric shadow
+	 * map at t18 and the directional shadow data at t98 - need their own save and
+	 * restore. The particle pass must not leave its own lighting data behind in a slot
+	 * the engine's own passes read.
+	 *
+	 * The view is fetched with PSGetShaderResources, which hands out a reference: the
+	 * destructor gives that reference back.
+	 */
+	class ScopedPixelResourceSlot
+	{
+	public:
+		ScopedPixelResourceSlot(ID3D11DeviceContext* a_context, UINT a_slot) :
+			context(a_context),
+			slot(a_slot)
+		{
+			context->PSGetShaderResources(slot, 1, &saved);
+		}
+
+		~ScopedPixelResourceSlot()
+		{
+			if (!context)
+				return;
+			context->PSSetShaderResources(slot, 1, &saved);
+			if (saved)
+				saved->Release();
+		}
+
+		ScopedPixelResourceSlot(ScopedPixelResourceSlot const&) = delete;
+		ScopedPixelResourceSlot& operator=(ScopedPixelResourceSlot const&) = delete;
+
+		/**
+		 * @brief The view the slot held when this guard was created.
+		 * @details The reference belongs to the guard: it is released when the guard
+		 * goes away, so the caller must not release it again.
+		 */
+		ID3D11ShaderResourceView* Saved() const { return saved; }
+
+	private:
+		ID3D11DeviceContext* context = nullptr;
+		UINT slot = 0;
+		ID3D11ShaderResourceView* saved = nullptr;
+	};
+
+	/**
+	 * @brief Saves one pixel shader constant buffer slot and puts the previous one back.
+	 * @details The shared backup the particle pass draws inside covers the pixel
+	 * stage's b0..b1 only, so the slots past that - the shared data block at b5 and
+	 * the feature data block at b6 - need their own save and restore. The particle
+	 * pass must not leave its own lighting data behind in a slot the engine's own
+	 * passes read.
+	 *
+	 * The buffer is fetched with PSGetConstantBuffers, which hands out a reference:
+	 * the destructor gives that reference back.
+	 */
+	class ScopedPixelConstantBufferSlot
+	{
+	public:
+		ScopedPixelConstantBufferSlot(ID3D11DeviceContext* a_context, UINT a_slot) :
+			context(a_context),
+			slot(a_slot)
+		{
+			context->PSGetConstantBuffers(slot, 1, &saved);
+		}
+
+		~ScopedPixelConstantBufferSlot()
+		{
+			if (!context)
+				return;
+			context->PSSetConstantBuffers(slot, 1, &saved);
+			if (saved)
+				saved->Release();
+		}
+
+		ScopedPixelConstantBufferSlot(ScopedPixelConstantBufferSlot const&) = delete;
+		ScopedPixelConstantBufferSlot& operator=(ScopedPixelConstantBufferSlot const&) = delete;
+
+	private:
+		ID3D11DeviceContext* context = nullptr;
+		UINT slot = 0;
+		ID3D11Buffer* saved = nullptr;
+	};
+
+	/**
+	 * @brief The pixel shader slot the directional shadow data lives in.
+	 * @details Community Shaders publishes it there every frame
+	 * (Deferred::CopyShadowLightData), and Common/ShadowSampling.hlsli reads it from
+	 * the same register.
+	 */
+	constexpr UINT kDirectionalShadowLightsShaderSlot = 98;
+
+	/**
+	 * @brief The pixel shader slot the skylighting probe grid lives in.
+	 * @details The skylighting header declares the probe array in slot fifty for a
+	 * pixel shader (features/Skylighting/Shaders/Skylighting/Skylighting.hlsli), and
+	 * the particle pass binds the very same grid there so the sky's visibility can be
+	 * read at the particle's own position.
+	 */
+	constexpr UINT kSkylightingProbeShaderSlot = 50;
+
+	/**
+	 * @brief Why the directional shadow can or cannot be read this frame.
+	 * @details The shadow needs three things, and every one of them may be missing:
+	 * the volumetric shadow feature has to be loaded (it is the feature that produces
+	 * the variance shadow map), the map itself has to be there (the feature publishes
+	 * one only when the engine rendered a shadow map), and the directional shadow data
+	 * (the cascade splits and the projections) has to exist.
+	 *
+	 * A shadow that is not there is not read at all. A variance shadow map that reads
+	 * as zero says "everything is in shadow", so reading a missing one would turn every
+	 * lit particle black rather than leaving it alone.
+	 *
+	 * The reason is returned rather than a plain yes or no, because the shadow
+	 * diagnostic draws magenta when there is nothing to show and the panel then says
+	 * WHICH of the three is missing.
+	 */
+	GPUParticles::ShadowAvailability EvaluateShadowAvailability(ID3D11ShaderResourceView* a_sharedShadowMap)
+	{
+		if (!globals::features::volumetricShadows.loaded)
+			return GPUParticles::ShadowAvailability::NoFeature;
+		if (!a_sharedShadowMap)
+			return GPUParticles::ShadowAvailability::NoMap;
+		if (!globals::deferred || !globals::deferred->directionalShadowLights)
+			return GPUParticles::ShadowAvailability::NoLightData;
+		return GPUParticles::ShadowAvailability::Available;
+	}
+
+	/**
+	 * @brief The shadow input's state in the terms the shared decision speaks.
+	 * @details The shared decision (GPUParticlesShadowAnchorDecision.h) does not
+	 * know about the three reasons the shadow can be missing - it only needs to
+	 * know whether it is there. This is the one place that translation happens.
+	 */
+	GPUParticlesShadowAnchor::ShadowAnchorInput ShadowAnchorInputOf(GPUParticles::ShadowAvailability a_availability)
+	{
+		return a_availability == GPUParticles::ShadowAvailability::Available
+			? GPUParticlesShadowAnchor::ShadowAnchorInput::Available
+			: GPUParticlesShadowAnchor::ShadowAnchorInput::Unavailable;
+	}
+
 	/** @brief Folder scanned for emitter definitions, relative to the game root. */
 	constexpr const wchar_t* kEmitterDirectory = L"Data\\SKSE\\Plugins\\GPUParticles\\Emitters";
+
+	/**
+	 * @brief Converts a path read out of an emitter INI into a wide string.
+	 * @details CSimpleIniA hands its values out in the process code page (the INI parser
+	 * converts its internal UTF-16 back to the ANSI code page), so the matching conversion
+	 * back to UTF-16 for the Win32 file APIs is the ANSI one. UTF-8 is tried first
+	 * because a UTF-8 byte sequence is rejected by the ANSI conversion whenever it
+	 * carries a non ASCII character, and an INI that was written as UTF-8 is common
+	 * enough to be worth reading correctly. A byte for byte widening is the last resort,
+	 * which keeps an ASCII path working even in a hostile locale.
+	 */
+	std::filesystem::path ToWidePath(const std::string& a_path)
+	{
+		if (a_path.empty()) {
+			return {};
+		}
+
+		const auto widen = [&a_path](UINT a_codePage, DWORD a_flags) -> std::wstring {
+			const int needed = MultiByteToWideChar(a_codePage, a_flags, a_path.c_str(), static_cast<int>(a_path.size()), nullptr, 0);
+			if (needed <= 0) {
+				return {};
+			}
+			std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+			MultiByteToWideChar(a_codePage, a_flags, a_path.c_str(), static_cast<int>(a_path.size()), wide.data(), needed);
+			return wide;
+		};
+
+		if (std::wstring wide = widen(CP_UTF8, MB_ERR_INVALID_CHARS); !wide.empty()) {
+			return std::filesystem::path(std::move(wide));
+		}
+		if (std::wstring wide = widen(CP_ACP, 0); !wide.empty()) {
+			return std::filesystem::path(std::move(wide));
+		}
+		return std::filesystem::path(std::wstring(a_path.begin(), a_path.end()));
+	}
+
+	/**
+	 * @brief True when the path tries to walk out of the folder it is resolved against.
+	 * @details These strings come out of a user editable INI, so "..\\..\\Windows\\System32"
+	 * is a perfectly legal thing to type and a perfectly illegal thing to open. The check
+	 * is on the components rather than on the whole string, so a file name that merely
+	 * contains two dots is not mistaken for a traversal.
+	 */
+	bool ContainsParentTraversal(const std::filesystem::path& a_path)
+	{
+		for (const auto& part : a_path) {
+			if (part.native() == L"..") {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * @brief Strips a leading "Data" component from a content path.
+	 * @details "Data\\textures\\fire.dds" and "textures\\fire.dds" name the same file, so
+	 * the redundant prefix is removed rather than being turned into "Data\\Data\\...".
+	 * Returns the path unchanged when it does not start with that component.
+	 *
+	 * @note The first component is removed with path::erase(begin()) and not with
+	 * relative_path(): relative_path() only strips the root name and the root directory,
+	 * so on a relative path it returns the path unchanged - using it here produced
+	 * "Data\\Data\\..." and the emitter folder stopped being found entirely.
+	 */
+	std::filesystem::path StripDataPrefix(const std::filesystem::path& a_path)
+	{
+		if (a_path.empty() || a_path.is_absolute()) {
+			return a_path;
+		}
+
+		const auto first = a_path.begin();
+		if (first == a_path.end()) {
+			return a_path;
+		}
+
+		std::wstring component = first->native();
+		std::transform(component.begin(), component.end(), component.begin(), [](wchar_t a_character) {
+			return static_cast<wchar_t>(std::towlower(a_character));
+		});
+		if (component != L"data") {
+			return a_path;
+		}
+
+		// The first component is dropped by rebuilding the path from the remaining ones:
+		// path has no "erase first component" operation (remove_filename() cuts the last
+		// one, resize() truncates from the end as well), and relative_path() only strips
+		// the root name and the root directory, so on a relative path it returns the path
+		// unchanged - using it here produced "Data\\Data\\..." and the emitter folder
+		// stopped being found entirely.
+		std::filesystem::path stripped;
+		for (auto rest = std::next(a_path.begin()); rest != a_path.end(); ++rest) {
+			stripped /= *rest;
+		}
+		return stripped.empty() ? a_path : stripped;
+	}
+
+	/**
+	 * @brief Joins candidate paths into one line for the log.
+	 * @details A failed load is only actionable if it says where the loader looked, so the
+	 * candidates are printed verbatim rather than summarised.
+	 */
+	std::string FormatCandidates(const std::vector<std::filesystem::path>& a_candidates)
+	{
+		if (a_candidates.empty()) {
+			return "<no usable path>";
+		}
+
+		std::string result;
+		for (const auto& candidate : a_candidates) {
+			if (!result.empty()) {
+				result += " | ";
+			}
+			result += candidate.string();
+		}
+		return result;
+	}
 
 	/**
 	 * @brief Multiplies a row-major 4x4 by a 4-component vector, i.e. HLSL's `mul(matrix, vector)`.
@@ -60,8 +391,10 @@ namespace
 	 * the vertex shader is bound to while our draw runs, and the camera position probe is
 	 * meaningless without them. The buffer is dynamic, so it rejects D3D11_MAP_READ directly and
 	 * is copied into a staging mirror first. Callers are the settings panel (while its Debug
-	 * section is on screen) and one log line every 30th frame, so the stall lands in a menu or
-	 * in a throttled diagnostic and never in the per frame path.
+	 * section is on screen), one log line every 30th frame, and - since
+	 * docs/issues/camera-space-saga.md section 39.11 - the draw itself, which is what made this
+	 * the reference source: reading the live buffer is the only way to get the matrices the engine
+	 * is actually using without deriving them. The copy is 4 KiB and the caller throttles it.
 	 * @return False when there is no device, no engine buffer, or the copy / map failed; the
 	 *         caller then reports "n/a" instead of a number it did not measure.
 	 */
@@ -100,18 +433,75 @@ namespace
 
 	/**
 	 * @brief CPU twin of RenderVS.hlsl's projection: camera-relative position -> NDC.
-	 * @details `mul(CameraView, float4(x, 1))`, then `mul(CameraProj, .)` and the perspective
+	 * @details `mul(cameraView, float4(x, 1))`, then `mul(cameraProj, .)` and the perspective
 	 * divide - field for field what the vertex shader does, so the panel's "predicted NDC" is a
 	 * real prediction and not a paraphrase. Together with the measured cluster position from the
 	 * DRAW probe it answers the one question left after every camera input was verified: does the
 	 * vertex stage put the particle where the CPU thinks the matrices put it?
+	 *
+	 * It reads PerFrameData - this feature's own upload - rather than the engine's per frame
+	 * buffer, because that is what the vertex shader projects with since
+	 * docs/issues/camera-space-saga.md section 39.9; see GPUParticles::lastPerFrame. The engine's
+	 * copy is still read back for the DIAGM line, so the two remain comparable as numbers.
 	 * @return False when w <= 0, i.e. the point is on or behind the camera and has no screen
 	 *         position at all.
 	 */
-	bool ProjectToNdc(const globals::FrameBuffer& a_frame, const float3& a_cameraRelative, float2& a_ndc)
+	bool ProjectToNdcUploaded(const GPUParticles::PerFrameData& a_frame, const float3& a_cameraRelative, float2& a_ndc)
 	{
-		const float4 view = MulRowMajor(reinterpret_cast<const float*>(&a_frame.CameraView), float4(a_cameraRelative.x, a_cameraRelative.y, a_cameraRelative.z, 1.0f));
-		const float4 clip = MulRowMajor(reinterpret_cast<const float*>(&a_frame.CameraProj), float4(view.x, view.y, view.z, 1.0f));
+		const float4 view = MulRowMajor(reinterpret_cast<const float*>(&a_frame.cameraView), float4(a_cameraRelative.x, a_cameraRelative.y, a_cameraRelative.z, 1.0f));
+		const float4 clip = MulRowMajor(reinterpret_cast<const float*>(&a_frame.cameraProj), float4(view.x, view.y, view.z, 1.0f));
+		if (clip.w <= 1e-6f)
+			return false;
+
+		a_ndc = float2(clip.x / clip.w, clip.y / clip.w);
+		return true;
+	}
+
+	/**
+	 * @brief Copies a 16 float engine matrix into a row major float4x4.
+	 * @details The engine's Matrix lays its rows out contiguously and so does DirectXMath, so this
+	 * is a straight copy. It is spelled out rather than done with a cast so both sides' layouts are
+	 * named in one place: the previous round's failure was a derived matrix, not this copy.
+	 */
+	float4x4 ToMatrix(const float* a_source)
+	{
+		float4x4 out{};
+		out._11 = a_source[0]; out._12 = a_source[1]; out._13 = a_source[2]; out._14 = a_source[3];
+		out._21 = a_source[4]; out._22 = a_source[5]; out._23 = a_source[6]; out._24 = a_source[7];
+		out._31 = a_source[8]; out._32 = a_source[9]; out._33 = a_source[10]; out._34 = a_source[11];
+		out._41 = a_source[12]; out._42 = a_source[13]; out._43 = a_source[14]; out._44 = a_source[15];
+		return out;
+	}
+
+	/**
+	 * @brief Tells whether a pair of engine matrices carries anything at all.
+	 * @details The CPU side mirror of the engine's per frame buffer is empty until the
+	 * engine has unmapped into it at least once, and an all zero projection collapses
+	 * the whole particle cloud into a single point. So the one case in which the
+	 * mirror cannot be trusted is also the one case in which reading the buffer back
+	 * from the GPU is worth its stall.
+	 */
+	bool HasUsableProjection(const float* a_view, const float* a_proj)
+	{
+		for (int index = 0; index < 16; ++index) {
+			if (std::abs(a_view[index]) > 1e-6f || std::abs(a_proj[index]) > 1e-6f)
+				return true;
+		}
+		return false;
+	}
+
+	/**
+	 * @brief Projects a camera relative position through one pre-multiplied matrix.
+	 * @details The counterpart of ProjectToNdcUploaded() for the MatrixSource::TerrainViewProj
+	 * path, which is the matrix the terrain geometry draw projects with. It exists so the
+	 * diagnostic can print where the same world point lands through each expression; a point at
+	 * the camera agrees by construction and the two diverge in proportion to the offset, which is
+	 * what tells "the pair is wrong" apart from "multiplying the pair is wrong".
+	 * @return False when w <= 0, i.e. the point is on or behind the camera.
+	 */
+	bool ProjectViewProjToNdc(const float4x4& a_viewProj, const float3& a_cameraRelative, float2& a_ndc)
+	{
+		const float4 clip = MulRowMajor(reinterpret_cast<const float*>(&a_viewProj), float4(a_cameraRelative.x, a_cameraRelative.y, a_cameraRelative.z, 1.0f));
 		if (clip.w <= 1e-6f)
 			return false;
 
@@ -222,34 +612,154 @@ namespace
 		logger::warn("[GPU Particles] Emitter '{}': [{}] {} = '{}' is not implemented, using '{}' instead",
 			a_emitterName, a_section, a_key, a_value, a_implemented);
 	}
+
+	/**
+	 * @brief One row of the data driven shape table.
+	 * @details The parser only looks names up here; which keys a shape understands is
+	 * decided by the generic [Shape] reader below, not by a per type branch. A new
+	 * procedural shape therefore adds one row plus one EmitCS sampler, and the INI
+	 * parser / emitter loop / draw loop stay untouched.
+	 */
+	struct ShapeKind
+	{
+		const char* name;
+		GPUParticles::ShapeType type;
+		uint32_t defaultMode;
+		bool implemented;
+	};
+
+	constexpr ShapeKind kShapeKinds[] = {
+		{ "sphere", GPUParticles::ShapeType::Sphere, GPUParticles::kShapeModeVolume, true },
+		{ "point", GPUParticles::ShapeType::Sphere, GPUParticles::kShapeModeVolume, true },
+		{ "box", GPUParticles::ShapeType::Box, GPUParticles::kShapeModeVolume, true },
+		{ "cone", GPUParticles::ShapeType::Cone, GPUParticles::kShapeModeVolume, true },
+		{ "cylinder", GPUParticles::ShapeType::Cylinder, GPUParticles::kShapeModeVolume, true },
+		{ "pointcloud", GPUParticles::ShapeType::PointCloud, GPUParticles::kShapeModeSurface, true },
+		{ "cloud", GPUParticles::ShapeType::PointCloud, GPUParticles::kShapeModeSurface, true },
+		// Reserved numeric value: an importer can claim it later, no sampler implements it.
+		{ "mesh", GPUParticles::ShapeType::Mesh, GPUParticles::kShapeModeSurface, false },
+	};
+
+	bool FindShapeKind(const std::string& a_name, GPUParticles::ShapeType& a_typeOut, uint32_t& a_defaultModeOut, bool& a_implementedOut)
+	{
+		for (const auto& kind : kShapeKinds) {
+			if (EqualsIgnoreCase(a_name, kind.name)) {
+				a_typeOut = kind.type;
+				a_defaultModeOut = kind.defaultMode;
+				a_implementedOut = kind.implemented;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * @brief Reads "Volume", "Surface", "Volume|Surface", "Both" or a comma list.
+	 * @details The mode is a bit mask, not an either/or choice: a content author can
+	 * ask for a volume, a surface, or both, and when both are on the shader picks one
+	 * per particle with ShapeDefinition::surfaceBias. Sequential is accepted here too
+	 * because it is the third bit of the same mask.
+	 */
+	bool ParseShapeMode(const std::string& a_value, uint32_t& a_modeOut)
+	{
+		uint32_t mode = 0;
+		std::string token;
+
+		const auto flush = [&]() {
+			if (token.empty())
+				return true;
+
+			bool known = true;
+			if (EqualsIgnoreCase(token, "volume")) {
+				mode |= GPUParticles::kShapeModeVolume;
+			} else if (EqualsIgnoreCase(token, "surface")) {
+				mode |= GPUParticles::kShapeModeSurface;
+			} else if (EqualsIgnoreCase(token, "both")) {
+				mode |= GPUParticles::kShapeModeVolume | GPUParticles::kShapeModeSurface;
+			} else if (EqualsIgnoreCase(token, "sequential")) {
+				mode |= GPUParticles::kShapeModeSequential;
+			} else {
+				known = false;
+			}
+			token.clear();
+			return known;
+		};
+
+		for (const char character : a_value) {
+			if (character == '|' || character == ',' || character == ';' || std::isspace(static_cast<unsigned char>(character))) {
+				if (!flush())
+					return false;
+			} else {
+				token.push_back(character);
+			}
+		}
+
+		if (!flush() || mode == 0)
+			return false;
+
+		a_modeOut = mode;
+		return true;
+	}
 }
 
-void GPUParticles::LoadEmitters()
+void GPUParticles::LoadEmitters(bool a_reloadAssets)
 {
+	// Assets are keyed by path, so a capacity change (a_reloadAssets == false) keeps the
+	// already loaded DDS / point cloud buffers and only rebuilds the definitions that
+	// point at them. An explicit reload drops the caches first, which is also how a
+	// texture or CSV edited on disk is picked up without restarting the game.
+	if (a_reloadAssets) {
+		ClearEmitterTextures();
+		ClearPointClouds();
+	}
+
 	emitters.clear();
 
-	const std::filesystem::path emitterDirectory{ kEmitterDirectory };
-
-	std::error_code ec;
-	if (!std::filesystem::exists(emitterDirectory, ec)) {
-		logger::warn("[GPU Particles] Emitter folder '{}' not found, no emitters loaded", emitterDirectory.string());
-		return;
-	}
+	// The emitter folder is looked for in both of the forms an asset path can take, and
+	// the first one that really holds emitter INIs wins. "Really holds" rather than "is a
+	// directory": under a virtual file system the physical Data folder of the game
+	// installation exists and is empty, while the mod's files only exist in the virtual
+	// one - so a directory that is there but lists no INI has to be passed over rather
+	// than accepted. A game that was started from another working directory has no "Data"
+	// folder under its current directory at all, which is the other reason the folder used
+	// to come up empty.
+	const auto emitterDirectories = ResolveEmitterDirectories();
 
 	// The pool is handed out first come, first served, so the load order has to be
 	// deterministic. directory_iterator returns entries in an unspecified order, which
 	// would make the truncation depend on the filesystem, so collect the paths first
 	// and sort them by filename (docs/particle-emission-pool.md section 10, step 3).
 	eastl::vector<std::filesystem::path> emitterPaths;
-	try {
-		for (const auto& entry : std::filesystem::directory_iterator(emitterDirectory)) {
-			if (!entry.is_regular_file() || entry.path().extension() != L".ini")
-				continue;
+	std::filesystem::path emitterDirectory;
+	for (const auto& directory : emitterDirectories) {
+		eastl::vector<std::filesystem::path> found;
+		try {
+			for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+				// is_directory() and extension() only: is_regular_file() goes through an
+				// API the virtual file system does not hook, so it reports the mod's
+				// virtual INIs as "not a regular file" and the folder comes up empty.
+				// The extension check already excludes everything that is not an INI.
+				if (entry.is_directory() || entry.path().extension() != L".ini")
+					continue;
 
-			emitterPaths.push_back(entry.path());
+				found.push_back(entry.path());
+			}
+		} catch (const std::filesystem::filesystem_error& e) {
+			logger::warn("[GPU Particles] Emitter scan error in '{}': {}", directory.string(), e.what());
 		}
-	} catch (const std::filesystem::filesystem_error& e) {
-		logger::warn("[GPU Particles] Emitter scan error: {}", e.what());
+
+		if (found.empty())
+			continue;
+
+		emitterDirectory = directory;
+		emitterPaths = std::move(found);
+		break;
+	}
+
+	if (emitterPaths.empty()) {
+		logger::warn("[GPU Particles] Emitter folder not found (tried: {}), no emitters loaded",
+			FormatCandidates(emitterDirectories));
+		return;
 	}
 
 	std::sort(emitterPaths.begin(), emitterPaths.end(), [](const std::filesystem::path& a_lhs, const std::filesystem::path& a_rhs) {
@@ -260,6 +770,30 @@ void GPUParticles::LoadEmitters()
 		EmitterDefinition definition;
 		if (LoadEmitterIni(path, definition))
 			emitters.push_back(std::move(definition));
+	}
+
+	// The attachment table is keyed by the emitter's file name, so the names have to be
+	// unique. The flat scan of one folder cannot produce two files with the same name,
+	// but the key is made unique here rather than assumed to be: two emitters sharing one
+	// key would share one attachment, which is exactly the cross talk the panel must not
+	// have.
+	for (size_t index = 1; index < emitters.size(); index++) {
+		std::string candidate = emitters[index].fileName;
+		uint32_t suffix = 2;
+		bool unique = false;
+		while (!unique) {
+			unique = std::none_of(emitters.begin(), emitters.begin() + static_cast<std::ptrdiff_t>(index), [&](const EmitterDefinition& a_other) {
+				return a_other.fileName == candidate;
+			});
+			if (!unique) {
+				candidate = emitters[index].fileName + "#" + std::to_string(suffix++);
+			}
+		}
+		if (candidate != emitters[index].fileName) {
+			logger::warn("[GPU Particles] Two emitters share the file name '{}'; the second one is identified as '{}' so the attachment table can tell them apart",
+				emitters[index].fileName, candidate);
+			emitters[index].fileName = candidate;
+		}
 	}
 
 	// First come, first served: walk the emitters in load order and give each one as
@@ -297,53 +831,538 @@ void GPUParticles::LoadEmitters()
 
 	logger::info("[GPU Particles] Loaded {} emitter(s) from '{}', occupying {} pool slot(s)", emitters.size(), emitterDirectory.string(), nextSlot);
 
-	// The texture belongs to the emitter that is simulated, so it is resolved
-	// here rather than in SetupResources, which runs before the emitters exist.
-	LoadEmitterTexture();
-	logger::info("[GPU Particles] SetupResources done");
+	// Re-resolve the panel's node attachments against the definitions that were just built.
+	// LoadEmitters() reconstructs every definition (capacity change, Reload Emitters, settings
+	// reload), so without this an attached emitter would silently fall back to the INI/player
+	// source the first time the pool was resized.
+	ApplyAttachments();
+
+	// Assets are resolved after the definitions exist. Both resolves walk the whole list:
+	// every emitter owns its own texture and its own shape, there is no "first emitter
+	// supplies the texture" rule anywhere in the feature.
+	LoadEmitterTextures();
+	LoadPointClouds();
 }
 
-/**
- * @brief Loads the texture of the emitter that is currently simulated.
- * @details Community Shaders loads its own DDS assets through a Data relative
- * path (DynamicCubemaps::SetupResources and WaterEffects::SetupResources both
- * do this), which also keeps the read inside whatever the load order mounted
- * over Data. A missing file is not an error: the pixel shader keeps using the
- * procedural sprite as long as EmitterData::textureIndex stays kNoTexture.
- */
-void GPUParticles::LoadEmitterTexture()
+std::string GPUParticles::NormalizeAssetPath(const std::string& a_path)
 {
-	// The SRV is what keeps the texture alive, so dropping it releases the
-	// texture of the previous emitter as well.
-	particleTexture = nullptr;
+	std::string key = a_path;
+	std::transform(key.begin(), key.end(), key.begin(), [](unsigned char a_character) {
+		return static_cast<char>(std::tolower(a_character));
+	});
+	std::replace(key.begin(), key.end(), '/', '\\');
 
-	if (emitters.empty())
-		return;
+	const auto first = key.find_first_not_of(" \t\r\n");
+	if (first == std::string::npos)
+		return {};
+	const auto last = key.find_last_not_of(" \t\r\n");
+	return key.substr(first, last - first + 1);
+}
 
+std::vector<std::filesystem::path> GPUParticles::ResolveAssetCandidates(const std::string& a_reference, const std::filesystem::path& a_iniFolder) const
+{
+	std::vector<std::filesystem::path> candidates;
+	if (a_reference.empty()) {
+		return candidates;
+	}
+
+	const std::filesystem::path reference = ToWidePath(a_reference);
+
+	// An absolute path is the author pointing at a file on disk, so it is used as it is.
+	if (reference.is_absolute()) {
+		candidates.push_back(reference);
+		return candidates;
+	}
+
+	const std::filesystem::path relative = StripDataPrefix(reference);
+	if (relative.empty()) {
+		return candidates;
+	}
+
+	// A path that walks out of its folder is refused outright. These strings come out of a
+	// user editable INI, so the traversal check is part of reading them, not an extra.
+	if (ContainsParentTraversal(relative)) {
+		logger::warn("[GPU Particles] Asset path '{}' tries to leave its folder and was refused", a_reference);
+		return candidates;
+	}
+
+	// 1. The game's own Data folder, taken from the running executable rather than from the
+	//    current working directory. The process can be started from anywhere - a launcher, a
+	//    shortcut with its own working directory - and a relative path then points at the
+	//    wrong tree, which is how a texture ends up "not found" while the file is sitting
+	//    right there in Data.
+	candidates.push_back(Util::PathHelpers::GetDataPath() / relative);
+
+	// 2. The same file addressed the way Community Shaders addresses its own assets
+	//    ("Data\\Shaders\\...", relative to the game root). Kept as a second candidate
+	//    because it is the form that keeps working when the Data folder of the installation
+	//    is virtualised and the physical one does not hold the mod's files.
+	candidates.push_back(std::filesystem::path(L"Data") / relative);
+
+	// 3. Next to the INI that named it, so an emitter folder that ships its own art does
+	//    not need a path that reaches out of it.
+	if (!a_iniFolder.empty()) {
+		candidates.push_back(a_iniFolder / relative);
+	}
+
+	return candidates;
+}
+
+std::vector<std::filesystem::path> GPUParticles::ResolveEmitterDirectories() const
+{
+	// The emitter folder lives under Data, so the same two forms as the asset paths apply:
+	// the game's own Data folder, and the game root relative form. The "Data\" component
+	// is stripped off the constant first - leaving it in would produce
+	// "<game>\Data\Data\SKSE\..." and "Data\Data\SKSE\...", neither of which exists.
+	const std::filesystem::path relative = StripDataPrefix(std::filesystem::path(kEmitterDirectory));
+
+	return {
+		Util::PathHelpers::GetDataPath() / relative,
+		std::filesystem::path(L"Data") / relative
+	};
+}
+
+void GPUParticles::InvalidateParticleProbes()
+{
+	for (auto& definition : emitters) {
+		definition.probeParticleValid = false;
+		definition.probeAliveInWindow = 0;
+	}
+}
+
+void GPUParticles::ClearEmitterTextures()
+{
+	for (auto& emitter : emitters) {
+		emitter.textureIndex = kNoTexture;
+	}
+	emitterTextures.clear();
+	textureIndexByPath.clear();
+	emitterTextureArray = nullptr;
+}
+
+void GPUParticles::LoadEmitterTextures()
+{
 	auto* device = globals::d3d::device;
-	if (!device)
+	auto* context = globals::d3d::context;
+	if (!device || !context)
 		return;
 
-	const std::string& relativePath = emitters.front().texturePath;
-	if (relativePath.empty())
-		return;
+	// The slice numbers are positions in the array, so a stale index would point at
+	// somebody else's sprite: everything is rebuilt from scratch.
+	for (auto& emitter : emitters) {
+		emitter.textureIndex = kNoTexture;
+	}
+	emitterTextures.clear();
+	textureIndexByPath.clear();
+	emitterTextureArray = nullptr;
 
-	// Emitter asset paths are ASCII in practice, so widening byte by byte is
-	// enough here and avoids a conversion helper for the common case.
-	const std::filesystem::path path = std::filesystem::path(L"Data") / std::wstring(relativePath.begin(), relativePath.end());
+	// One entry per distinct file, in the order the emitters name them.
+	struct RawSprite
+	{
+		std::string key;
+		std::filesystem::path file;
+		std::string displayPath;
+		DirectX::ScratchImage image;
+	};
+	std::vector<RawSprite> raw;
+	std::vector<std::string> seen;
 
-	ID3D11Texture2D* texture = nullptr;
-	ID3D11ShaderResourceView* srv = nullptr;
-	if (FAILED(Util::LoadTextureFromFile(device, path, &texture, &srv))) {
-		logger::warn("[GPU Particles] Could not load texture '{}' for emitter '{}', using the procedural sprite instead",
-			relativePath, emitters.front().name);
+	for (const auto& emitter : emitters) {
+		if (emitter.texturePath.empty())
+			continue;
+
+		const std::string key = NormalizeAssetPath(emitter.texturePath);
+		if (std::find(seen.begin(), seen.end(), key) != seen.end())
+			continue;
+		seen.push_back(key);
+
+		// Every place the file may live is tried in turn, and the one that worked is
+		// named in the log. A missing file is not an error: the pixel shader keeps
+		// using the procedural sprite as long as this emitter's textureIndex stays
+		// kNoTexture.
+		const auto candidates = ResolveAssetCandidates(emitter.texturePath, emitter.iniFolder);
+
+		DirectX::ScratchImage dds;
+		DirectX::TexMetadata metadata{};
+		std::filesystem::path resolved;
+		bool opened = false;
+		for (const auto& candidate : candidates) {
+			if (FAILED(DirectX::LoadFromDDSFile(candidate.wstring().c_str(), DirectX::DDS_FLAGS_NONE, &metadata, dds)))
+				continue;
+			resolved = candidate;
+			opened = true;
+			break;
+		}
+
+		if (!opened) {
+			logger::warn("[GPU Particles] Could not load texture '{}' for emitter '{}'; tried: {}. Using the procedural sprite instead",
+				emitter.texturePath, emitter.name, FormatCandidates(candidates));
+			continue;
+		}
+
+		// Only a plain 2D image can be a sprite. A cube map or a 2D array holds
+		// several images behind one file, and which one the emitter means is not
+		// something the INI can say.
+		if (metadata.dimension != DirectX::TEX_DIMENSION_TEXTURE2D || metadata.arraySize > 1) {
+			logger::warn("[GPU Particles] Texture '{}' for emitter '{}' is not a plain 2D image; using the procedural sprite instead",
+				emitter.texturePath, emitter.name);
+			continue;
+		}
+
+		raw.push_back(RawSprite{ key, resolved, emitter.texturePath, std::move(dds) });
+	}
+
+	// No sprite at all is not an error: every emitter falls back to the procedural
+	// sprite, and the array still holds one transparent pixel so the pixel shader
+	// always has a valid view to bind. This is also the only way out of the code
+	// below, which reads the first sprite to learn the array's format - an empty
+	// list has no first sprite, and taking one anyway is an access violation.
+	if (raw.empty()) {
+		CreatePlaceholderTextureArray();
 		return;
 	}
 
-	texture->Release();
-	particleTexture.attach(srv);
+	// The array's format and size. Every slice of a texture array has to have both,
+	// so the sprites are normalised: the array takes the colour space of the first
+	// sprite and the largest width and height among them.
+	const DXGI_FORMAT arrayFormat = DirectX::IsSRGB(raw.front().image.GetMetadata().format)
+		? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+		: DXGI_FORMAT_R8G8B8A8_UNORM;
 
-	logger::info("[GPU Particles] Emitter '{}' uses texture '{}'", emitters.front().name, relativePath);
+	size_t arrayWidth = 0;
+	size_t arrayHeight = 0;
+	for (const auto& sprite : raw) {
+		const DirectX::Image& base = sprite.image.GetImages()[0];
+		arrayWidth = std::max(arrayWidth, static_cast<size_t>(base.width));
+		arrayHeight = std::max(arrayHeight, static_cast<size_t>(base.height));
+	}
+
+	// The array's dimensions have their own limit. The check comes before anything is
+	// allocated: a sprite that is too large would otherwise be resampled and given a
+	// mip chain first and only then be found to be unusable.
+	if (arrayWidth > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || arrayHeight > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+		logger::error("[GPU Particles] The emitter sprites are {}x{}, which is larger than the {}x{} a texture array can hold; every emitter draws the procedural sprite",
+			arrayWidth, arrayHeight, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+		CreatePlaceholderTextureArray();
+		return;
+	}
+
+	// The array holds ONE slice per sprite: the premultiplied representation, which every
+	// blend mode reads (docs/issues/blending-modes.md). The hardware's limit is on the slice
+	// count, so the sprites beyond it fall back to the procedural sprite.
+	const size_t maxSprites = D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
+
+	// Decode, resample and build the mip chain of every sprite. A sprite that cannot
+	// be normalised - a different colour space, a format that has no 8 bit RGBA form -
+	// stays out of the array and falls back to the procedural sprite.
+	struct PreparedSprite
+	{
+		std::string key;
+		std::filesystem::path file;
+		std::string displayPath;
+		DirectX::ScratchImage mips; // the premultiplied representation, with its mip chain
+	};
+	std::vector<PreparedSprite> prepared;
+	size_t overLimit = 0;
+
+	for (auto& sprite : raw) {
+		const DirectX::Image& base = sprite.image.GetImages()[0];
+
+		// The array's limit is reached before the sprite is prepared: a sprite that
+		// does not fit does not get resampled and does not get a mip chain.
+		if (prepared.size() >= maxSprites) {
+			++overLimit;
+			continue;
+		}
+
+		// A sprite whose colour space disagrees with the array's cannot go into it:
+		// the array has one format and the sRGB flag is part of it. Converting the
+		// sprite would change how it reads, so it is refused instead.
+		const bool spriteIsSRGB = DirectX::IsSRGB(base.format);
+		if (spriteIsSRGB != (arrayFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)) {
+			logger::warn("[GPU Particles] Texture '{}' uses a different colour space than '{}'; using the procedural sprite instead",
+				sprite.displayPath, raw.front().displayPath);
+			continue;
+		}
+
+		PreparedSprite entry;
+		entry.key = sprite.key;
+		entry.file = sprite.file;
+		entry.displayPath = sprite.displayPath;
+		if (FAILED(GPUParticlesSpritePrep::PrepareSprite(base, arrayFormat, arrayWidth, arrayHeight, entry.mips))) {
+			// The source format is in the message: a file the loader cannot decode is
+			// dropped here, and without the format the log does not say why.
+			logger::warn("[GPU Particles] Texture '{}' (source format {}) could not be prepared for the texture array; using the procedural sprite instead",
+				sprite.displayPath, static_cast<int>(base.format));
+			continue;
+		}
+		prepared.push_back(std::move(entry));
+	}
+
+	if (overLimit > 0) {
+		logger::warn("[GPU Particles] {} emitter sprite(s) exceed the {} a texture array can hold (one slice each); the extra ones use the procedural sprite",
+			overLimit, maxSprites);
+	}
+
+	if (prepared.empty()) {
+		// No emitter has a usable sprite. The array still exists - one transparent
+		// pixel in it - so the pixel shader always has a valid view to bind, and the
+		// branch on the slice number keeps it from ever being sampled.
+		CreatePlaceholderTextureArray();
+		return;
+	}
+
+	// The mip chain length. Every sprite was resampled to the same size, so they all
+	// have the same chain; the shortest one wins if that ever stops being true.
+	size_t mipLevels = prepared.front().mips.GetImageCount();
+	for (const auto& sprite : prepared) {
+		mipLevels = std::min(mipLevels, sprite.mips.GetImageCount());
+	}
+	mipLevels = std::max<size_t>(mipLevels, 1);
+
+	D3D11_TEXTURE2D_DESC desc{};
+	desc.Width = static_cast<UINT>(arrayWidth);
+	desc.Height = static_cast<UINT>(arrayHeight);
+	desc.MipLevels = static_cast<UINT>(mipLevels);
+	desc.ArraySize = static_cast<UINT>(prepared.size());
+	desc.Format = arrayFormat;
+	desc.SampleDesc.Count = 1;
+	desc.Usage = D3D11_USAGE_DEFAULT;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+	try {
+		emitterTextureArray = eastl::make_unique<Texture2D>(desc, "GPUParticles::EmitterTextureArray");
+	} catch (const std::exception& e) {
+		logger::error("[GPU Particles] The emitter texture array could not be created ({}); every emitter draws the procedural sprite", e.what());
+		return;
+	}
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = arrayFormat;
+	srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+	srvDesc.Texture2DArray.MostDetailedMip = 0;
+	srvDesc.Texture2DArray.MipLevels = desc.MipLevels;
+	srvDesc.Texture2DArray.ArraySize = desc.ArraySize;
+	emitterTextureArray->CreateSRV(srvDesc);
+
+	// The slices go in one mip level at a time: UpdateSubresource picks the slice
+	// through the subresource index, which is the mip level plus the slice number
+	// times the number of mip levels (D3D11CalcSubresource). CopySubresourceRegion
+	// cannot do this - it writes the first slice and leaves the rest empty, which
+	// was measured rather than assumed.
+	for (uint32_t slice = 0; slice < prepared.size(); ++slice) {
+		// The premultiplied representation, one slice per sprite. The pixel shader reads
+		// exactly this slice, whatever blend state the sprite is drawn with.
+		const DirectX::Image* images = prepared[slice].mips.GetImages();
+		for (uint32_t mip = 0; mip < mipLevels; ++mip) {
+			const UINT subresource = D3D11CalcSubresource(mip, slice, desc.MipLevels);
+			context->UpdateSubresource(emitterTextureArray->resource.get(), subresource, nullptr,
+				images[mip].pixels, static_cast<UINT>(images[mip].rowPitch), 0);
+		}
+	}
+
+	for (auto& sprite : prepared) {
+		EmitterTexture entry;
+		entry.path = sprite.key;
+		const uint32_t index = static_cast<uint32_t>(emitterTextures.size());
+		emitterTextures.push_back(std::move(entry));
+		textureIndexByPath.emplace(sprite.key, index);
+
+		logger::info("[GPU Particles] Emitter texture '{}' loaded from '{}' as sprite {} (slice {}) of the {}x{} texture array",
+			sprite.displayPath, sprite.file.string(), index, index, desc.Width, desc.Height);
+	}
+
+	// Every emitter that names one of the files gets that file's slice.
+	for (auto& emitter : emitters) {
+		if (emitter.texturePath.empty())
+			continue;
+		const auto found = textureIndexByPath.find(NormalizeAssetPath(emitter.texturePath));
+		if (found == textureIndexByPath.end())
+			continue;
+		emitter.textureIndex = found->second;
+	}
+
+	logger::info("[GPU Particles] Loaded {} emitter sprite(s) into a {}x{} texture array with {} mip level(s) (one premultiplied slice per sprite)",
+		prepared.size(), desc.Width, desc.Height, desc.MipLevels);
+}
+
+/**
+ * @brief Builds the one transparent pixel the array holds when no sprite is usable.
+ * @details The pixel shader samples the array on every fragment, so the array has to
+ * exist even when every emitter fell back to the procedural sprite. The slice number
+ * of such an emitter is kNoTexture and the shader branches on it before it samples, so
+ * the placeholder is never read - it only has to be a valid resource.
+ */
+void GPUParticles::CreatePlaceholderTextureArray()
+{
+	auto* context = globals::d3d::context;
+	if (!context)
+		return;
+
+	D3D11_TEXTURE2D_DESC desc{};
+	desc.Width = 1;
+	desc.Height = 1;
+	desc.MipLevels = 1;
+	desc.ArraySize = 1;
+	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.SampleDesc.Count = 1;
+	desc.Usage = D3D11_USAGE_DEFAULT;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+	try {
+		emitterTextureArray = eastl::make_unique<Texture2D>(desc, "GPUParticles::EmitterTextureArray");
+	} catch (const std::exception& e) {
+		logger::error("[GPU Particles] The emitter texture array could not be created ({}); every emitter draws the procedural sprite", e.what());
+		emitterTextureArray = nullptr;
+		return;
+	}
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = desc.Format;
+	srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+	srvDesc.Texture2DArray.MostDetailedMip = 0;
+	srvDesc.Texture2DArray.MipLevels = 1;
+	srvDesc.Texture2DArray.ArraySize = 1;
+	emitterTextureArray->CreateSRV(srvDesc);
+
+	const uint32_t transparent = 0u;
+	context->UpdateSubresource(emitterTextureArray->resource.get(), 0, nullptr, &transparent, sizeof(transparent), 0);
+}
+
+void GPUParticles::ClearPointClouds()
+{
+	for (auto& emitter : emitters) {
+		emitter.shape.pointCloud = nullptr;
+		emitter.shape.pointCount = 0;
+	}
+	pointClouds.clear();
+}
+
+void GPUParticles::LoadPointClouds()
+{
+	for (auto& emitter : emitters) {
+		emitter.shape.pointCloud = nullptr;
+		emitter.shape.pointCount = 0;
+
+		if (emitter.shape.type != ShapeType::PointCloud || emitter.shape.cloudPath.empty())
+			continue;
+
+		const std::string key = NormalizeAssetPath(emitter.shape.cloudPath);
+		auto existing = pointClouds.find(key);
+		if (existing == pointClouds.end()) {
+			PointCloudAsset asset;
+			if (!LoadPointCloudFile(emitter.shape.cloudPath, emitter.iniFolder, asset.count, asset.buffer)) {
+				logger::warn("[GPU Particles] Emitter '{}': point cloud '{}' could not be loaded; falling back to a sphere",
+					emitter.name, emitter.shape.cloudPath);
+				// The shape becomes a sphere, not just the point count. A PointCloud whose
+				// cloud is missing would otherwise keep its type and the shader's point
+				// cloud sampler would answer the surface branch with a sphere VOLUME
+				// sample too - so the emitter would ignore its own mode and SurfaceBias
+				// would have nothing to switch between.
+				emitter.shape.type = ShapeType::Sphere;
+				continue;
+			}
+			existing = pointClouds.emplace(key, std::move(asset)).first;
+		}
+
+		emitter.shape.pointCloud = existing->second.buffer.get();
+		emitter.shape.pointCount = existing->second.count;
+	}
+}
+
+bool GPUParticles::LoadPointCloudFile(const std::string& a_relativePath, const std::filesystem::path& a_iniFolder, uint32_t& a_countOut, eastl::unique_ptr<Buffer>& a_bufferOut)
+{
+	auto* device = globals::d3d::device;
+	if (!device)
+		return false;
+
+	// The same candidates as the textures: the game's Data folder, the game root relative
+	// form, and the folder of the INI that named the file. The first one that opens is the
+	// one that is read, and the path that worked is in the log line below.
+	const auto candidates = ResolveAssetCandidates(a_relativePath, a_iniFolder);
+
+	std::ifstream file;
+	std::filesystem::path resolved;
+	for (const auto& candidate : candidates) {
+		std::ifstream candidateFile(candidate, std::ios::binary);
+		if (!candidateFile) {
+			continue;
+		}
+		file = std::move(candidateFile);
+		resolved = candidate;
+		break;
+	}
+
+	if (!file) {
+		logger::warn("[GPU Particles] Point cloud '{}' could not be opened; tried: {}", a_relativePath, FormatCandidates(candidates));
+		return false;
+	}
+
+	// One million entries is 12 MiB, which is already far more than a particle pool can
+	// show; beyond that a cloud is almost certainly an export mistake, so it is
+	// truncated and reported rather than allowed to consume arbitrary VRAM.
+	constexpr uint32_t kMaxPointCloudPoints = 1'000'000u;
+	std::vector<float3> points;
+	points.reserve(4096);
+
+	std::string line;
+	uint32_t lineNumber = 0;
+	while (std::getline(file, line)) {
+		++lineNumber;
+		const auto first = line.find_first_not_of(" \t\r\n");
+		if (first == std::string::npos || line[first] == '#' || line[first] == ';')
+			continue;
+
+		// Comma or whitespace separated: the writers that produce these files are as
+		// likely to be a spreadsheet export as a hand written list, and neither format
+		// costs anything to accept here. sscanf keeps a million line cloud from spending
+		// seconds in per-line stream construction.
+		std::string normalized = line;
+		std::replace(normalized.begin(), normalized.end(), ',', ' ');
+		float x = 0.0f;
+		float y = 0.0f;
+		float z = 0.0f;
+		if (std::sscanf(normalized.c_str(), "%f %f %f", &x, &y, &z) != 3) {
+			logger::warn("[GPU Particles] Point cloud '{}' line {} is not 'x,y,z'; skipped", a_relativePath, lineNumber);
+			continue;
+		}
+
+		points.push_back(float3(x, y, z));
+		if (points.size() >= kMaxPointCloudPoints) {
+			logger::warn("[GPU Particles] Point cloud '{}' exceeds {} points; truncating", a_relativePath, kMaxPointCloudPoints);
+			break;
+		}
+	}
+
+	if (points.empty()) {
+		logger::warn("[GPU Particles] Point cloud '{}' contains no points", a_relativePath);
+		return false;
+	}
+
+	D3D11_BUFFER_DESC desc{};
+	desc.Usage = D3D11_USAGE_IMMUTABLE;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+	desc.StructureByteStride = sizeof(float3);
+	desc.ByteWidth = static_cast<UINT>(sizeof(float3) * points.size());
+
+	D3D11_SUBRESOURCE_DATA initialData{};
+	initialData.pSysMem = points.data();
+
+	auto buffer = eastl::make_unique<Buffer>(desc, &initialData, "GPUParticles::PointCloud");
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+	srvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+	srvDesc.Buffer.FirstElement = 0;
+	srvDesc.Buffer.NumElements = static_cast<UINT>(points.size());
+	buffer->CreateSRV(srvDesc);
+
+	a_countOut = static_cast<uint32_t>(points.size());
+	a_bufferOut = std::move(buffer);
+
+	logger::info("[GPU Particles] Point cloud '{}' loaded ({} point(s)) from '{}'", a_relativePath, a_countOut, resolved.string());
+	return true;
 }
 
 /**
@@ -406,6 +1425,9 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	// emitters by name, and the shipped default.ini gives every copy the same one, so
 	// without this four emitters read as four identical rows.
 	parsed.fileName = a_path.filename().string();
+	// The folder the INI lives in, kept so an asset reference can fall back to "next to
+	// this INI" when it names something that is not under the game's Data folder.
+	parsed.iniFolder = a_path.parent_path();
 	parsed.texturePath = GetIniString(ini, "Emitter", "Texture", "");
 
 	// BlendMode / RenderMode / [Shape] Type are keys the shipped INI documents and this
@@ -418,12 +1440,9 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	} else if (EqualsIgnoreCase(blendMode, "Premultiplied") || EqualsIgnoreCase(blendMode, "Premult")) {
 		parsed.blendMode = BlendMode::Premultiplied;
 	} else if (EqualsIgnoreCase(blendMode, "Alpha")) {
-		// Called out on its own because it is the one mode that is missing for a reason
-		// rather than for lack of time: straight alpha needs the particles sorted back to
-		// front, and that sort does not exist yet.
-		logger::warn("[GPU Particles] Emitter '{}': [Emitter] BlendMode = 'Alpha' is not implemented (it needs a back to front particle sort); using 'Additive' instead. Implemented: Additive, Premultiplied",
-			parsed.name);
-		parsed.blendMode = BlendMode::Additive;
+		// Straight alpha blends with the sprite's own alpha, so it needs the particles
+		// back to front - which the depth sort provides (docs/design/depth-sorting.md).
+		parsed.blendMode = BlendMode::Alpha;
 	} else {
 		WarnUnimplementedValue(parsed.name, "Emitter", "BlendMode", blendMode, "Additive");
 		parsed.blendMode = BlendMode::Additive;
@@ -473,12 +1492,93 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	parsed.lifeMax = GetIniFloat(ini, "Life", "LifeMax", parsed.lifeMax);
 
 	parsed.radius = std::max(GetIniFloat(ini, "Shape", "Radius", parsed.radius), 0.0f);
-	// Sphere covers Point (a sphere of radius 0), which is why the two share one code
-	// path. Box and Cone have no sampling code yet, so a request for one is reported
-	// rather than drawn as a sphere.
-	const std::string shapeType = GetIniString(ini, "Shape", "Type", "Sphere");
-	if (!EqualsIgnoreCase(shapeType, "Sphere") && !EqualsIgnoreCase(shapeType, "Point"))
-		WarnUnimplementedValue(parsed.name, "Shape", "Type", shapeType, "Sphere / Point");
+
+	// Data driven [Shape] block. The Type name resolves through kShapeKinds and every
+	// key below is read the same way regardless of the kind; a shape only contributes a
+	// default mode and the validation it needs. That is what keeps a new shape from
+	// turning into another branch in this parser.
+	const std::string shapeTypeName = GetIniString(ini, "Shape", "Type", "Sphere");
+	uint32_t defaultMode = kShapeModeVolume;
+	bool implemented = true;
+	if (!FindShapeKind(shapeTypeName, parsed.shape.type, defaultMode, implemented)) {
+		logger::warn("[GPU Particles] Emitter '{}': [Shape] Type = '{}' is unknown; using 'Sphere'. Known: Sphere, Point, Box, Cone, Cylinder, PointCloud",
+			parsed.name, shapeTypeName);
+		parsed.shape.type = ShapeType::Sphere;
+		defaultMode = kShapeModeVolume;
+	} else if (!implemented) {
+		logger::warn("[GPU Particles] Emitter '{}': [Shape] Type = '{}' is reserved but not implemented yet; using 'Sphere'",
+			parsed.name, shapeTypeName);
+		parsed.shape.type = ShapeType::Sphere;
+		defaultMode = kShapeModeVolume;
+	}
+
+	parsed.shape.mode = defaultMode;
+	if (const char* value = ini.GetValue("Shape", "Mode")) {
+		uint32_t parsedMode = 0;
+		if (ParseShapeMode(value, parsedMode)) {
+			parsed.shape.mode = parsedMode;
+		} else {
+			logger::warn("[GPU Particles] Emitter '{}': [Shape] Mode = '{}' is not a combination of Volume / Surface / Sequential; using '{}'",
+				parsed.name, value, (defaultMode & kShapeModeSurface) != 0u ? "Surface" : "Volume");
+		}
+	}
+	parsed.shape.surfaceBias = std::clamp(GetIniFloat(ini, "Shape", "SurfaceBias", parsed.shape.surfaceBias), 0.0f, 1.0f);
+	parsed.shape.jitter = std::max(GetIniFloat(ini, "Shape", "Jitter", parsed.shape.jitter), 0.0f);
+	parsed.shape.height = std::max(GetIniFloat(ini, "Shape", "Height", parsed.shape.height), 0.0f);
+	parsed.shape.angle = std::clamp(GetIniFloat(ini, "Shape", "Angle", parsed.shape.angle), 0.0f, 85.0f);
+	if (const char* value = ini.GetValue("Shape", "HalfExtents"))
+		ParseFloat3(value, parsed.shape.halfExtents);
+	parsed.shape.halfExtents.x = std::max(parsed.shape.halfExtents.x, 0.0f);
+	parsed.shape.halfExtents.y = std::max(parsed.shape.halfExtents.y, 0.0f);
+	parsed.shape.halfExtents.z = std::max(parsed.shape.halfExtents.z, 0.0f);
+	if (const char* value = ini.GetValue("Shape", "Scale"))
+		ParseFloat3(value, parsed.shape.scale);
+	parsed.shape.cloudPath = GetIniString(ini, "Shape", "Cloud", "");
+	if (parsed.shape.cloudPath.empty())
+		parsed.shape.cloudPath = GetIniString(ini, "Shape", "File", "");
+
+	// A cone can be authored by base radius or by half angle; the angle form derives the
+	// radius here so the GPU block only ever carries one convention.
+	if (parsed.shape.type == ShapeType::Cone && parsed.shape.angle > 0.0f && parsed.shape.height > 0.0f)
+		parsed.radius = parsed.shape.height * std::tan(parsed.shape.angle * 3.14159265358979323846f / 180.0f);
+
+	// Validate what the selected kind actually needs. A miss falls back to a sphere
+	// instead of a silent zero sized emitter, so a typo is visible in the log and in
+	// game rather than producing nothing at all.
+	switch (parsed.shape.type) {
+	case ShapeType::Box:
+		if (parsed.shape.halfExtents.x <= 0.0f && parsed.shape.halfExtents.y <= 0.0f && parsed.shape.halfExtents.z <= 0.0f) {
+			logger::warn("[GPU Particles] Emitter '{}': [Shape] Type = Box needs HalfExtents = x,y,z; using 'Sphere'", parsed.name);
+			parsed.shape.type = ShapeType::Sphere;
+		}
+		break;
+	case ShapeType::Cone:
+	case ShapeType::Cylinder:
+		if (parsed.shape.height <= 0.0f || parsed.radius <= 0.0f) {
+			logger::warn("[GPU Particles] Emitter '{}': [Shape] Type = {} needs Radius and Height; using 'Sphere'",
+				parsed.name, parsed.shape.type == ShapeType::Cone ? "Cone" : "Cylinder");
+			parsed.shape.type = ShapeType::Sphere;
+		}
+		break;
+	case ShapeType::PointCloud:
+		if (parsed.shape.cloudPath.empty()) {
+			logger::warn("[GPU Particles] Emitter '{}': [Shape] Type = PointCloud needs Cloud = <path to .csv>; using 'Sphere'", parsed.name);
+			parsed.shape.type = ShapeType::Sphere;
+			break;
+		}
+		// A point cloud's volume sample is the point plus a jitter sphere of radius
+		// Jitter, so with Jitter = 0 the volume sample IS the surface sample - the two
+		// are the same point. SurfaceBias would then have nothing to switch between
+		// and the emitter would look the same in Volume, Surface and Both mode, which
+		// is the one way this parameter can be genuinely without effect.
+		if (parsed.shape.jitter <= 0.0f && (parsed.shape.mode & kShapeModeVolume) != 0u) {
+			logger::warn("[GPU Particles] Emitter '{}': [Shape] Type = PointCloud with Jitter = 0 samples the same points in Volume and Surface mode, so SurfaceBias has no effect. Set Jitter to the thickness you want (for example 4.0) to make the volume readable.",
+				parsed.name);
+		}
+		break;
+	default:
+		break;
+	}
 
 	parsed.speedMin = GetIniFloat(ini, "Velocity", "SpeedMin", parsed.speedMin);
 	parsed.speedMax = GetIniFloat(ini, "Velocity", "SpeedMax", parsed.speedMax);
@@ -503,6 +1603,18 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	// on the old hard edged look.
 	parsed.softness = std::max(GetIniFloat(ini, "Appearance", "Softness", parsed.softness), 0.0f);
 	parsed.softenNearFade = std::max(GetIniFloat(ini, "Appearance", "SoftenNearFade", parsed.softenNearFade), 0.0f);
+	// How much of the scene's lighting this emitter receives. The default is 0, which
+	// leaves the sprite self lit: an emitter that does not ask for the lighting looks
+	// exactly as it did before the lighting existed. The value is clamped into 0..1,
+	// because it is a blend factor and a value outside that range has no meaning.
+	parsed.litAmount = std::clamp(GetIniFloat(ini, "Appearance", "Lit", parsed.litAmount), 0.0f, 1.0f);
+	// How much light the particle makes itself. 0 is off, 1 is as bright as its own
+	// colour, and more than 1 is an HDR emission (a glowing ember). It is independent
+	// of Lit: Lit says how much of the SCENE's light the particle receives, this says
+	// how much light the particle gives out. The value is clamped into 0..4, because
+	// beyond that the emission is brighter than anything the scene's own light can
+	// produce and the sprite would be a flat white blob.
+	parsed.emissive = std::clamp(GetIniFloat(ini, "Appearance", "Emissive", parsed.emissive), 0.0f, 4.0f);
 
 	if (const char* value = ini.GetValue("Shape", "Position"))
 		ParseFloat3(value, parsed.position);
@@ -553,6 +1665,357 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	return true;
 }
 
+const char* GPUParticles::NodeSourceName(int a_source)
+{
+	switch (static_cast<NodeSource>(a_source)) {
+	case NodeSource::Player:
+		return "player";
+	case NodeSource::CrosshairTarget:
+		return "crosshair";
+	case NodeSource::ConsoleSelected:
+		return "console";
+	case NodeSource::Camera:
+		return "camera";
+	default:
+		return "none";
+	}
+}
+
+bool GPUParticles::GetSourceRefPosition(int a_source, float3& a_out)
+{
+	switch (static_cast<NodeSource>(a_source)) {
+	case NodeSource::Player:
+		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+			const auto position = player->GetPosition();
+			a_out = float3(position.x, position.y, position.z);
+			return true;
+		}
+		return false;
+	case NodeSource::CrosshairTarget:
+		if (auto* pick = RE::CrosshairPickData::GetSingleton()) {
+			if (auto target = pick->GetActiveTarget().get()) {
+				const auto position = target->GetPosition();
+				a_out = float3(position.x, position.y, position.z);
+				return true;
+			}
+		}
+		return false;
+	case NodeSource::ConsoleSelected:
+		if (auto selected = RE::Console::GetSelectedRef()) {
+			const auto position = selected->GetPosition();
+			a_out = float3(position.x, position.y, position.z);
+			return true;
+		}
+		return false;
+	case NodeSource::Camera:
+		if (auto* camera = RE::Main::WorldRootCamera()) {
+			a_out = float3(camera->world.translate.x, camera->world.translate.y, camera->world.translate.z);
+			return true;
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+RE::NiAVObject* GPUParticles::GetSourceRoot(int a_source)
+{
+	// All four sources are read fresh every call rather than cached: the console selection and
+	// the crosshair target both change during play, and a cached pointer would keep the cloud
+	// attached to whatever happened to be selected the first time.
+	switch (static_cast<NodeSource>(a_source)) {
+	case NodeSource::Player:
+		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+			return player->Get3D();
+		}
+		return nullptr;
+	case NodeSource::CrosshairTarget:
+		if (auto* pick = RE::CrosshairPickData::GetSingleton()) {
+			// The handle owns the reference while it is alive; Get3D() returns a node owned by
+			// the reference's loaded 3D, which is what the caller keeps alive from then on.
+			if (auto target = pick->GetActiveTarget().get()) {
+				return target->Get3D();
+			}
+		}
+		return nullptr;
+	case NodeSource::ConsoleSelected:
+		if (auto selected = RE::Console::GetSelectedRef()) {
+			return selected->Get3D();
+		}
+		return nullptr;
+	case NodeSource::Camera:
+		return RE::Main::WorldRootCamera();
+	default:
+		return nullptr;
+	}
+}
+
+RE::NiAVObject* GPUParticles::FollowNodePath(RE::NiAVObject* a_root, const std::vector<uint32_t>& a_path)
+{
+	RE::NiAVObject* current = a_root;
+	for (const uint32_t index : a_path) {
+		auto* node = netimmerse_cast<RE::NiNode*>(current);
+		if (!node) {
+			return nullptr;
+		}
+		auto& children = node->GetChildren();
+		// NiTArray sizes are 16 bit, so the index is narrowed to its size_type rather than the
+		// other way round: a child count that large cannot exist, and the cast keeps the warning
+		// level honest (C4244 is an error in this project).
+		using ChildIndex = decltype(children.size());
+		if (static_cast<ChildIndex>(index) >= children.size()) {
+			return nullptr;
+		}
+		current = children[static_cast<ChildIndex>(index)].get();
+		if (!current) {
+			return nullptr;
+		}
+	}
+	return current;
+}
+
+void GPUParticles::ApplyAttachments()
+{
+	// Every emitter is cleared first, so an emitter can never keep a node it was attached
+	// to in an earlier frame - the only way an emitter that was not selected could follow
+	// a node is a leftover from a previous attachment.
+	for (auto& definition : emitters) {
+		definition.attachNode.reset();
+		definition.attachLabel.clear();
+		definition.attachRotateDirection = false;
+		definition.attachSource = static_cast<int>(NodeSource::ConsoleSelected);
+		definition.attachAnchor = static_cast<int>(AttachAnchor::NodeOrigin);
+	}
+
+	// One spec per emitter, matched by the emitter's file name. The lookup is a map so
+	// that a spec which matches more than one emitter is impossible rather than merely
+	// unlikely: the ids are made unique when the emitters are loaded, and a duplicate
+	// that slipped through anyway is reported instead of quietly attaching both.
+	std::unordered_map<std::string, size_t> emitterById;
+	for (size_t index = 0; index < emitters.size(); index++) {
+		const auto [position, inserted] = emitterById.emplace(emitters[index].fileName, index);
+		if (!inserted) {
+			logger::warn("[GPU Particles] Two emitters share the file name '{}'; the attachment table cannot tell them apart",
+				emitters[index].fileName);
+		}
+	}
+
+	for (const auto& spec : settings.Attachments) {
+		const auto found = emitterById.find(spec.emitterFile);
+		if (found == emitterById.end()) {
+			// A spec for an emitter that is not loaded: the file was renamed or removed.
+			// It stays in the table so the attachment survives a rename back, but it does
+			// not attach anything.
+			logger::warn("[GPU Particles] Attachment for '{}' has no matching emitter (the file was renamed or removed); it is kept for later",
+				spec.emitterFile);
+			continue;
+		}
+
+		auto& definition = emitters[found->second];
+
+		// Remember the source even when the node cannot be found, so the panel can say which
+		// attachment is dangling instead of showing nothing at all.
+		definition.attachSource = spec.source;
+
+		auto* root = GetSourceRoot(spec.source);
+		auto* node = root ? FollowNodePath(root, spec.path) : nullptr;
+		if (!node) {
+			// Keep the label: it is the only place the failed target is still named.
+			definition.attachLabel = spec.label + "  [unresolved: source has no 3D, or the path is gone]";
+			logger::warn("[GPU Particles] Attachment for '{}' did not resolve ({} / {} child step(s)); keeping the emitter on the INI/player source",
+				definition.fileName, NodeSourceName(spec.source), spec.path.size());
+			continue;
+		}
+
+		definition.attachNode.reset(node);
+		definition.attachLabel = spec.label;
+		definition.attachRotateDirection = spec.rotateDirection;
+		definition.attachAnchor = spec.anchor;
+
+		// Name and world coordinates go to the log as well as the panel: the attachment test is
+		// read from the log after the fact, and "which node, exactly where" has to survive a
+		// restart without asking the panel to render. Three positions are printed together
+		// because they answer three different questions and only their difference is meaningful:
+		//   pivot  node->world.translate   - what an engine child node would inherit
+		//   bound  node->worldBound.center - the visual middle of this node's geometry
+		//   ref    TESObjectREFR::data.location - the engine's own placement of the object,
+		//          independent of the node transform, which breaks the "our own upload is the
+		//          only reference" circularity.
+		const RE::NiPoint3 nodeWorld = node->world.translate;
+		const RE::NiPoint3 nodeBound = node->worldBound.center;
+		float3 refPosition{};
+		const bool haveRef = GetSourceRefPosition(spec.source, refPosition);
+		const auto* nodeRtti = node->GetRTTI();
+		logger::info("[GPU Particles] Attachment resolved: emitter='{}' source={} node='{}' <{}> pivot=({:.3f}, {:.3f}, {:.3f}) bound=({:.3f}, {:.3f}, {:.3f}) boundRadius={:.2f} ref=({:.3f}, {:.3f}, {:.3f}) haveRef={} anchor={} path={} rotate={}",
+			definition.fileName, NodeSourceName(spec.source), node->name.c_str(),
+			(nodeRtti && nodeRtti->GetName()) ? nodeRtti->GetName() : "NiAVObject",
+			nodeWorld.x, nodeWorld.y, nodeWorld.z,
+			nodeBound.x, nodeBound.y, nodeBound.z, node->worldBound.radius,
+			refPosition.x, refPosition.y, refPosition.z, haveRef,
+			spec.anchor == static_cast<int>(AttachAnchor::BoundsCentre) ? "bounds" : "pivot",
+			spec.path.size(), spec.rotateDirection);
+	}
+
+	LogAttachmentTable("apply");
+}
+
+void GPUParticles::LogAttachmentTable(const char* a_reason)
+{
+	// The whole table, every time it changes. This is the line that answers "did the
+	// press really attach only the emitter I picked": it prints what the table holds and
+	// what each loaded emitter ended up with, side by side, so a stray entry and an
+	// emitter that follows a node it was not attached to are both visible in the log
+	// instead of having to be reproduced in game.
+	logger::info("[GPU Particles] Attachment table ({}): {} spec(s), {} emitter(s)",
+		a_reason ? a_reason : "update", settings.Attachments.size(), emitters.size());
+
+	for (size_t index = 0; index < settings.Attachments.size(); index++) {
+		const auto& spec = settings.Attachments[index];
+		logger::info("[GPU Particles]   spec[{}] emitter='{}' source={} path={} label='{}'",
+			index, spec.emitterFile, NodeSourceName(spec.source), spec.path.size(), spec.label);
+	}
+
+	for (size_t index = 0; index < emitters.size(); index++) {
+		const auto& definition = emitters[index];
+		logger::info("[GPU Particles]   emitter[{}] file='{}' name='{}' attached={} label='{}'",
+			index, definition.fileName, definition.name, definition.attachNode ? "yes" : "no", definition.attachLabel);
+	}
+}
+
+void GPUParticles::WalkScannedNodes(RE::NiAVObject* a_object, std::vector<uint32_t>& a_path, int a_depth)
+{
+	if (!a_object || scannedNodes.size() >= kMaxScannedNodes) {
+		return;
+	}
+
+	ScannedNode entry;
+	entry.path = a_path;
+	entry.depth = a_depth;
+	const char* rawName = a_object->name.c_str();
+	entry.name = (rawName && *rawName) ? rawName : std::string();
+	const auto* rtti = a_object->GetRTTI();
+	entry.type = (rtti && rtti->GetName()) ? rtti->GetName() : "NiAVObject";
+	entry.worldPosition = float3(a_object->world.translate.x, a_object->world.translate.y, a_object->world.translate.z);
+
+	// Formatted once at scan time: the picker redraws continuously and can hold hundreds of
+	// rows, so building these strings per frame would be wasteful for no gain.
+	const std::string displayName = entry.name.empty() ? std::string("<unnamed>") : entry.name;
+	char buffer[320];
+	std::snprintf(buffer, sizeof(buffer), "%*s[%u] %s  <%s>  (%.1f, %.1f, %.1f)",
+		a_depth * 2, "",
+		a_path.empty() ? 0u : a_path.back(),
+		displayName.c_str(), entry.type.c_str(),
+		entry.worldPosition.x, entry.worldPosition.y, entry.worldPosition.z);
+	entry.label = buffer;
+	scannedNodes.push_back(std::move(entry));
+
+	if (a_depth >= kMaxScanDepth) {
+		return;
+	}
+
+	auto* node = netimmerse_cast<RE::NiNode*>(a_object);
+	if (!node) {
+		return;
+	}
+	auto& children = node->GetChildren();
+	for (decltype(children.size()) i = 0; i < children.size(); i++) {
+		if (scannedNodes.size() >= kMaxScannedNodes) {
+			return;
+		}
+		a_path.push_back(static_cast<uint32_t>(i));
+		WalkScannedNodes(children[i].get(), a_path, a_depth + 1);
+		a_path.pop_back();
+	}
+}
+
+void GPUParticles::ScanNodesForGui(int a_source)
+{
+	scannedNodes.clear();
+	scanSelection = -1;
+	scannedRoot.reset();
+	scanSource = std::clamp(a_source, 0, static_cast<int>(NodeSource::Count) - 1);
+
+	auto* root = GetSourceRoot(scanSource);
+	if (!root) {
+		char buffer[256];
+		std::snprintf(buffer, sizeof(buffer), "%s: no 3D available (source not loaded, or nothing selected)",
+			NodeSourceName(scanSource));
+		scanStatus = buffer;
+		return;
+	}
+
+	// Holding the root keeps the whole subtree alive while the picker is shown, because the
+	// rows store index paths rather than pointers.
+	scannedRoot.reset(root);
+	std::vector<uint32_t> path;
+	WalkScannedNodes(root, path, 0);
+
+	char buffer[256];
+	std::snprintf(buffer, sizeof(buffer), "%zu node(s) from %s%s", scannedNodes.size(), NodeSourceName(scanSource),
+		scannedNodes.size() >= kMaxScannedNodes ? " (list capped)" : "");
+	scanStatus = buffer;
+}
+
+void GPUParticles::AttachSelectedEmitter()
+{
+	if (emitters.empty() || scanSelection < 0 || scanSelection >= static_cast<int>(scannedNodes.size())) {
+		return;
+	}
+
+	attachTargetEmitter = std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
+	auto& definition = emitters[attachTargetEmitter];
+	const auto& node = scannedNodes[scanSelection];
+
+	NodeAttachmentSpec spec;
+	spec.emitterFile = definition.fileName;
+	spec.source = scanSource;
+	spec.path = node.path;
+	spec.rotateDirection = attachRotateDirection;
+	spec.anchor = attachAnchor;
+	const std::string displayName = node.name.empty() ? std::string("<unnamed>") : node.name;
+	spec.label = std::string(NodeSourceName(scanSource)) + ": " + displayName + " <" + node.type + ">";
+
+	// One attachment per emitter: replacing is what makes the picker a "move it here" tool
+	// rather than a pile of stale specs. The key is the emitter's file name, so this
+	// touches this emitter's entry and nothing else - an emitter that is not the target
+	// keeps its own spec, or keeps having none.
+	std::erase_if(settings.Attachments, [&](const NodeAttachmentSpec& a_spec) {
+		return a_spec.emitterFile == spec.emitterFile;
+	});
+	settings.Attachments.push_back(std::move(spec));
+	ApplyAttachments();
+
+	// Log the click itself, with the coordinates the list showed and whether the resolve that
+	// followed actually found the node. The resolved world position is logged again by
+	// ApplyAttachments(), so a moving target shows both the scanned and the live value.
+	const RE::NiPoint3 clickedWorld = definition.attachNode ? definition.attachNode->world.translate :
+	                                                          RE::NiPoint3(node.worldPosition.x, node.worldPosition.y, node.worldPosition.z);
+	logger::info("[GPU Particles] Attach: emitter[{}]='{}' name='{}' source={} node='{}' <{}> world=({:.2f}, {:.2f}, {:.2f}) path={} rotate={} resolved={}",
+		attachTargetEmitter, definition.fileName, definition.name, NodeSourceName(scanSource), node.name.c_str(), node.type.c_str(),
+		clickedWorld.x, clickedWorld.y, clickedWorld.z, node.path.size(), attachRotateDirection,
+		definition.attachNode ? "yes" : "no");
+}
+
+void GPUParticles::DetachSelectedEmitter()
+{
+	if (emitters.empty()) {
+		return;
+	}
+
+	attachTargetEmitter = std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
+	const auto& definition = emitters[attachTargetEmitter];
+	const auto removed = std::erase_if(settings.Attachments, [&](const NodeAttachmentSpec& a_spec) {
+		return a_spec.emitterFile == definition.fileName;
+	});
+	if (removed > 0) {
+		// Log the label before ApplyAttachments() clears it, so the log shows which node the
+		// emitter was actually on, not just that the spec disappeared.
+		logger::info("[GPU Particles] Detach: emitter[{}]='{}' previous node='{}' ({} spec(s) removed)",
+			attachTargetEmitter, definition.fileName, definition.attachLabel, removed);
+		ApplyAttachments();
+	}
+}
+
 /**
  * @brief Resolves the emitter's emission origin in absolute world space.
  * @details The INI Shape/Position, or the player's reference position while FollowPlayer
@@ -571,9 +2034,33 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
  * returns the first person camera rig, so the origin would collapse onto the eye
  * (invisible), while in third person it sits on the body node only a metre from the
  * camera and reads as camera bound.
+ *
+ * The one deliberate exception to that note is EmitterDefinition::attachNode: attaching to a
+ * node is an explicit request for that node's world transform, so the node branch returns
+ * `world.translate` (not the reference location) and takes precedence over the override and
+ * over FollowPlayer. The panel's Node Attachment section is the only thing that sets it.
  */
 float3 GPUParticles::ResolveWorldOrigin(const EmitterDefinition& a_definition) const
 {
+	// An attached engine node wins over everything below. This is the "B class" relationship:
+	// an engine particle system hangs under a node and inherits that node's world transform, so
+	// its emitter sits wherever the object is. Reproducing it here is also the test: a cloud
+	// that stays glued to a world object while only the camera rotates clears the emission side,
+	// and a cloud that still slides then convicts the projection instead. The node's
+	// world.translate is read every frame, so animation and parent transforms are picked up
+	// without any extra bookkeeping on our side.
+	if (a_definition.attachNode) {
+		// Two anchors, because a node's pivot is not necessarily the visible object: a furniture
+		// root sits at its use point on the floor while its mesh reaches up to the tabletop. The
+		// panel picks which one, and both are logged, so the difference is a number rather than
+		// an argument.
+		RE::NiPoint3 position = a_definition.attachNode->world.translate;
+		if (a_definition.attachAnchor == static_cast<int>(AttachAnchor::BoundsCentre)) {
+			position = a_definition.attachNode->worldBound.center;
+		}
+		return float3(position.x, position.y, position.z);
+	}
+
 	// The panel's source override wins over everything below, and it is the only branch that
 	// does not look at a_definition at all. It exists because the three preset buttons used
 	// to write Settings::InjectX/Y/Z and nothing else, and that triplet's only consumer was
@@ -766,6 +2253,25 @@ GPUParticles::EmitterData GPUParticles::BuildEmitterData(const EmitterDefinition
 	data.direction = a_definition.direction;
 	data.spread = a_definition.spread;
 	data.gravity = a_definition.gravity;
+
+	// Attached emitters can inherit the node's orientation, which is what the engine's own
+	// particle systems do by construction: the system is a child node, so its "forward" is the
+	// parent's. Only the rotation is applied - the node's scale is not part of an orientation,
+	// and applying it to gravity would turn a stretched parent into an acceleration change.
+	// The direction is re-normalised because a node with a non-uniform or mirrored basis would
+	// otherwise change the emission cone; gravity keeps its magnitude and only turns.
+	if (a_definition.attachNode && a_definition.attachRotateDirection) {
+		const RE::NiMatrix3& rotation = a_definition.attachNode->world.rotate;
+		const auto rotate = [&rotation](const float3& a_vector) {
+			const RE::NiPoint3 rotated = rotation * RE::NiPoint3(a_vector.x, a_vector.y, a_vector.z);
+			return float3(rotated.x, rotated.y, rotated.z);
+		};
+
+		const float3 rotatedDirection = rotate(a_definition.direction);
+		const float directionLength = rotatedDirection.Length();
+		data.direction = directionLength > 1e-6f ? rotatedDirection / directionLength : a_definition.direction;
+		data.gravity = rotate(a_definition.gravity);
+	}
 	data.spawnRate = a_definition.spawnRate;
 	data.lifeMin = a_definition.lifeMin;
 	data.lifeMax = a_definition.lifeMax;
@@ -793,12 +2299,323 @@ GPUParticles::EmitterData GPUParticles::BuildEmitterData(const EmitterDefinition
 	data.maxSpawnPerFrame = a_definition.maxSpawnPerFrame;
 	data.spawnCount = a_spawnCount;
 	data.emitterIndex = a_emitterIndex;
-	// One texture is uploaded for the whole pass (the first emitter's), so index 0
-	// identifies it and every other emitter degrades to the procedural sprite
-	// (kNoTexture). Per emitter textures would need a texture array, which is
-	// deferred (docs/particle-emission-pool.md section 0, D3).
-	data.textureIndex = (a_emitterIndex == 0 && particleTexture) ? 0u : kNoTexture;
+	// Shape block, field for field the same order GPUParticles.hlsli declares and the
+	// offset asserts in GPUParticles.h pin down. The values are already in this
+	// emitter's local frame; EmitCS.hlsl derives the basis from direction.
+	data.halfExtents = a_definition.shape.halfExtents;
+	data.shapeHeight = a_definition.shape.height;
+	data.shapeScale = a_definition.shape.scale;
+	data.shapeJitter = a_definition.shape.jitter;
+	data.shapeType = static_cast<uint32_t>(a_definition.shape.type);
+	data.shapeMode = a_definition.shape.mode;
+	data.surfaceBias = a_definition.shape.surfaceBias;
+	data.pointCount = a_definition.shape.pointCount;
+	// Each emitter owns its own texture entry. The index is the slice of the texture
+	// array the pixel shader samples for this emitter's particles, so it is a real per
+	// emitter identity rather than "only emitter 0 has one".
+	data.textureIndex = a_definition.textureIndex;
+	// Render group bookkeeping. x is the first entry this emitter owns inside its
+	// render group's sorted list: the sort passes offset their array accesses with
+	// it, which is what lets several emitters share one histogram and one set of per
+	// bin counters, and therefore lets a whole group be sorted as one list
+	// (docs/design/depth-sorting.md).
+	//
+	// The base is the first entry this emitter owns inside its group's list:
+	// the sort passes offset their array accesses with it, which is what lets
+	// several emitters share one histogram and one set of per bin counters,
+	// and therefore lets a whole group be sorted as one list
+	// (docs/design/depth-sorting.md).
+	data.groupParams = uint4(a_definition.groupEntryBase, 0u, 0u, 0u);
 	return data;
+}
+
+/**
+ * @brief Whether this emitter's sprites are tested against the scene depth.
+ * @details The per emitter decision: [Emitter] DepthTest = On / Off override the
+ * panel's master toggle, Inherit follows it. The answer decides which depth state
+ * the draw binds, and therefore which render group the emitter belongs to.
+ */
+bool GPUParticles::EmitterOccluded(const EmitterDefinition& a_definition) const
+{
+	switch (a_definition.depthTest) {
+	case DepthTest::On:
+		return true;
+	case DepthTest::Off:
+		return false;
+	case DepthTest::Inherit:
+	default:
+		return settings.DepthOcclusion;
+	}
+}
+
+/**
+ * @brief Rebuilds the render groups from the current emitters.
+ * @details A group is one (blend mode, depth state) pair, because a draw binds
+ * exactly one of each.
+ *
+ * The alpha and the premultiplied emitters that agree on both are merged into
+ * ONE group, so they share a histogram, a set of per bin counters and one
+ * sorted list: their particles interleave by depth instead of one emitter's
+ * whole block being drawn over the other's.
+ *
+ * The sharing machinery is the group entry base (the first entry an emitter
+ * owns inside its group's list), the group wide histogram and the group wide
+ * per bin counters. The sort passes offset their array accesses with the
+ * entry base, which is what lets one histogram serve several emitters.
+ *
+ * The additive emitters are not grouped: they are order independent, so they
+ * keep their own per emitter draw and need neither a group nor a sort.
+ */
+void GPUParticles::BuildRenderGroups()
+{
+	renderGroups.clear();
+
+	for (size_t index = 0; index < emitters.size(); ++index) {
+		auto& emitter = emitters[index];
+		emitter.groupEntryBase = 0;
+
+		if (emitter.quota == 0 || emitter.blendMode == BlendMode::Additive)
+			continue;
+
+		const bool occlude = EmitterOccluded(emitter);
+
+		// The group this emitter belongs to is the one that agrees with it on both
+		// the blend mode and the depth state. The search is over a handful of
+		// groups, so a linear scan is the cheapest thing that works.
+		RenderGroup* merged = nullptr;
+		for (auto& group : renderGroups) {
+			if (group.blendMode == emitter.blendMode && group.occlude == occlude) {
+				merged = &group;
+				break;
+			}
+		}
+
+		if (!merged) {
+			renderGroups.push_back(RenderGroup{});
+			merged = &renderGroups.back();
+			merged->blendMode = emitter.blendMode;
+			merged->occlude = occlude;
+		}
+
+		RenderGroup& target = *merged;
+
+		// The emitter's particles occupy the range [groupEntryBase, groupEntryBase +
+		// quota) of the group's list, which is what the sort passes offset their
+		// accesses with. With one emitter per group the base is always 0.
+		emitter.groupEntryBase = target.totalEntries;
+		target.totalEntries += emitter.quota;
+		target.emitters.push_back(static_cast<uint32_t>(index));
+	}
+}
+
+/**
+ * @brief Fills the per emitter render data and uploads it.
+ * @details The grouped draw has no per emitter constant buffer to bind, so the
+ * vertex shader reads the emitter's curves out of this buffer and the pixel shader
+ * reads the sprite's slice and the soft particle distances out of it. Both look the
+ * emitter up by the index the particle carries, which is why the buffer is indexed
+ * by emitter and not by anything that changes during the frame.
+ *
+ * The values are the ones the emitter block carries, so the grouped draw and the
+ * per emitter draw draw the same sprite.
+ *
+ * The shadow strength travels with it: it is the fraction of the shadow map's reading
+ * that is applied, and it is 0 while the shadow map or the directional shadow data is
+ * not there, so the shadow is not read at all in that case.
+ */
+void GPUParticles::UploadEmitterRenderData(float a_shadowStrength)
+{
+	const uint32_t count = static_cast<uint32_t>(emitters.size());
+	if (count == 0)
+		return;
+
+	// The buffer is sized by the emitter count, which only changes when the emitters
+	// are (re)loaded. StructuredBuffer::Update copies the buffer's full byte width,
+	// so the staging array has to be exactly as long as the buffer.
+	if (!emitterRenderDataBuffer || renderDataCapacity != count) {
+		D3D11_BUFFER_DESC desc{};
+		// D3D11_USAGE_DYNAMIC with CPU access, because StructuredBuffer::Update
+		// opens the buffer with Map(D3D11_MAP_WRITE_DISCARD), and D3D11 only lets
+		// that map succeed on a buffer that was created for the CPU to write. A
+		// D3D11_USAGE_DEFAULT buffer answers the map with E_INVALIDARG, the call
+		// throws, and the throw leaves Draw() - which has no handler around it - and
+		// takes the game down with it (docs/issues/texture-array.md).
+		desc.Usage = D3D11_USAGE_DYNAMIC;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+		desc.StructureByteStride = sizeof(EmitterRenderData);
+		desc.ByteWidth = sizeof(EmitterRenderData) * count;
+
+		try {
+			emitterRenderDataBuffer = eastl::make_unique<StructuredBuffer>(desc, count, "GPUParticles::EmitterRenderData");
+			emitterRenderDataBuffer->CreateSRV();
+		} catch (const std::exception& e) {
+			logger::error("[GPU Particles] The emitter render data buffer could not be created ({}); the particles are not drawn", e.what());
+			emitterRenderDataBuffer = nullptr;
+			renderDataCapacity = 0;
+			return;
+		}
+
+		emitterRenderDataScratch.assign(count, EmitterRenderData{});
+		renderDataCapacity = count;
+	}
+
+	// The upload copies the buffer's WHOLE byte width, so the staging array has to be
+	// exactly as long as the buffer: a shorter one is read past its end. The scratch is
+	// sized when the buffer is created, so the two agree - but the upload's size comes
+	// from the buffer, not from the array, so the two are checked rather than assumed
+	// (docs/issues/texture-array.md).
+	if (emitterRenderDataScratch.size() != count) {
+		logger::warn("[GPU Particles] The emitter render data staging array holds {} entries while the buffer holds {}; it is resized before the upload",
+			emitterRenderDataScratch.size(), count);
+		emitterRenderDataScratch.assign(count, EmitterRenderData{});
+	}
+
+	for (uint32_t index = 0; index < count; ++index) {
+		const auto& definition = emitters[index];
+		auto& data = emitterRenderDataScratch[index];
+
+		for (uint32_t key = 0; key < 4; ++key) {
+			// The size curve carries the global scale here, exactly as the emitter
+			// block does, so both draw paths size the sprite the same way.
+			data.sizeKeys[key] = float4(definition.sizeKeys[key] * settings.Scale, 0.0f, 0.0f, 0.0f);
+			data.colorKeys[key] = definition.colorKeys[key];
+		}
+		data.position = float4(definition.previousWorldPosition.x, definition.previousWorldPosition.y, definition.previousWorldPosition.z, 0.0f);
+		data.softParams = float4(definition.softness, definition.softenNearFade, 0.0f, 0.0f);
+		data.slotParams = uint4(definition.textureIndex, index, definition.slotBase, definition.quota);
+		data.uvScale = float4(definition.uvScale.x, definition.uvScale.y, 0.0f, 0.0f);
+		// The lighting. The lit amount is the emitter's own [Appearance] Lit key; the
+		// shadow strength is the fraction of the shadow map's reading that is applied,
+		// and it is 0 while the shadow map or the directional shadow data is not there;
+		// the emissive amount is the emitter's own [Appearance] Emissive key, which is
+		// how much light the particle makes itself.
+		data.lightParams = float4(definition.litAmount, a_shadowStrength, definition.emissive, 0.0f);
+	}
+
+	// The upload is the one step of this that can fail at the driver level, and
+	// Draw() calls it without a handler around it: a failure here has to degrade
+	// into "the particles are not drawn", never into a crash. Dropping the buffer
+	// makes the depth sort unavailable, and the emitters fall back to additive.
+	try {
+		// UpdateList() is a template on the ELEMENT type and takes its argument BY
+		// REFERENCE, so handing it the scratch pointer deduced T as the pointer type:
+		// the call then copied from the address of the pointer VARIABLE - a stack slot -
+		// while Update() copies the buffer's whole byte width, so it read far past that
+		// slot. The regression that pins this down is
+		// tools/gpuparticles-regression/template_pointer_probe.cpp (build/ALL/gp-audit):
+		// the old call records a different address and a 32 byte size where the direct
+		// one records the payload's own address and its 768 bytes.
+		// Update() with an explicit byte count is the form that says what it means
+		// (docs/issues/texture-array.md).
+		emitterRenderDataBuffer->Update(emitterRenderDataScratch.data(), emitterRenderDataScratch.size() * sizeof(EmitterRenderData));
+	} catch (const std::exception& e) {
+		logger::error("[GPU Particles] The emitter render data could not be uploaded ({}); the alpha and premultiplied emitters draw additively instead", e.what());
+		emitterRenderDataBuffer = nullptr;
+		renderDataCapacity = 0;
+	}
+}
+
+bool GPUParticles::ResolveCameraMatrices(PerFrameData& a_frame, float3& a_cameraPosAdjustOut, float3& a_cameraPosAdjustEngineOut, MatrixSource& a_sourceOut)
+{
+	// The matrices this draw projects with, taken from the engine's per frame buffer **read live**
+	// and copied, never derived (docs/issues/camera-space-saga.md section 39.11). Every derived
+	// variant tried in the previous round was wrong in its own way and each one is worth naming so
+	// it is not reintroduced:
+	//
+	//   * inverting CameraProjUnjitteredInverse degenerates. The engine stores the unjittered
+	//     projection ONLY as that inverse - its diagonal is the reciprocal of the projection's
+	//     (0.8391 / 0.47199 = 1/1.19175, 1/2.11867) - so inverting it again produced a matrix that
+	//     collapsed the cloud to a single point: with world == camera the particle sits at zero in
+	//     view space and still drew, while the same cloud 319 units away vanished entirely;
+	//   * rebuilding the projection from NiCamera::viewFrustum has the wrong units: fRight-fLeft
+	//     and fTop-fBottom are not the aspect ratio and the field of view, so the projection scale
+	//     was off by a large factor and the cloud landed far below the scene;
+	//   * row normalising a view matrix is exact for the rotation, but normalising a **projection**
+	//     destroys it, so the two matrices must not be treated the same way - which is also why
+	//     CameraViewProj is uploaded as the engine's own product instead of being re-multiplied.
+	MatrixSource used = MatrixSource::CachedPair;
+
+	// The engine's per frame data comes from the CPU side mirror CS keeps of it -
+	// globals::game::frameBufferCached, refreshed on every unmap of the engine's per
+	// frame buffer - and NOT from a staging read back of the GPU buffer.
+	//
+	// The read back was the reference source while the matrix question was still open
+	// (docs/issues/camera-space-saga.md section 39.11): it is the only way to see the
+	// bytes the engine actually uploaded, and nothing derived from them will do. But it
+	// is a CPU-GPU sync - the map right after the copy waits for the GPU to reach that
+	// point in the queue - and it ran EVERY frame, which is what the sustained frame
+	// drop was. The mirror holds the same bytes (it is a copy of the very data the
+	// engine unmapped into that buffer), so it answers the same question without the
+	// wait. Section 39.12 already measured the two against each other: they agreed.
+	//
+	// Copied verbatim - no row normalisation, no inverse, no rebuild. Normalisation was tried
+	// and is wrong: it only looks like a no-op while a row already happens to be unit length.
+	// A view rotation whose rows carry a pitch is not unit length, and normalising it silently
+	// flattens the view. The measured pixels pinned this down (docs/issues/camera-space-saga.md
+	// section 39.13): the view space position recovered from DIAGV matched the correct one in
+	// its forward component and disagreed in the lateral ones, i.e. the rotation was wrong while
+	// the depth was right.
+	const globals::FrameBuffer& engine = globals::game::frameBufferCached.data;
+
+	if (HasUsableProjection(reinterpret_cast<const float*>(&engine.CameraView), reinterpret_cast<const float*>(&engine.CameraProj))) {
+		a_frame.cameraView = ToMatrix(reinterpret_cast<const float*>(&engine.CameraView));
+		a_frame.cameraProj = ToMatrix(reinterpret_cast<const float*>(&engine.CameraProj));
+		a_frame.cameraViewProj = ToMatrix(reinterpret_cast<const float*>(&engine.CameraViewProj));
+		a_frame.cameraViewInverse = ToMatrix(reinterpret_cast<const float*>(&engine.CameraViewInverse));
+		a_cameraPosAdjustEngineOut = float3(engine.CameraPosAdjust.x, engine.CameraPosAdjust.y, engine.CameraPosAdjust.z);
+	} else {
+		// The mirror is still empty: the engine has not unmapped into the per frame buffer
+		// yet. That is the one case the mirror cannot answer, and also the one case where
+		// reading the buffer back is worth its stall.
+		globals::FrameBuffer live{};
+		if (ReadEnginePerFrameBuffer(live)) {
+			a_frame.cameraView = ToMatrix(reinterpret_cast<const float*>(&live.CameraView));
+			a_frame.cameraProj = ToMatrix(reinterpret_cast<const float*>(&live.CameraProj));
+			a_frame.cameraViewProj = ToMatrix(reinterpret_cast<const float*>(&live.CameraViewProj));
+			a_frame.cameraViewInverse = ToMatrix(reinterpret_cast<const float*>(&live.CameraViewInverse));
+			a_cameraPosAdjustEngineOut = float3(live.CameraPosAdjust.x, live.CameraPosAdjust.y, live.CameraPosAdjust.z);
+		} else {
+			// Neither the mirror nor a read back produced a camera. The block would carry
+			// ZERO matrices and the caller would report them as this frame's valid ones,
+			// so the frame is refused here and the caller decides what to do with it: use
+			// the last valid block, or skip the draw (docs/issues/camera-space-saga.md).
+			logger::warn("[GPU Particles] Neither the CPU side mirror nor a read back produced a camera; the previous frame's matrices are used instead.");
+			return false;
+		}
+	}
+	// Which of the two projections the vertex shader uses. Both are already in the block, so this
+	// only flips the selector bit - see GPUParticles::kPerFrameFlagTerrainViewProj.
+	if (std::clamp(settings.MatrixSourceProbe, 0, static_cast<int>(MatrixSource::TerrainViewProj)) == static_cast<int>(MatrixSource::TerrainViewProj)) {
+		a_frame.padding0 |= kPerFrameFlagTerrainViewProj;
+		used = MatrixSource::TerrainViewProj;
+	} else {
+		a_frame.padding0 &= ~kPerFrameFlagTerrainViewProj;
+	}
+
+	// CameraPosAdjust stays the shipping source (Util::GetEyePosition(), chosen by the Camera
+	// Origin probe) rather than the engine buffer's own copy: section 28 established that the
+	// buffer's copy can still be whichever pass uploaded last, and section 30.1 verified the two
+	// agree in practice. The engine's value is uploaded alongside so the diagnostic can print both
+	// and a disagreement stops being an assumption.
+	RE::NiPoint3 origin = Util::GetEyePosition();
+	const int originProbe = std::clamp(settings.CameraOriginProbe, 0, static_cast<int>(CameraOriginSource::CameraObject));
+	if (originProbe == static_cast<int>(CameraOriginSource::EngineFrameBuffer)) {
+		// The same CPU side mirror as the matrices above: the engine's own copy of its
+		// camera position, without the read back that used to cost a stall.
+		const auto& enginePos = globals::game::frameBufferCached.GetCameraPosAdjust();
+		origin.x = enginePos.x;
+		origin.y = enginePos.y;
+		origin.z = enginePos.z;
+	} else if (originProbe == static_cast<int>(CameraOriginSource::CameraObject)) {
+		if (RE::NiCamera* camera = RE::Main::WorldRootCamera())
+			origin = camera->world.translate;
+	}
+	a_frame.cameraPosAdjust = float4(origin.x, origin.y, origin.z, 0.0f);
+	a_cameraPosAdjustOut = float3(origin.x, origin.y, origin.z);
+	a_sourceOut = used;
+	return true;
 }
 
 void GPUParticles::DrawSettings()
@@ -808,21 +2625,63 @@ void GPUParticles::DrawSettings()
 	// flag on the next frame. DrawSettings runs while the menu renders, which is after Draw
 	// for the same frame, hence the one frame delay.
 	countReadbackRequested = true;
+	// The panel's own visibility signal, and the gate behind every expensive diagnostic:
+	// this function runs only while these settings are on screen, so the flag it sets is
+	// the panel saying "I am being drawn" (docs/issues/performance.md).
+	diagnosticsPanelVisible = true;
 
 	ImGui::Checkbox("Enabled", &settings.Enabled);
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Simulate and draw the loaded emitters.");
 
+	// Frustum culling is disabled again (docs/design/culling-indirect.md section 20.16):
+	// the engine / CS already culls off screen particles, so the toggle is kept, commented,
+	// and the culled path can be restored as a block.
 //	ImGui::Checkbox("Frustum Culling", &settings.FrustumCulling);
 //	if (ImGui::IsItemHovered())
 //		ImGui::SetTooltip("Drop dead and off screen particles before the draw, so only the survivors reach the vertex shader. Turn it off to compare against the previous full range draw.");
-	// Frustum culling is disabled for now (see Draw()): the engine already prunes off
-	// screen particles, so the CullCS pass is redundant. The toggle is kept, commented,
-	// so the culling path can be restored as a block.
 
 	ImGui::SliderFloat("Scale", &settings.Scale, 0.1f, 4.0f, "%.2f");
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Global size multiplier applied on top of each emitter's own size curve.");
+
+	ImGui::SeparatorText(T(TKEY("section_colour"), "Colour"));
+
+	ImGui::Checkbox(T(TKEY("use_texture_color"), "Use Texture Colour"), &settings.UseTextureColor);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip(T(TKEY("use_texture_color_tooltip"),
+			"Where the particle's colour comes from.\n\n"
+			"Off (the default): the emitter's colour key is the only colour in the material - the sprite's own RGB is dropped. The emitter's colour is its [Appearance] Color0..3 curve, scaled by the particle's own colour, so every particle of an emitter shares the emitter's colour ramp.\n\n"
+			"On: the sprite's own RGB is the only colour in the material - the emitter's colour is dropped and the sprite is drawn in the colour the DDS carries.\n\n"
+			"Either way the sprite's alpha is the coverage and the emitter's alpha still applies: it is the lifetime and the fade, not the colour. An emitter without a sprite (no Texture in its INI) always uses the emitter's colour, because the procedural fallback has no colour of its own."));
+
+	ImGui::SeparatorText(T(TKEY("section_lighting"), "Lighting"));
+
+	// Which of the scene's lighting terms are actually there. The terms come from the
+	// features that produce them, and a feature that is not loaded leaves its term
+	// out - so an emitter that does not react to the light is otherwise
+	// indistinguishable from one that is not lit at all. The panel says which ones
+	// are available.
+	{
+		const char* skyVisibilityState = globals::features::skylighting.loaded
+			? T(TKEY("lighting_available"), "available")
+			: T(TKEY("lighting_missing"), "not loaded");
+		const char* shadowState = globals::features::volumetricShadows.loaded
+			? T(TKEY("lighting_available"), "available")
+			: T(TKEY("lighting_missing"), "not loaded");
+		const std::string lightingState = I18n::GetSingleton()->Format(
+			TKEY("lighting_state"),
+			{ { "skylighting", skyVisibilityState }, { "shadow", shadowState } },
+			"Scene lighting - sky visibility: {skylighting} | directional shadow: {shadow}");
+		ImGui::TextWrapped("%s", lightingState.c_str());
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("lighting_state_tooltip"),
+				"The scene's real lighting, which the particles receive when their emitter asks for it.\n\n"
+				"Every emitter decides for itself how much of it it takes: the [Appearance] Lit key of the emitter's INI, from 0 (the default - the sprite is self lit, exactly as it was before this existed) to 1 (the scene's lighting is the only thing that decides the colour).\n\n"
+				"The terms are the ones Community Shaders gives its own opaque surfaces: the ambient light of the sky, reduced by the sky's visibility at the particle's own position (the Skylighting feature), the directional light and its shadow. A term whose feature is not loaded is left out, and the rest of the lighting is unaffected.\n\n"
+				"An emitter can also give out light of its own: the [Appearance] Emissive key, from 0 (the default - the particle does not glow) to 1 (as bright as its own colour) and beyond, which is an HDR glow for embers and fire. It is added to what the scene lights, so it is independent of Lit.\n\n"
+				"The lighting only changes the colour: the alpha, the fades, the fog and the blend are exactly the same whether the emitter is lit or not."));
+	}
 
 	ImGui::SeparatorText("Depth");
 
@@ -861,7 +2720,11 @@ void GPUParticles::DrawSettings()
 
 	ImGui::Checkbox("Follow Player", &settings.FollowPlayer);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Move the emission origin with the player, which makes a new emitter visible right away.");
+		ImGui::SetTooltip("Move the emission origin with the player, which makes a new emitter visible right away.\n\nThis is a GLOBAL switch: every emitter that is not attached to a node is spawned from the same player position and the same offset, so with it on, two unattached emitters always sit on top of each other. An emitter attached to a node ignores it.");
+
+	ImGui::Checkbox("Depth Sort", &settings.DepthSort);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Sort each emitter's particles back to front before drawing them.\n\nThe alpha and premultiplied blend modes need it: they blend with the sprite's own alpha, so a sprite drawn after one that is behind it would composite against the wrong thing. With the sort off those emitters are drawn additively instead, which is wrong but stable.\n\nAdditive emitters are not sorted either way - their order does not matter.");
 
 	// The offset applies to the emission origin whether or not FollowPlayer is on, so the
 	// sliders stay visible and unindented regardless of the checkbox above.
@@ -929,6 +2792,22 @@ void GPUParticles::DrawSettings()
 		if (ImGui::IsItemHovered())
 			ImGui::SetTooltip("Whether scene geometry hides this emitter, from [Emitter] DepthTest. Inherit follows the panel's Depth Occlusion toggle, which is currently %s.", settings.DepthOcclusion ? "on" : "off");
 
+		// Attachment state. Shown per row because the picker below edits one emitter at a time,
+		// and a row that still reads "not attached" is what tells the user a press landed on a
+		// different emitter than the one they had in mind.
+		ImGui::SameLine();
+		if (emitter.attachNode) {
+			ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.45f, 1.0f), "| node: %s", emitter.attachLabel.c_str());
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("This emitter's spawn origin follows this engine node's world position every frame; see the Node Attachment section below.");
+		} else if (!emitter.attachLabel.empty()) {
+			ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "| node: unresolved");
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("%s", emitter.attachLabel.c_str());
+		} else {
+			ImGui::TextDisabled("| node: -");
+		}
+
 		// Manual trigger: one burst on the next frame, on top of whatever the schedule owes.
 		// Disabled when there is no burst count to fire, or when the pool starved the
 		// emitter - a trigger that cannot be served is dropped, so offering the button would
@@ -955,8 +2834,33 @@ void GPUParticles::DrawSettings()
 	// set asked for. A total request above the capacity is the same over-allocation the
 	// "Pool exhausted" warning reports in the log, kept on screen so it does not have to be
 	// reconstructed by adding up N truncation messages.
+	//
+	// Two different numbers are on this row and they are NOT the same thing:
+	//
+	//   * the configured capacity is what the settings ask for. It is the budget the
+	//     INI set is measured against, so it is what the over-allocation warning
+	//     has to compare against.
+	//   * the allocated slots are what the particle buffers were actually built
+	//     with. The buffers are built by the draw, on the first frame that draws,
+	//     so this reads 0 until then - which is NOT an allocation failure and NOT
+	//     an over-allocation either.
+	//
+	// Comparing the INI request against the allocated slots instead of against the
+	// configured capacity made the warning fire on a perfectly healthy
+	// configuration: the request was below the capacity, but the pool had not been
+	// built yet, so the request was "bigger" than zero.
+	const uint32_t configuredCapacity = GetParticleCapacity();
 	ImGui::SeparatorText("Particle Counts");
-	ImGui::Text("Pool slots: %u (capacity %u)", lastActiveParticles, bufferCapacity);
+	ImGui::Text("Pool slots: %u (allocated %u of %u)", lastActiveParticles, bufferCapacity, configuredCapacity);
+	// "Visible after cull" is disabled with the culling pass itself
+	// (docs/design/culling-indirect.md section 20.16); the row is kept, commented, for the
+	// block restore.
+//	if (settings.FrustumCulling) {
+//		const float visiblePercent = lastActiveParticles > 0 ?
+//		                                 100.0f * static_cast<float>(visibleParticleCount) / static_cast<float>(lastActiveParticles) :
+//		                                 0.0f;
+//		ImGui::Text("Visible after cull: %u (%.1f%%)", visibleParticleCount, visiblePercent);
+//	}
 
 	uint64_t totalRequested = 0;
 	uint64_t totalGranted = 0;
@@ -970,8 +2874,187 @@ void GPUParticles::DrawSettings()
 		static_cast<unsigned long long>(totalRequested),
 		static_cast<unsigned long long>(totalGranted),
 		static_cast<unsigned long long>(totalAlive));
-	if (totalRequested > bufferCapacity)
+	// The over-allocation warning compares the INI request against the CONFIGURED
+	// capacity: that is the budget the request has to fit into. The allocated slot
+	// count cannot answer it, because it is a consequence of the allocation and not
+	// its limit.
+	if (totalRequested > configuredCapacity)
 		ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "The INI set asks for more slots than the pool has: raise Particle Capacity, or lower MaxParticles.");
+	// The pool has not been built yet. That is the normal state before the first
+	// frame that draws (the buffers are built by the draw, not by the settings),
+	// so it is reported as what it is - a wait, not a failure.
+	else if (bufferCapacity == 0 && totalRequested > 0)
+		ImGui::TextDisabled("The particle pool has not been built yet - it is built on the first frame the particles are drawn.");
+
+	ImGui::SeparatorText("Node Attachment (test)");
+	ImGui::TextWrapped("Attach an emitter's spawn origin to a real engine node - the same relationship an engine particle system has with the node it hangs under. This is the test that separates the two remaining suspects: a cloud that stays glued to a world object while only the camera rotates clears the emission/space side, while a cloud that still slides has a projection problem.");
+
+	if (emitters.empty()) {
+		ImGui::TextUnformatted("No emitters loaded, nothing to attach.");
+	} else {
+		attachTargetEmitter = std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
+
+		// Emitter picker: the file name is what tells duplicate [Emitter] Names apart.
+		{
+			std::vector<std::string> emitterLabels;
+			std::vector<const char*> emitterLabelPointers;
+			emitterLabels.reserve(emitters.size());
+			emitterLabelPointers.reserve(emitters.size());
+			for (size_t i = 0; i < emitters.size(); i++) {
+				emitterLabels.push_back(std::to_string(i) + ": " + emitters[i].name + " [" + emitters[i].fileName + "]");
+			}
+			for (const auto& label : emitterLabels) {
+				emitterLabelPointers.push_back(label.c_str());
+			}
+			ImGui::Combo("Emitter", &attachTargetEmitter, emitterLabelPointers.data(), static_cast<int>(emitterLabelPointers.size()));
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Which loaded emitter the Attach and Detach buttons act on.");
+		}
+
+		// Switching the source rescans: the list is only valid for the root it was walked from.
+		if (ImGui::Combo("Node source", &scanSource, "Player (3D)\0Crosshair target\0Console selected\0Camera (world root)\0")) {
+			ScanNodesForGui(scanSource);
+		}
+		scanSource = std::clamp(scanSource, 0, static_cast<int>(NodeSource::Count) - 1);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Where the node list is read from. Console selected keeps working after the console closes (click a reference or use prid first); crosshair target is live; player walks the skeleton and everything attached to it; camera is the control case - attached to it the cloud must follow the eye.");
+
+		// Which point of the node the emitter follows. The pivot is what an engine child node
+		// inherits (a furniture root sits at its floor-level use point); the bounds centre is the
+		// visible middle of the geometry. Both are in the log line, so this switch only decides
+		// which one is used.
+		ImGui::Combo("Anchor", &attachAnchor, "Node pivot (world.translate)\0Bounds centre (worldBound.center)\0");
+		attachAnchor = std::clamp(attachAnchor, 0, static_cast<int>(AttachAnchor::Count) - 1);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Which point of the attached node the emission origin follows. Node pivot is the engine's own parent/child semantics, and for a furniture root that pivot is the floor-level use point, not the tabletop. Bounds centre uses the node's world bounding sphere centre, which is the visible middle of its geometry. Re-attach after switching; the resolved pivot, bounds centre and the reference's own position are all printed in the log.");
+
+		if (ImGui::Button("Scan nodes")) {
+			ScanNodesForGui(scanSource);
+		}
+		ImGui::SameLine();
+		if (ImGui::Button("Scan player")) {
+			scanSource = static_cast<int>(NodeSource::Player);
+			ScanNodesForGui(scanSource);
+		}
+		ImGui::SameLine();
+		ImGui::TextUnformatted(scanStatus.c_str());
+
+		ImGui::BeginChild("##GPUParticlesNodePicker", ImVec2(0.0f, 220.0f), ImGuiChildFlags_Borders);
+		for (int i = 0; i < static_cast<int>(scannedNodes.size()); i++) {
+			const auto& node = scannedNodes[i];
+			const auto* attachedNode = emitters[attachTargetEmitter].attachNode.get();
+			const bool attachedHere = attachedNode && scannedRoot &&
+			                          FollowNodePath(scannedRoot.get(), node.path) == attachedNode;
+			ImGui::PushID(i);
+			if (ImGui::Selectable(node.label.c_str(), scanSelection == i)) {
+				scanSelection = i;
+			}
+			ImGui::PopID();
+			if (attachedHere) {
+				ImGui::SameLine();
+				ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.45f, 1.0f), "<- attached");
+			}
+		}
+		ImGui::EndChild();
+
+		ImGui::Checkbox("Rotate direction with node", &attachRotateDirection);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Apply the node's world rotation to the emitter's Direction and Gravity, so an emitter under a weapon points where the weapon points. Off keeps both in world space, which is what a fire or a mist wants.");
+
+		ImGui::BeginDisabled(scanSelection < 0 || scanSelection >= static_cast<int>(scannedNodes.size()));
+		if (ImGui::Button("Attach selected emitter to selected node")) {
+			AttachSelectedEmitter();
+		}
+		ImGui::EndDisabled();
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("From the next frame this emitter spawns at that node's world position. Particles already alive keep their world positions - the engine's own world-space particle mode (BSParticleShaderProperty::useWorldSpace) - so the cloud follows the node from the moment the press lands.");
+
+		const auto& selectedEmitter = emitters[attachTargetEmitter];
+		ImGui::SameLine();
+		ImGui::BeginDisabled(selectedEmitter.attachNode == nullptr && selectedEmitter.attachLabel.empty());
+		if (ImGui::Button("Detach")) {
+			DetachSelectedEmitter();
+		}
+		ImGui::EndDisabled();
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Remove this emitter's attachment and fall back to the INI Position / FollowPlayer source.");
+
+		// The anchor, bound to this emitter's node. It sits next to the Attach
+		// button on purpose: the node is picked here, so the binding is made
+		// here too - and it can only be made to a node that RESOLVED, because
+		// an attachment that did not resolve has no node to follow.
+		ImGui::SameLine();
+		ImGui::BeginDisabled(selectedEmitter.attachNode == nullptr);
+		if (ImGui::Button(T(TKEY("shadow_anchor_bind_node"), "Bind anchor to this node"))) {
+			BindShadowAnchorToEmitterNode();
+		}
+		ImGui::EndDisabled();
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("shadow_anchor_bind_node_tooltip"),
+				"Make the fixed world anchor follow this emitter's node: the anchor sits on the node's own anchor point (the pivot or the bounds centre, whichever the 'Anchor' combo above selects) and follows it while it moves.\n\n"
+				"It is the opposite of 'Place at cloud centre', which pins the anchor once: here the point travels with the node, and Freeze in the anchor panel stops it so the point can be measured while the camera only turns.\n\n"
+				"Only a RESOLVED node can be bound: an attachment that did not resolve has no node, and the anchor would silently end up somewhere else."));
+
+		// The value the draw resolves right now, next to the node it is supposed to equal.
+		const float3 resolvedOrigin = ResolveWorldOrigin(selectedEmitter);
+		ImGui::Text("Origin: (%.2f, %.2f, %.2f)", resolvedOrigin.x, resolvedOrigin.y, resolvedOrigin.z);
+		if (selectedEmitter.attachNode) {
+			const RE::NiPoint3 nodeWorld = selectedEmitter.attachNode->world.translate;
+			const RE::NiPoint3 nodeBound = selectedEmitter.attachNode->worldBound.center;
+			const float3 pivot(nodeWorld.x, nodeWorld.y, nodeWorld.z);
+			const float3 bound(nodeBound.x, nodeBound.y, nodeBound.z);
+			float3 refPosition{};
+			const bool haveRef = GetSourceRefPosition(selectedEmitter.attachSource, refPosition);
+			ImGui::SameLine();
+			ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.45f, 1.0f), "| attached: %s", selectedEmitter.attachLabel.c_str());
+			ImGui::Text("Pivot: (%.2f, %.2f, %.2f)   delta = %.4f", pivot.x, pivot.y, pivot.z, (resolvedOrigin - pivot).Length());
+			ImGui::Text("Bounds: (%.2f, %.2f, %.2f)  r = %.2f   delta = %.4f", bound.x, bound.y, bound.z,
+				selectedEmitter.attachNode->worldBound.radius, (resolvedOrigin - bound).Length());
+			if (haveRef)
+				ImGui::Text("Ref:    (%.2f, %.2f, %.2f)   (TESObjectREFR::data.location)", refPosition.x, refPosition.y, refPosition.z);
+			else
+				ImGui::TextDisabled("Ref:    n/a (source has no reference)");
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Three independent positions of the same target. Pivot is node->world.translate (what an engine child node inherits). Bounds is node->worldBound.center (the visible middle of this node's geometry). Ref is the reference's own data.location, which comes from the object, not from the node transform. Whichever one the Anchor combo selects is the one Origin must equal.");
+		} else if (!selectedEmitter.attachLabel.empty()) {
+			ImGui::SameLine();
+			ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "| %s", selectedEmitter.attachLabel.c_str());
+		} else {
+			ImGui::SameLine();
+			ImGui::TextDisabled("| not attached");
+		}
+
+		// The whole table, one line per emitter. The picker above edits one emitter at a
+		// time, so a list of everything that is attached is what answers "did that press
+		// move something else as well" without having to click through every emitter.
+		ImGui::Separator();
+		ImGui::Text("Attached emitters: %zu of %zu", static_cast<size_t>(std::count_if(emitters.begin(), emitters.end(),
+																							  [](const EmitterDefinition& a_definition) { return a_definition.attachNode != nullptr; })),
+			emitters.size());
+		for (size_t index = 0; index < emitters.size(); index++) {
+			const auto& emitter = emitters[index];
+			if (!emitter.attachNode && emitter.attachLabel.empty()) {
+				continue;
+			}
+			ImGui::BulletText("%s  [%s]  %s", emitter.name.c_str(), emitter.fileName.c_str(),
+				emitter.attachNode ? emitter.attachLabel.c_str() : "unresolved");
+		}
+
+		// A way out of a table that has grown entries nobody wants: the specs live in the
+		// settings file, so without this the only way to drop a stale one is to edit that
+		// file by hand.
+		ImGui::BeginDisabled(settings.Attachments.empty());
+		if (ImGui::Button("Clear all attachments")) {
+			logger::info("[GPU Particles] Clearing {} attachment spec(s) from the table", settings.Attachments.size());
+			settings.Attachments.clear();
+			ApplyAttachments();
+		}
+		ImGui::EndDisabled();
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Remove every attachment, for every emitter. The specs live in the settings file, so this is the way back to a clean state without editing that file by hand.");
+
+		ImGui::TextDisabled("Attachments are stored with the settings (source + child index path) and re-resolved on Reload Emitters and after a restart.");
+	}
 
 	ImGui::SeparatorText("Debug");
 
@@ -984,23 +3067,33 @@ void GPUParticles::DrawSettings()
 	// last drawn frame's numbers as this frame's.
 	if (!settings.Enabled)
 		ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "Disabled: the readout below is from the last frame that drew.");
-	const float3 worldSource = emitters.empty() ? float3(0.0f, 0.0f, 0.0f) : ResolveWorldOrigin(emitters.front());
+	// The emitter these readouts describe. It is the one the attachment picker has
+	// selected, because that is the emitter the user is working with: reading emitter 0
+	// here would report one emitter's origin while the picker has another one selected,
+	// which is exactly how a per emitter feature comes to look like a global one.
+	const int readoutIndex = emitters.empty() ? -1 : std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
+	const float3 worldSource = readoutIndex < 0 ? float3(0.0f, 0.0f, 0.0f) : ResolveWorldOrigin(emitters[readoutIndex]);
 	const float3 sourceToCamera = worldSource - lastCameraPos;
-	ImGui::Text("World source: (%.2f, %.2f, %.2f)%s", worldSource.x, worldSource.y, worldSource.z,
-		sourceOverride ? "   [override: the probe position below]" : "");
+	const bool readoutAttached = readoutIndex >= 0 && emitters[readoutIndex].attachNode != nullptr;
+	const std::string readoutLabel = readoutIndex < 0 ? std::string() :
+												  emitters[readoutIndex].name + " [" + emitters[readoutIndex].fileName + "]";
+	ImGui::Text("World source%s: (%.2f, %.2f, %.2f)%s%s",
+		readoutLabel.empty() ? "" : (" (" + readoutLabel + ")").c_str(),
+		worldSource.x, worldSource.y, worldSource.z,
+		readoutAttached ? "   [attached: engine node]" : "",
+		(!readoutAttached && sourceOverride) ? "   [override: the probe position below]" : "");
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("ResolveWorldOrigin() for the first emitter: the absolute world position the emitters are spawns from, the same call this frame's Draw() made. The trailing marker appears while the panel's source override is on, i.e. while this value comes from the three probe fields instead of the INI Position / FollowPlayer - so pressing a preset and seeing this line change is the confirmation that the emission source moved, not just the probe input.");
+		ImGui::SetTooltip("ResolveWorldOrigin() for the emitter the picker has selected: the absolute world position that emitter is spawned from, the same call this frame's Draw() made. The trailing marker appears while the panel's source override is on, i.e. while this value comes from the three probe fields instead of the INI Position / FollowPlayer - so pressing a preset and seeing this line change is the confirmation that the emission source moved, not just the probe input.");
 	ImGui::Text("Camera pos:   (%.2f, %.2f, %.2f)   dEye = %.2f", lastCameraPos.x, lastCameraPos.y, lastCameraPos.z, sourceToCamera.Length());
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("The camera position this frame's Draw() uploaded (PerFrameData::cameraPosAdjust), i.e. what RenderVS.hlsl subtracts. dEye is the distance from that camera to the emission source: a source that is meant to sit next to the player and reads thousands of units away is a source problem, not a projection one.");
 
-	// The CPU twin of the vertex shader, run on the matrices the vertex shader is actually bound
-	// to (the engine per frame buffer, read back). This is the number to compare against where the
-	// cloud is seen on screen: agreement clears the vertex stage, a mismatch is its own bug.
-	globals::FrameBuffer engineFrame{};
-	const bool engineRead = ReadEnginePerFrameBuffer(engineFrame);
+	// The CPU twin of the vertex shader, run on the matrices that vertex shader actually projects
+	// with - this feature's own per frame upload, not the engine's copy (section 39.9). This is the
+	// number to compare against where the cloud is seen on screen: agreement clears the vertex
+	// stage, a mismatch is its own bug.
 	float2 sourceNdc{};
-	const bool haveSourceNdc = engineRead && ProjectToNdc(engineFrame, sourceToCamera, sourceNdc);
+	const bool haveSourceNdc = lastPerFrameValid && ProjectToNdcUploaded(lastPerFrame, sourceToCamera, sourceNdc);
 	if (haveSourceNdc)
 		ImGui::Text("Source screen UV: (%.3f, %.3f)", sourceNdc.x * 0.5f + 0.5f, 0.5f - sourceNdc.y * 0.5f);
 	else
@@ -1020,7 +3113,7 @@ void GPUParticles::DrawSettings()
 		}
 		const float3 particleToCamera = emitter.probeParticlePosition - lastCameraPos;
 		float2 particleNdc{};
-		const bool haveParticleNdc = engineRead && ProjectToNdc(engineFrame, particleToCamera, particleNdc);
+		const bool haveParticleNdc = lastPerFrameValid && ProjectToNdcUploaded(lastPerFrame, particleToCamera, particleNdc);
 		if (haveParticleNdc)
 			ImGui::Text("  [%u] %s: particle (%.2f, %.2f, %.2f) dEye = %.2f  UV (%.3f, %.3f)", static_cast<uint32_t>(emitterIndex), emitter.fileName.c_str(),
 				emitter.probeParticlePosition.x, emitter.probeParticlePosition.y, emitter.probeParticlePosition.z,
@@ -1034,8 +3127,8 @@ void GPUParticles::DrawSettings()
 	}
 
 	ImGui::SeparatorText("Projection Probe / Emission Source Override");
-	ImGui::Combo("Mode", &settings.ProjectionProbe, "Off (shipping)\0Absolute world position\0Camera relative offset\0No camera subtract\0Camera minus world\0No View rotation\0View twice\0Inverse view first\0No billboard (dots)\0World axis billboard\0Emitter centre\0");
-	settings.ProjectionProbe = std::clamp(settings.ProjectionProbe, 0, static_cast<int>(DebugProjectionMode::EmitterCentre));
+	ImGui::Combo("Mode", &settings.ProjectionProbe, "Off (shipping)\0Absolute world position\0Camera relative offset\0No camera subtract\0Camera minus world\0No View rotation\0View twice\0Inverse view first\0No billboard (dots)\0World axis billboard\0Emitter centre\0Transpose lateral rows (probe)\0");
+	settings.ProjectionProbe = std::clamp(settings.ProjectionProbe, 0, static_cast<int>(DebugProjectionMode::TransposeLateral));
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("TEMPORARY probe: which expression RenderVS.hlsl projects with. Off is the shipping path, and the last six entries each remove, repeat or replace exactly one term of it - the CameraView rotation (No View / View twice / Inverse view first), the sprite extent (No billboard / World axis billboard) and the particle's own position (Emitter centre) - so a term can be cleared or convicted from one frame instead of an argument. The injected position below replaces the particle's own and travels in the per frame block, so the ParticlePos readout above keeps showing what the simulation produced while the cloud is drawn somewhere else, which is what separates \"the data is wrong\" from \"the projection is wrong\" in one glance.");
 
@@ -1049,6 +3142,17 @@ void GPUParticles::DrawSettings()
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("TEMPORARY probe: which camera position RenderVS.hlsl subtracts from a particle's absolute world position this frame. Eye is the shipping source; the other two are the sources that were tried before it. Switching this on a still frame shows whether the cloud's displacement is the difference between two entries here - and since the terrain is transformed by the engine's register(b12) camera, the entry the terrain agrees with is the one that leaves the cloud in place relative to it. The value each resolves to is printed in the Debug readout above, next to the engine's own CameraPosAdjust, so a stale cached snapshot is visible as a disagreement rather than as an unexplained shift.");
 
+	// Which view / projection pair this draw uploads into our own per frame block. The shader
+	// never sees this switch either: Draw() resolves it on the CPU, so the whole draw - and the
+	// CPU side prediction built from the same block - follows it in the same frame. It exists
+	// because the reported angular offset of the cloud relative to the terrain survives every
+	// camera-position check and every matrix check, which leaves the shared register(b12)
+	// binding as the suspect (the terrain depth pass is bound a different layout there).
+	ImGui::Combo("Matrix Source", &settings.MatrixSourceProbe, "Engine pair (cameraView * cameraProj)\0Engine view-projection (one matrix, what the terrain uses)\0");
+	settings.MatrixSourceProbe = std::clamp(settings.MatrixSourceProbe, 0, static_cast<int>(MatrixSource::TerrainViewProj));
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("TEMPORARY probe: which expression RenderVS.hlsl projects a particle with. The draw reads no register(b12) any more - GPUParticles::Draw() copies the matrices out of the engine's per frame buffer at draw time into our own block - so what is left to choose is only how they are combined. Engine pair multiplies cameraView and cameraProj separately, the way every other shader in the tree does. Engine view-projection uses the engine's own pre-multiplied matrix, which is what the terrain geometry draw projects through. Both are printed in the DIAGM line next to each other, together with pairDiff - the largest element difference between the engine's product and the product of the two matrices - so 'the two matrices are wrong' and 'multiplying them is wrong' stop looking the same.");
+
 	// The triplet below has two consumers, and the checkbox decides whether the second one is
 	// live: RenderVS.hlsl reads it as the projection probe's input (always), and
 	// ResolveWorldOrigin() returns it as the emission source while the override is on. Before
@@ -1057,7 +3161,7 @@ void GPUParticles::DrawSettings()
 	// World source readout above never moved (docs/particle-emission-pool.md section 17.9).
 	ImGui::Checkbox("Override Emission Source", &sourceOverride);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("While this is on, ResolveWorldOrigin() returns the three fields below as an absolute world position and ignores the INI Position, FollowPlayer and the Follow offset: EmitCS.hlsl then spawns there and SimulateCS.hlsl interpolates towards it, so the cloud really is emitted from that point. Watch the \"World source\" readout above move with it. Session only - never written to the settings file, so it cannot leak into a normal install.");
+		ImGui::SetTooltip("While this is on, ResolveWorldOrigin() returns the three fields below as an absolute world position and ignores the INI Position, FollowPlayer and the Follow offset: EmitCS.hlsl then spawns there and SimulateCS.hlsl interpolates towards it, so the cloud really is emitted from that point. Watch the \"World source\" readout above move with it. A node attachment wins over this switch as well, so detach first if a preset press seems to do nothing. Session only - never written to the settings file, so it cannot leak into a normal install.");
 
 	ImGui::DragFloat("Inject X", &settings.InjectX, 1.0f, -1.0e7f, 1.0e7f, "%.1f");
 	ImGui::DragFloat("Inject Y", &settings.InjectY, 1.0f, -1.0e7f, 1.0e7f, "%.1f");
@@ -1092,11 +3196,15 @@ void GPUParticles::DrawSettings()
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("The player's own reference position - the FollowPlayer emission reference - and switches the emission source over to it. With FollowPlayer already on this changes nothing for the source, which is the correct reading: this button answers \"is the source on the body?\", it does not move it there.");
 	ImGui::SameLine();
-	ImGui::BeginDisabled(emitters.empty() || !emitters.front().probeParticleValid);
+	// The probe position of the emitter the picker has selected, not of the first one:
+	// the button sets a global injection point, and reading another emitter's particle
+	// would move every emitter to a place that has nothing to do with it.
+	const int probeIndex = emitters.empty() ? -1 : std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
+	ImGui::BeginDisabled(probeIndex < 0 || !emitters[probeIndex].probeParticleValid);
 	if (ImGui::Button("= Particle")) {
-		settings.InjectX = emitters.front().probeParticlePosition.x;
-		settings.InjectY = emitters.front().probeParticlePosition.y;
-		settings.InjectZ = emitters.front().probeParticlePosition.z;
+		settings.InjectX = emitters[probeIndex].probeParticlePosition.x;
+		settings.InjectY = emitters[probeIndex].probeParticlePosition.y;
+		settings.InjectZ = emitters[probeIndex].probeParticlePosition.z;
 		sourceOverride = true;
 	}
 	ImGui::EndDisabled();
@@ -1108,19 +3216,1440 @@ void GPUParticles::DrawSettings()
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Drop back to the INI Position / FollowPlayer source. The three fields keep their values and still drive the projection probe, so the two halves of this block can be compared without retyping anything.");
 
+	ImGui::Checkbox("Debug: tint particles magenta", &settings.DebugTintMagenta);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("TEMPORARY probe: RenderPS returns solid magenta for every particle. Whatever turns magenta on screen is what this draw actually produced; anything that stays its own colour is a different draw.");
+
+	ImGui::Checkbox("Clip Probe (GPU position readout)", &clipProbeRequested);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Publishes where the GPU actually put a particle, so the overlay's second crosshair can be compared with the CPU prediction. It runs on the same 1-in-30 frames as the diagnostic log lines, and it needs a pixel shader variant that writes to a UAV - which costs the particle pass its early-Z rejection - so it is off by default. Session only: it is not saved with the settings.");
+
 	ImGui::Checkbox("Measure On Screen (1 frame in 30)", &screenMeasureRequested);
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Log where the particles actually rasterise, by diffing the main render target before and after the draw on every 30th frame. It costs a full screen resolve and copy each time, so it is off by default; while it is on, the peak cell it logs is the measured position the predicted UV above can be compared against.");
 
+	// The material diagnostics. Session only: they are not in the settings file, so a
+	// diagnostic left switched on cannot leak into the next session. They change what the
+	// pixel shader does with the sprite - nothing else: the blend state, the sort and the
+	// draw itself are untouched.
+	//
+	// The section starts closed, because a diagnostic that is left on is a diagnostic that
+	// is still changing the picture.
+	if (ImGui::CollapsingHeader(T(TKEY("material_diagnostics"), "Material diagnostics"))) {
+		// The material stage diagnostics. They measure the shipping path's OWN stages,
+		// one stage at a time, and they are the group that answers "which stage changed
+		// the number".
+		//
+		// They come first because the switches below CHANGE the material: a switch left
+		// on would change the thing being measured. The two groups are therefore
+		// mutually exclusive - while a stage diagnostic is running the switches below
+		// are disabled, and the shader ignores them as well.
+		const bool stageDiagnosticRunning =
+			materialDiagnostics.stageDiagnosticMode != static_cast<int>(MaterialStageDiagnosticMode::Off);
+
+		const char* stageModeItems[] = {
+			T(TKEY("stage_diag_mode_off"), "Off (the shipping path)"),
+			T(TKEY("stage_diag_mode_straight"), "The stage's own colour"),
+			T(TKEY("stage_diag_mode_local"), "The stage's own error"),
+			T(TKEY("stage_diag_mode_cumulative"), "The whole chain's error"),
+		};
+		const int stageModeBefore = materialDiagnostics.stageDiagnosticMode;
+		ImGui::Combo(T(TKEY("stage_diag_mode"), "Stage diagnostic"), &materialDiagnostics.stageDiagnosticMode, stageModeItems, IM_ARRAYSIZE(stageModeItems));
+		materialDiagnostics.stageDiagnosticMode = std::clamp(materialDiagnostics.stageDiagnosticMode, 0, static_cast<int>(MaterialStageDiagnosticMode::CumulativeError));
+		// The shadow diagnostic and the stage diagnostic are mutually exclusive: only
+		// one diagnostic may change the picture at a time, so a screenshot says which
+		// one produced it. Only an EXPLICIT change turns the other one off - merely
+		// opening this section must not silence a diagnostic the user set up.
+		if (materialDiagnostics.stageDiagnosticMode != stageModeBefore &&
+			materialDiagnostics.stageDiagnosticMode != static_cast<int>(MaterialStageDiagnosticMode::Off))
+			shadowDiagnostics.mode = static_cast<int>(ShadowDiagnosticMode::Off);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("stage_diag_mode_tooltip"),
+				"What the material stage diagnostic draws instead of the material.\n\n"
+				"'The stage's own colour' shows the colour the sprite has at the selected stage, recovered from the premultiplied value. It is drawn opaque.\n\n"
+				"'The stage's own error' compares the stage with the expectation of THAT stage: did this stage apply its own factor to the value it received?\n\n"
+				"'The whole chain's error' compares the stage with the expectation of the WHOLE chain from the sample. It also sees a mistake made in an EARLIER stage, which the stage-local one cannot - so use it to catch an extra multiply somewhere in the middle.\n\n"
+				"The error modes start at the colour key: the sample is the SOURCE of the chain, so there is nothing to compare it against, and only the straight colour view applies to it.\n\n"
+				"While a stage diagnostic is running the switches below are ignored, so the thing being measured is the shipping path and nothing else."));
+
+		// The stage.
+		//
+		// The stage list comes from ONE rule: a stage the mode does not offer is one
+		// that NormalizeStageDiagnosticStage would move, so the list and the stored
+		// value cannot disagree. The sample is only in the straight colour view - it is
+		// the source of the chain, so there is nothing to compare it against - and the
+		// fade stage is not in the stage-local error, because its value is a
+		// reconstruction and the comparison there would compare it with itself.
+		const char* stageItems[4];
+		int stageValues[4];
+		int stageCount = 0;
+		for (int stage = 0; stage <= static_cast<int>(MaterialStage::Fog); ++stage) {
+			if (NormalizeStageDiagnosticStage(materialDiagnostics.stageDiagnosticMode, stage) != stage)
+				continue;
+			const char* stageLabel = stage == static_cast<int>(MaterialStage::Sample)
+				? T(TKEY("stage_diag_stage_sample"), "The sample")
+				: stage == static_cast<int>(MaterialStage::Tint)
+					? T(TKEY("stage_diag_stage_tint"), "After the colour key")
+					: stage == static_cast<int>(MaterialStage::Fade)
+						? T(TKEY("stage_diag_stage_fade"), "After the soft and near fade")
+						: T(TKEY("stage_diag_stage_fog"), "After the fog");
+			stageItems[stageCount] = stageLabel;
+			stageValues[stageCount] = stage;
+			++stageCount;
+		}
+		// The stored stage follows the same rule, so switching to an error mode while
+		// the sample is selected moves it to the colour key.
+		materialDiagnostics.stageDiagnosticStage = NormalizeStageDiagnosticStage(
+			materialDiagnostics.stageDiagnosticMode, materialDiagnostics.stageDiagnosticStage);
+
+		// The stage value is kept in the struct; the combo works on the index into the
+		// item list, and the two are not the same when a stage is left out.
+		int stageIndex = 0;
+		for (int i = 0; i < stageCount; ++i) {
+			if (stageValues[i] == materialDiagnostics.stageDiagnosticStage)
+				stageIndex = i;
+		}
+		if (ImGui::Combo(T(TKEY("stage_diag_stage"), "Stage"), &stageIndex, stageItems, stageCount))
+			materialDiagnostics.stageDiagnosticStage = stageValues[stageIndex];
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("stage_diag_stage_tooltip"),
+				"Which stage of the material the diagnostic observes.\n\n"
+				"'The sample' is the sprite as it was fetched. It is only in the straight colour view: the sample is the SOURCE of the chain, so there is nothing to compare it against, and an error verdict for it would be the sample compared with itself - which always agrees and proves nothing. The error modes therefore start at the colour key.\n\n"
+				"'After the colour key' is the real value the production path produced. 'After the fog' is the FINAL material - the real one the game draws.\n\n"
+				"'After the soft and near fade' is a RECONSTRUCTION: the production path applies the soft and near fade and the fog as one accumulated factor, so there is no 'after the fade' value to read. The diagnostic rebuilds it as the colour key result times the fade factor. That is why the stage-local error does not offer it.\n\n"
+				"A coverage fade scales the colour and the coverage together, so the stage's own colour does NOT change between the colour key and the fog. What changes there is the coverage - which is what the error verdicts judge."));
+
+		const char* stageInputItems[] = {
+			T(TKEY("stage_diag_input_real"), "The sprite's own colour"),
+			T(TKEY("stage_diag_input_fixed"), "A fixed colour"),
+		};
+		ImGui::Combo(T(TKEY("stage_diag_input"), "Input"), &materialDiagnostics.stageDiagnosticInput, stageInputItems, IM_ARRAYSIZE(stageInputItems));
+		materialDiagnostics.stageDiagnosticInput = std::clamp(materialDiagnostics.stageDiagnosticInput, 0, static_cast<int>(MaterialStageInput::Fixed));
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("stage_diag_input_tooltip"),
+				"What the diagnostic starts from.\n\n"
+				"'The sprite's own colour' measures the material as it is.\n\n"
+				"'A fixed colour' replaces the sprite's colour with a constant and keeps the sprite's REAL sampled alpha, so the shape of the sprite does not change and whatever the stage chain does to the colour is visible directly: a darkening that shows up with a fixed colour belongs to the chain and not to the sprite's own pixels."));
+
+		ImGui::BeginDisabled(materialDiagnostics.stageDiagnosticInput != static_cast<int>(MaterialStageInput::Fixed));
+		const char* stageFixedItems[] = {
+			T(TKEY("stage_diag_fixed_white"), "White"),
+			T(TKEY("stage_diag_fixed_red"), "Red"),
+			T(TKEY("stage_diag_fixed_green"), "Green"),
+			T(TKEY("stage_diag_fixed_blue"), "Blue"),
+		};
+		ImGui::Combo(T(TKEY("stage_diag_fixed"), "Fixed colour"), &materialDiagnostics.stageDiagnosticFixedRGB, stageFixedItems, IM_ARRAYSIZE(stageFixedItems));
+		materialDiagnostics.stageDiagnosticFixedRGB = std::clamp(materialDiagnostics.stageDiagnosticFixedRGB, 0, 3);
+		ImGui::EndDisabled();
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("stage_diag_fixed_tooltip"),
+				"The constant colour the fixed input uses, in linear light, premultiplied by the sprite's real sampled alpha. A colour other than white shows a grey-scale multiply immediately: a stage that dims the colour by a factor shows up as that factor."));
+
+		// The legend: what the three verdict colours mean, and what the verdict is NOT.
+		ImGui::TextColored(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), "%s", T(TKEY("stage_diag_legend_ok"), "green: the stage agrees with its expectation"));
+		ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", T(TKEY("stage_diag_legend_bad"), "red: the stage does not agree, or a value is not finite"));
+		ImGui::TextColored(ImVec4(0.0f, 0.0f, 1.0f, 1.0f), "%s", T(TKEY("stage_diag_legend_no_coverage"), "blue: the expected coverage is (near) zero, so there is no colour to judge"));
+		ImGui::TextWrapped("%s", T(TKEY("stage_diag_legend_blend"),
+			"The verdict is drawn opaque, with the emitter's OWN blend mode: under Alpha it covers the background where it is drawn, under Additive it is added to it. It is a measurement of the material stages, not the final picture.\n\n"
+			"What it does NOT show: whether the fade, depth or fog factors are the right numbers, what the DDS the sprite came from really contains, and what the blend, the overlapping sprites or the post process do with the result."));
+
+		// What the stage diagnostic is currently looking at, in one line, so a screenshot
+		// of the panel says what was selected when it was taken.
+		if (stageDiagnosticRunning) {
+			const char* stageName = materialDiagnostics.stageDiagnosticStage == static_cast<int>(MaterialStage::Tint)
+				? T(TKEY("stage_diag_stage_tint_short"), "after the colour key")
+				: materialDiagnostics.stageDiagnosticStage == static_cast<int>(MaterialStage::Fade)
+					? T(TKEY("stage_diag_stage_fade_short"), "after the fade")
+					: materialDiagnostics.stageDiagnosticStage == static_cast<int>(MaterialStage::Fog)
+						? T(TKEY("stage_diag_stage_fog_short"), "after the fog")
+						: T(TKEY("stage_diag_stage_sample_short"), "the sample");
+			const char* modeName = materialDiagnostics.stageDiagnosticMode == static_cast<int>(MaterialStageDiagnosticMode::StraightColour)
+				? T(TKEY("stage_diag_mode_straight_short"), "own colour")
+				: materialDiagnostics.stageDiagnosticMode == static_cast<int>(MaterialStageDiagnosticMode::LocalError)
+					? T(TKEY("stage_diag_mode_local_short"), "stage error")
+					: T(TKEY("stage_diag_mode_cumulative_short"), "chain error");
+			const std::string stateText = I18n::GetSingleton()->Format(
+				TKEY("stage_diag_state"),
+				{ { "mode", modeName }, { "stage", stageName } },
+				"Stage diagnostic: {mode} | {stage}");
+			ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "%s", stateText.c_str());
+		}
+
+		// What the shader draws instead of the material. The views show the sprite as it
+		// was fetched: the colour key, the fade, the fog and every switch below are left
+		// out of them.
+		//
+		// They are disabled while a stage diagnostic is running: the two groups are
+		// mutually exclusive, and a legacy switch left on must not be able to change
+		// the baseline the stage diagnostic measures. The shadow diagnostic disables
+		// them for the same reason: it replaces the material entirely.
+		ImGui::BeginDisabled(stageDiagnosticRunning || shadowDiagnostics.mode != static_cast<int>(ShadowDiagnosticMode::Off));
+
+		// The items are a table of translated strings rather than one "\0" separated
+		// literal: "\0" inside a C++ literal is an octal escape, so a list written that
+		// way carries no separator at all and the combo shows a single entry.
+		const char* viewItems[] = {
+			T(TKEY("diagnostic_view_normal"), "Normal (the shipping path)"),
+			T(TKEY("diagnostic_view_rgb"), "Sampled RGB (the sprite's own colour)"),
+			T(TKEY("diagnostic_view_alpha"), "Sampled alpha (the coverage as grey)"),
+		};
+		ImGui::Combo(T(TKEY("diagnostic_view"), "View"), &materialDiagnostics.view, viewItems, IM_ARRAYSIZE(viewItems));
+		materialDiagnostics.view = std::clamp(materialDiagnostics.view, 0, static_cast<int>(MaterialView::SampledAlpha));
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("diagnostic_view_tooltip"),
+				"What the pixel shader draws instead of the material.\n\n"
+				"A view is drawn with the emitter's OWN blend mode, like any other sprite: under Additive it is ADDED to the background and reads brighter than the numbers it shows, under Alpha it replaces the background wherever its alpha is one. Both views are drawn opaque, so the alpha is readable on its own.\n\n"
+				"The views show the sprite as it was fetched: the colour key, the fade, the fog and every switch below are left out of them."));
+
+		// How many times the texture's alpha multiplies the sprite's COLOUR. The coverage
+		// is not touched, so this axis isolates the darkening instead of changing the
+		// shape of the sprite as well.
+		const char* alphaCountItems[] = {
+			T(TKEY("diagnostic_alpha_count_0"), "0 times (the colour is not multiplied by the alpha)"),
+			T(TKEY("diagnostic_alpha_count_1"), "1 time (normal)"),
+			T(TKEY("diagnostic_alpha_count_2"), "2 times (the colour is multiplied by the alpha again)"),
+		};
+		ImGui::Combo(T(TKEY("diagnostic_alpha_count"), "Texture alpha in the colour"), &materialDiagnostics.alphaCount, alphaCountItems, IM_ARRAYSIZE(alphaCountItems));
+		materialDiagnostics.alphaCount = std::clamp(materialDiagnostics.alphaCount, 0, 2);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("diagnostic_alpha_count_tooltip"),
+				"How many times the texture's alpha multiplies the sprite's COLOUR. The coverage is NOT touched, so this axis isolates the darkening instead of changing the shape of the sprite as well.\n\n"
+				"1 time is the shipping path: the sprite arrives premultiplied, so its colour is already multiplied by the alpha once. 0 times undoes that multiply, and 2 times applies it again - which is what the old straight alpha path did, and what darkened a sprite's rim.\n\n"
+				"Combine it with the 'Ignore DDS RGB' option below: that plus 2 times reproduces the double multiply exactly, on a sprite whose colour is known."));
+
+		ImGui::Checkbox(T(TKEY("diagnostic_white_rgb"), "Ignore DDS RGB (use emitter colour only)"), &materialDiagnostics.whiteRGB);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("diagnostic_white_rgb_tooltip"),
+				"The colour the DDS provides is DISCARDED; the sprite's coverage (its alpha) is kept exactly as it was sampled, so the shape of the sprite does not change. The emitter's colour key, the fade, the fog and the blend are the usual ones.\n\n"
+				"Use it in the normal picture: Stage diagnostic Off, View Normal, the alpha count 1 time. Compare the same scene with and without it, then click 'Restore the material' - the switch is session only."));
+
+		ImGui::Checkbox(T(TKEY("diagnostic_ignore_alpha"), "Ignore the texture's alpha"), &materialDiagnostics.ignoreAlpha);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("diagnostic_ignore_alpha_tooltip"),
+				"The texture's alpha is ignored: the coverage becomes one and the colour becomes the sprite's own colour, recovered from the premultiplied sample.\n\n"
+				"The recovery divides the premultiplied colour by the coverage, so it cannot bring back what that representation does not hold: where the coverage is at or below 0.0001 the division is skipped and the colour reads black. That is exactly the region the file leaves empty - a fully transparent pixel carries no colour in the premultiplied representation."));
+
+		ImGui::Checkbox(T(TKEY("diagnostic_straight_output"), "Output the straight colour"), &materialDiagnostics.straightOutput);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("diagnostic_straight_output_tooltip"),
+				"The output carries the straight colour instead of the premultiplied one, so the blend receives a colour that is not multiplied by the alpha. It is the comparison against the premultiplied path - the same sprite, the same coverage, one multiply different."));
+
+		ImGui::Checkbox(T(TKEY("diagnostic_bypass_color_key"), "Bypass the colour key"), &materialDiagnostics.bypassColorKey);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("diagnostic_bypass_color_key_tooltip"),
+				"The emitter's colour key curve is not applied: the sprite keeps its own colour. It takes one more suspicious factor out of the list - a dark rim that survives this is not the colour the emitter asks for."));
+
+		ImGui::Checkbox(T(TKEY("diagnostic_bypass_fade"), "Bypass the soft and near fade"), &materialDiagnostics.bypassFade);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("diagnostic_bypass_fade_tooltip"),
+				"Neither the soft particle fade nor the near fade is applied. A fade scales the sprite's coverage, so it can darken a sprite's edge - and the difference between this and the shipping path is what says whether the rim belongs to the fade."));
+
+		ImGui::Checkbox(T(TKEY("diagnostic_bypass_fog"), "Bypass the fog"), &materialDiagnostics.bypassFog);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("diagnostic_bypass_fog_tooltip"),
+				"The exponential height fog is not applied. The fog is a fade like any other, so it scales the coverage - and with it the sprite's edge."));
+
+		// The legacy switches end here. They are ignored by the shader while a stage
+		// diagnostic is running, exactly as they are disabled in the panel.
+		ImGui::EndDisabled();
+
+		// The state of the comparison in one line, so a screenshot of the panel says what
+		// was switched on when it was taken.
+		std::string switches;
+		auto addSwitch = [&switches](const char* a_name) {
+			if (!switches.empty())
+				switches += ", ";
+			switches += a_name;
+		};
+		if (materialDiagnostics.alphaCount == 0)
+			addSwitch(T(TKEY("diagnostic_switch_alpha0"), "alpha 0x"));
+		else if (materialDiagnostics.alphaCount == 2)
+			addSwitch(T(TKEY("diagnostic_switch_alpha2"), "alpha 2x"));
+		if (materialDiagnostics.ignoreAlpha)
+			addSwitch(T(TKEY("diagnostic_switch_ignore_alpha"), "ignore alpha"));
+		if (materialDiagnostics.whiteRGB)
+			addSwitch(T(TKEY("diagnostic_switch_white"), "ignore DDS RGB"));
+		if (materialDiagnostics.straightOutput)
+			addSwitch(T(TKEY("diagnostic_switch_straight"), "straight output"));
+		if (materialDiagnostics.bypassColorKey)
+			addSwitch(T(TKEY("diagnostic_switch_no_color_key"), "no colour key"));
+		if (materialDiagnostics.bypassFade)
+			addSwitch(T(TKEY("diagnostic_switch_no_fade"), "no fade"));
+		if (materialDiagnostics.bypassFog)
+			addSwitch(T(TKEY("diagnostic_switch_no_fog"), "no fog"));
+
+		const char* viewName = materialDiagnostics.view == static_cast<int>(MaterialView::SampledRGB)
+			? T(TKEY("diagnostic_view_rgb_short"), "sampled RGB")
+			: materialDiagnostics.view == static_cast<int>(MaterialView::SampledAlpha)
+				? T(TKEY("diagnostic_view_alpha_short"), "sampled alpha")
+				: T(TKEY("diagnostic_view_normal_short"), "normal");
+		if (switches.empty() && materialDiagnostics.view == static_cast<int>(MaterialView::Normal)) {
+			ImGui::Text("%s", T(TKEY("diagnostic_state_normal"), "Material: normal - the shipping path"));
+		} else {
+			const std::string stateText = I18n::GetSingleton()->Format(
+				TKEY("diagnostic_state"),
+				{ { "view", viewName }, { "switches", switches } },
+				"Material: view {view} | {switches}");
+			ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "%s", stateText.c_str());
+		}
+
+		if (ImGui::Button(T(TKEY("diagnostic_restore"), "Restore the material")))
+			materialDiagnostics = MaterialDiagnostics{};
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("diagnostic_restore_tooltip"),
+				"Put every switch above back to the shipping path: the material is drawn normally again. The switches are session only, so a restart does the same - but this is the one that does not cost a restart."));
+	}
+
+	// The shadow diagnostics. Session only, like the material diagnostics above, and
+	// mutually exclusive with them: one diagnostic at a time, so a screenshot says
+	// which one produced the picture.
+	//
+	// They answer a question the material diagnostics cannot: the scene's shadow is
+	// gathered from the SCENE (the shadow map, the cascade splits, the camera's own
+	// view projection), not out of the material, so no switch on the material can
+	// change what it shows.
+	if (ImGui::CollapsingHeader(T(TKEY("shadow_diagnostics"), "Shadow diagnostics"))) {
+		const char* shadowModeItems[] = {
+			T(TKEY("shadow_diag_mode_off"), "Off (the shipping path)"),
+			T(TKEY("shadow_diag_mode_visibility"), "Shadow visibility (the shadow the production returned)"),
+			T(TKEY("shadow_diag_mode_cascade"), "Cascade selection and range"),
+			T(TKEY("shadow_diag_mode_coverage"), "Shadow coverage"),
+			T(TKEY("shadow_diag_mode_rawvsm"), "Raw VSM (the map's own reading, no distance fade)"),
+			T(TKEY("shadow_diag_mode_fade"), "Distance fade contribution"),
+		};
+		const int shadowModeBefore = shadowDiagnostics.mode;
+		ImGui::Combo(T(TKEY("shadow_diag_mode"), "Shadow diagnostic"), &shadowDiagnostics.mode, shadowModeItems, IM_ARRAYSIZE(shadowModeItems));
+		shadowDiagnostics.mode = std::clamp(shadowDiagnostics.mode, 0, static_cast<int>(ShadowDiagnosticMode::Fade));
+		// Only an EXPLICIT change turns the material diagnostics off - merely opening
+		// this section must not silence a diagnostic the user set up.
+		if (shadowDiagnostics.mode != shadowModeBefore &&
+			shadowDiagnostics.mode != static_cast<int>(ShadowDiagnosticMode::Off))
+			materialDiagnostics.stageDiagnosticMode = static_cast<int>(MaterialStageDiagnosticMode::Off);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("shadow_diag_mode_tooltip"),
+				"What the pixel shader draws instead of the material.\n\n"
+				"'Shadow visibility' shows the shadow the PRODUCTION returned, as grey: black is fully occluded, white fully lit. It is the production's own number - the shader calls the production lighting gather and reads its shadow term, so this view cannot disagree with what the game lights the particle with.\n\n"
+				"'Cascade selection and range' shows which of the two shadow cascades the production sampled, and whether the point is past the last one at all (where the production does not read the shadow map).\n\n"
+				"'Shadow coverage' shows whether the shadow map's footprint reaches the particle's centre at all. It is judged on the RAW light space position: the production clamps that position before it samples the map, so a point outside the map reads the map's EDGE, and an edge reading is not a reading of this point.\n\n"
+				"'Raw VSM' shows the shadow map's OWN reading of the point - the production's cascade selection, its mip and its cascade blend, but WITHOUT the distance fade. Black is fully occluded by the map, white fully lit by it.\n\n"
+				"'Distance fade contribution' shows the other factor of the production's shadow: white (1) means the map's reading is used as it is, black (0) means the distance fade discarded it and the particle is fully lit. Red means the point is past the last cascade, where the production does not read the map at all and neither factor has a value.\n\n"
+				"The production's shadow is the combination of the two: lerp(1, raw VSM, distance fade). Seeing both separately is what says WHICH of the two moved.\n\n"
+				"The diagnostic draws the sprite's coverage and nothing else: the colour key, the lit amount, the emissive amount, the fog and the soft fade are all bypassed, so what is on screen is the shadow alone. The blend state and the depth test are the emitter's own.\n\n"
+				"It does NOT change the production shadow and it does NOT say the production is wrong: it shows what the production read."));
+
+		const bool shadowDiagnosticRunning = shadowDiagnostics.mode != static_cast<int>(ShadowDiagnosticMode::Off);
+
+		// The legend: what the colours of the selected view mean.
+		if (shadowDiagnosticRunning) {
+			if (shadowDiagnostics.mode == static_cast<int>(ShadowDiagnosticMode::Visibility)) {
+				ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.85f, 1.0f), "%s", T(TKEY("shadow_diag_legend_visibility"),
+					"grey: the shadow the production returned - black is fully occluded, white fully lit"));
+			} else if (shadowDiagnostics.mode == static_cast<int>(ShadowDiagnosticMode::Cascade)) {
+				ImGui::TextColored(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), "%s", T(TKEY("shadow_diag_legend_cascade0"),
+					"green: cascade 0 - the near cascade"));
+				ImGui::TextColored(ImVec4(0.0f, 1.0f, 1.0f, 1.0f), "%s", T(TKEY("shadow_diag_legend_cascade1"),
+					"cyan: cascade 1 - the far cascade"));
+				ImGui::TextColored(ImVec4(1.0f, 1.0f, 0.0f, 1.0f), "%s", T(TKEY("shadow_diag_legend_blending"),
+					"yellow: the two cascades are being blended"));
+				ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", T(TKEY("shadow_diag_legend_beyond_range"),
+					"red: past the last cascade - the shadow map is not read at all"));
+			} else if (shadowDiagnostics.mode == static_cast<int>(ShadowDiagnosticMode::RawVSM)) {
+				ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.85f, 1.0f), "%s", T(TKEY("shadow_diag_legend_rawvsm"),
+					"grey: the shadow map's own reading, with the production's cascade selection and blend but WITHOUT the distance fade - black is fully occluded by the map, white fully lit by it"));
+				ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", T(TKEY("shadow_diag_legend_rawvsm_beyond"),
+					"red: past the last cascade - the map is not read, so there is no raw reading to show"));
+			} else if (shadowDiagnostics.mode == static_cast<int>(ShadowDiagnosticMode::Fade)) {
+				ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.85f, 1.0f), "%s", T(TKEY("shadow_diag_legend_fade"),
+					"grey: the distance fade's contribution - white (1) means the map's reading is used as it is, black (0) means the fade discarded it and the particle is fully lit"));
+				ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", T(TKEY("shadow_diag_legend_fade_beyond"),
+					"red: past the last cascade - the map is not read, so the fade has nothing to fade"));
+			} else {
+				ImGui::TextColored(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), "%s", T(TKEY("shadow_diag_legend_covered_both"),
+					"green: inside both cascades' light space"));
+				ImGui::TextColored(ImVec4(0.0f, 1.0f, 1.0f, 1.0f), "%s", T(TKEY("shadow_diag_legend_covered_cascade0"),
+					"cyan: inside cascade 0's light space only"));
+				ImGui::TextColored(ImVec4(1.0f, 1.0f, 0.0f, 1.0f), "%s", T(TKEY("shadow_diag_legend_covered_cascade1"),
+					"yellow: inside cascade 1's light space only"));
+				ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", T(TKEY("shadow_diag_legend_not_covered"),
+					"red: inside neither - the map does not cover this point, and the production's clamp samples the map's edge instead"));
+			}
+			ImGui::TextColored(ImVec4(1.0f, 0.0f, 1.0f, 1.0f), "%s", T(TKEY("shadow_diag_legend_unavailable"),
+				"magenta: the shadow is not available this frame - see the line below"));
+		}
+
+		// Whether the shadow can be read at all, and which of the three things it
+		// needs is missing. The frame's own answer, not a guess made now.
+		if (shadowDiagnosticRunning) {
+			switch (lastFrameShadowAvailability) {
+			case ShadowAvailability::Available:
+				ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "%s", T(TKEY("shadow_diag_available"),
+					"the shadow map and the directional shadow data are there"));
+				break;
+			case ShadowAvailability::NoFeature:
+				ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", T(TKEY("shadow_diag_unavailable_feature"),
+					"unavailable: the Volumetric Shadows feature is not loaded, so the particle shader has no shadow map at all"));
+				break;
+			case ShadowAvailability::NoMap:
+				ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", T(TKEY("shadow_diag_unavailable_map"),
+					"unavailable: the Volumetric Shadows feature published no shadow map this frame"));
+				break;
+			case ShadowAvailability::NoLightData:
+				ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", T(TKEY("shadow_diag_unavailable_light"),
+					"unavailable: the directional shadow data (the cascade splits and the light space projections) is missing"));
+				break;
+			}
+			ImGui::TextWrapped("%s", T(TKEY("shadow_diag_note"),
+				"Magenta can also mean that the scene had no directional shadows this frame - the engine does not render a shadow map indoors or with the shadows switched off, and the production reads one in that case too.\n\n"
+				"The view depth and the cascade selection are taken from the camera's own view projection, so they move when the camera turns even for a fixed world point. That is what the cascade view is for: it shows whether the camera's rotation moved the point into another cascade, past the last one, or into the distance fade."));
+		}
+
+		// The state of the diagnostic in one line, so a screenshot of the panel says
+		// what was selected when it was taken.
+		if (shadowDiagnosticRunning) {
+			const char* modeName = shadowDiagnostics.mode == static_cast<int>(ShadowDiagnosticMode::Visibility)
+				? T(TKEY("shadow_diag_mode_visibility_short"), "visibility")
+				: shadowDiagnostics.mode == static_cast<int>(ShadowDiagnosticMode::Cascade)
+					? T(TKEY("shadow_diag_mode_cascade_short"), "cascade")
+					: shadowDiagnostics.mode == static_cast<int>(ShadowDiagnosticMode::RawVSM)
+						? T(TKEY("shadow_diag_mode_rawvsm_short"), "raw VSM")
+						: shadowDiagnostics.mode == static_cast<int>(ShadowDiagnosticMode::Fade)
+							? T(TKEY("shadow_diag_mode_fade_short"), "distance fade")
+							: T(TKEY("shadow_diag_mode_coverage_short"), "coverage");
+			const std::string stateText = I18n::GetSingleton()->Format(
+				TKEY("shadow_diag_state"),
+				{ { "mode", modeName } },
+				"Shadow diagnostic: {mode}");
+			ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "%s", stateText.c_str());
+		}
+
+		// The fixed world anchor. The shadow diagnostic above answers per particle,
+		// and a particle MOVES: it is simulated, it is spawned and it dies. A number
+		// that changes when the camera turns is therefore ambiguous - the point may
+		// have changed with it. The anchor removes that ambiguity: it is one world
+		// position, captured once, and the numbers below are the production's own
+		// shadow terms AT THAT POSITION.
+		//
+		// The protocol is "capture, then rotate only": the anchor is the eye plus
+		// the camera's forward direction times the distance below, so it stays put
+		// while the camera turns. Moving the camera moves it, because the render
+		// space is rebased around the player - which is why the numbers below are
+		// only meaningful while the camera rotates.
+		ImGui::SeparatorText(T(TKEY("shadow_anchor_title"), "Fixed world anchor"));
+		ImGui::Checkbox(T(TKEY("shadow_anchor_enabled"), "Measure a fixed world point"), &shadowAnchorDiagnostics.enabled);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("shadow_anchor_enabled_tooltip"),
+				"Measure the production's shadow terms at ONE fixed world point, instead of at a particle that moves.\n\n"
+				"The probe is a pass of its own: one pixel, into a one pixel target, long after the sprites are drawn. The shipping particle draw never binds its UAV, so it keeps its early-Z rejection, and the numbers are read back asynchronously - the read back never waits for the GPU (docs/issues/performance.md).\n\n"
+				"It runs a few times a second, not every frame: the point does not move, so the numbers only change when the camera turns."));
+		ImGui::DragFloat(T(TKEY("shadow_anchor_distance"), "Distance in front of the eye"), &shadowAnchorDiagnostics.anchorDistance, 10.0f, 1.0f, 100000.0f, "%.0f");
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("shadow_anchor_distance_tooltip"),
+				"How far in front of the eye the capture puts the anchor. The anchor is a world point, so this decides how far from the camera the point being measured is - and the distance fade and the cascade selection both depend on it."));
+		if (ImGui::Button(T(TKEY("shadow_anchor_capture"), "Capture anchor")))
+			CaptureShadowAnchor();
+		ImGui::SameLine();
+		if (ImGui::Button(T(TKEY("shadow_anchor_clear"), "Clear")))
+		{
+			shadowAnchorDiagnostics.captured = false;
+			shadowAnchorDiagnostics.haveValues = false;
+			shadowAnchorDiagnostics.valuesFrame = 0;
+			// The anchor is gone: a measurement of it must not be shown as a
+			// measurement of whatever comes next.
+			++shadowAnchorDiagnostics.revision;
+			shadowAnchorDiagnostics.source = static_cast<int>(ShadowAnchorSource::None);
+			shadowAnchorDiagnostics.emitterIndex = -1;
+			shadowAnchorDiagnostics.following = false;
+			shadowAnchorDiagnostics.nodeValid = false;
+			shadowAnchorDiagnostics.sourceLabel.clear();
+			shadowAnchorDiagnostics.emitterFile.clear();
+		}
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("shadow_anchor_clear_tooltip"),
+				"Forget the anchor and its numbers. The next capture takes a new point."));
+
+		// Where the anchor can be put WITHOUT guessing a distance in front of the
+		// eye: at the centre of the cloud an emitter really spawns, or on the engine
+		// node that emitter hangs under. The node binding is made in the Node
+		// Attachment section above, next to the Attach button, because that is
+		// where the node itself is picked.
+		ImGui::Separator();
+		ImGui::TextUnformatted(T(TKEY("shadow_anchor_placement"), "Where the anchor sits"));
+		if (emitters.empty()) {
+			ImGui::TextDisabled("%s", T(TKEY("shadow_anchor_no_emitters"), "No emitters loaded - there is nothing to place the anchor at"));
+		} else {
+			anchorEmitterIndex = std::clamp(anchorEmitterIndex, 0, static_cast<int>(emitters.size()) - 1);
+			std::vector<std::string> emitterLabels;
+			std::vector<const char*> emitterLabelPointers;
+			emitterLabels.reserve(emitters.size());
+			emitterLabelPointers.reserve(emitters.size());
+			for (size_t i = 0; i < emitters.size(); i++) {
+				emitterLabels.push_back(std::to_string(i) + ": " + emitters[i].name + " [" + emitters[i].fileName + "]");
+			}
+			for (const auto& label : emitterLabels) {
+				emitterLabelPointers.push_back(label.c_str());
+			}
+			ImGui::Combo(T(TKEY("shadow_anchor_emitter"), "Anchor emitter"), &anchorEmitterIndex, emitterLabelPointers.data(), static_cast<int>(emitterLabelPointers.size()));
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip(T(TKEY("shadow_anchor_emitter_tooltip"),
+					"Which loaded emitter the 'Place at cloud centre' button acts on. This picker is the anchor's own: the Node Attachment section has a picker of its own, and that one names the emitter whose NODE the anchor can follow."));
+			if (ImGui::Button(T(TKEY("shadow_anchor_place_emitter"), "Place at cloud centre"))) {
+				PlaceShadowAnchorAtEmitterOrigin();
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip(T(TKEY("shadow_anchor_place_emitter_tooltip"),
+					"Put the anchor at the point this emitter REALLY spawns from - the same resolved origin the draw uses this frame, so a node attachment, the source override and FollowPlayer are all already taken into account.\n\n"
+					"It is a FIXED world point: the anchor stays where it was put, even if the emitter moves on afterwards. To measure a point that moves with a node, bind the anchor to that node instead."));
+		}
+
+		if (!shadowAnchorDiagnostics.captured) {
+			ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", T(TKEY("shadow_anchor_not_captured"),
+				"no anchor captured yet - press 'Capture anchor', then rotate the camera"));
+		} else {
+			// What put the anchor where it is. The numbers below are only
+			// interpretable together with this: a point that follows a node
+			// measures something different from a point that was placed once.
+			const char* sourceKind = T(TKEY("shadow_anchor_source_none"), "unbound");
+			switch (shadowAnchorDiagnostics.source) {
+			case static_cast<int>(ShadowAnchorSource::EyeForward):
+				sourceKind = T(TKEY("shadow_anchor_source_eye"), "eye forward");
+				break;
+			case static_cast<int>(ShadowAnchorSource::EmitterOrigin):
+				sourceKind = T(TKEY("shadow_anchor_source_emitter"), "cloud centre");
+				break;
+			case static_cast<int>(ShadowAnchorSource::EmitterNode):
+				sourceKind = T(TKEY("shadow_anchor_source_node"), "node");
+				break;
+			default:
+				break;
+			}
+			ImGui::Text("%s: %s", T(TKEY("shadow_anchor_source"), "anchor source"), sourceKind);
+			if (!shadowAnchorDiagnostics.sourceLabel.empty()) {
+				ImGui::Text("  %s", shadowAnchorDiagnostics.sourceLabel.c_str());
+			}
+
+			// The follow state, and the three buttons that change it. A node that
+			// cannot be resolved is stated here and never papered over: the anchor
+			// keeps the position it had, so the numbers still describe the point
+			// that is on screen.
+			if (shadowAnchorDiagnostics.source == static_cast<int>(ShadowAnchorSource::EmitterNode)) {
+				if (!shadowAnchorDiagnostics.nodeValid) {
+					ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", T(TKEY("shadow_anchor_node_missing"),
+						"the node is gone - the anchor stays where it was. It did not jump to the player and it did not jump to the origin"));
+				} else if (shadowAnchorDiagnostics.following) {
+					ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.45f, 1.0f), "%s", T(TKEY("shadow_anchor_following"),
+						"following the node - the anchor moves with it"));
+				} else {
+					ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "%s", T(TKEY("shadow_anchor_frozen"),
+						"frozen - the anchor keeps the position it had, so it can be measured while the camera only turns"));
+				}
+
+				ImGui::BeginDisabled(shadowAnchorDiagnostics.following);
+				if (ImGui::Button(T(TKEY("shadow_anchor_freeze"), "Freeze"))) {
+					FreezeShadowAnchor();
+				}
+				ImGui::EndDisabled();
+				if (ImGui::IsItemHovered())
+					ImGui::SetTooltip(T(TKEY("shadow_anchor_freeze_tooltip"),
+						"Stop following the node and keep the position the anchor has right now. The binding is kept, so the follow can be resumed - and the point can be measured while the camera only turns."));
+				ImGui::SameLine();
+				ImGui::BeginDisabled(shadowAnchorDiagnostics.following || !shadowAnchorDiagnostics.nodeValid);
+				if (ImGui::Button(T(TKEY("shadow_anchor_resume"), "Resume following"))) {
+					ResumeShadowAnchorFollow();
+				}
+				ImGui::EndDisabled();
+				if (ImGui::IsItemHovered())
+					ImGui::SetTooltip(T(TKEY("shadow_anchor_resume_tooltip"),
+						"Follow the node again. The anchor jumps back onto the node's current position, which is where it was when it was frozen."));
+				ImGui::SameLine();
+				if (ImGui::Button(T(TKEY("shadow_anchor_release"), "Release follow"))) {
+					ReleaseShadowAnchorFollow();
+				}
+				if (ImGui::IsItemHovered())
+					ImGui::SetTooltip(T(TKEY("shadow_anchor_release_tooltip"),
+						"Drop the node binding. The anchor keeps the position it has and becomes an ordinary fixed world point - the numbers measured at it stay meaningful."));
+			}
+
+			// The captured point, in the render space the particles live in.
+			ImGui::Text("%s", T(TKEY("shadow_anchor_world"), "anchor world position"));
+			ImGui::Text("  (%.1f, %.1f, %.1f)",
+				shadowAnchorDiagnostics.anchorWorld.x,
+				shadowAnchorDiagnostics.anchorWorld.y,
+				shadowAnchorDiagnostics.anchorWorld.z);
+
+			DrawShadowAnchorReadout();
+			if (!shadowAnchorDiagnostics.haveValues) {
+				// Availability and every numeric label are shown by the readout above.
+			} else {
+				// The numbers, in the probe's own order (see ShadowAnchorProbe.hlsl).
+				const float4& line0 = shadowAnchorDiagnostics.values[0];
+				const float4& line1 = shadowAnchorDiagnostics.values[1];
+				const float4& line2 = shadowAnchorDiagnostics.values[2];
+				const float4& line3 = shadowAnchorDiagnostics.values[3];
+				const float4& line4 = shadowAnchorDiagnostics.values[4];
+				const float4& line5 = shadowAnchorDiagnostics.values[5];
+				const float4& line6 = shadowAnchorDiagnostics.values[6];
+
+				ImGui::Text("%s", T(TKEY("shadow_anchor_view_depth"), "view depth / fade ratio / fade factor / cascade select"));
+				ImGui::Text("  %.3f  %.4f  %.4f  %.4f", line0.x, line0.y, line0.z, line0.w);
+				ImGui::Text("%s", T(TKEY("shadow_anchor_shadow"), "raw VSM / final shadow / detailed shadow / beyond range"));
+				ImGui::Text("  %.4f  %.4f  %.4f  %.0f", line1.x, line1.y, line1.z, line1.w);
+				ImGui::Text("%s", T(TKEY("shadow_anchor_light_space0"), "raw light space 0 (x, y, z) / covered"));
+				ImGui::Text("  (%.4f, %.4f, %.4f)  %.0f", line2.x, line2.y, line2.z, line2.w);
+				ImGui::Text("%s", T(TKEY("shadow_anchor_light_space1"), "raw light space 1 (x, y, z) / covered"));
+				ImGui::Text("  (%.4f, %.4f, %.4f)  %.0f", line3.x, line3.y, line3.z, line3.w);
+				ImGui::Text("%s", T(TKEY("shadow_anchor_splits"), "splits: start (x, y) / end (x, y)"));
+				ImGui::Text("  (%.1f, %.1f)  (%.1f, %.1f)", line4.x, line4.y, line4.z, line4.w);
+				ImGui::Text("%s", T(TKEY("shadow_anchor_camera"), "b12 camera / primary cascade"));
+				ImGui::Text("  (%.1f, %.1f, %.1f)  %.0f", line5.x, line5.y, line5.z, line5.w);
+				ImGui::Text("%s", T(TKEY("shadow_anchor_flags"), "cascades blended / anchor valid / directional shadows this frame / cascades used"));
+				ImGui::Text("  %.0f  %.0f  %.0f  %.0f", line6.x, line6.y, line6.z, line6.w);
+				if (line6.w < 0.5f) {
+					ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", T(TKEY("shadow_anchor_no_cascade_used"),
+						"no cascade was read: the point is outside the footprint of every cascade the production would have sampled, so the map says nothing about it"));
+				}
+
+				// The composition the production applies, spelled out: the final shadow IS
+				// the raw reading weighted by the fade, and the panel prints both so a
+				// disagreement is visible rather than inferred.
+				const float composed = line1.y - (1.0f - line0.z) * (1.0f - line1.x);
+				ImGui::Text("%s", T(TKEY("shadow_anchor_composition"), "final = lerp(1, raw VSM, fade factor) - recomposed here"));
+				ImGui::Text("  %.4f  (production: %.4f)", composed, line1.y);
+
+				if (line6.z < 0.5f) {
+					ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", T(TKEY("shadow_anchor_no_directional"),
+						"the scene had no directional shadows on that frame: the production returns fully lit WITHOUT reading the map, so the raw VSM above is the map's leftover, not the production's number"));
+				}
+				if (line1.w > 0.5f) {
+					ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", T(TKEY("shadow_anchor_beyond_range"),
+						"past the last cascade: the production returns fully lit without reading the map, and the fade has nothing to fade"));
+				}
+
+				// WHEN the numbers were measured. The frame the probe ran on is a
+				// CONSUMER frame - it says when the numbers were read, not when the map
+				// behind them was produced.
+				ImGui::Text("%s", T(TKEY("shadow_anchor_frame"), "measured on frame"));
+				ImGui::Text("  %u", shadowAnchorDiagnostics.valuesFrame);
+
+				// The producers' own frames, where a producer recorded one. The shadow map
+				// is produced by the volumetric shadow feature and the light data by the
+				// deferred pass; both record the frame they wrote their output on. The
+				// engine's per frame block (b12) has no such record here, so the panel
+				// does not claim one for it.
+				ImGui::Text("%s", T(TKEY("shadow_anchor_producers"), "producer frames"));
+				if (globals::features::volumetricShadows.shadowMapFrame > 0) {
+					ImGui::Text("  %s %u", T(TKEY("shadow_anchor_producer_map"), "shadow map written on frame"), globals::features::volumetricShadows.shadowMapFrame);
+				} else {
+					ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "  %s", T(TKEY("shadow_anchor_producer_map_none"),
+						"shadow map: no frame recorded - the volumetric shadow feature has not written one this session"));
+				}
+				if (globals::deferred && globals::deferred->directionalShadowLightFrame > 0) {
+					ImGui::Text("  %s %u", T(TKEY("shadow_anchor_producer_light"), "directional shadow data uploaded on frame"), globals::deferred->directionalShadowLightFrame);
+				} else {
+					ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "  %s", T(TKEY("shadow_anchor_producer_light_none"),
+						"directional shadow data: no frame recorded - the deferred pass has not uploaded it this session"));
+				}
+			}
+		}
+	}
+
 	if (ImGui::Button("Reload Emitters"))
-		LoadEmitters();
+		LoadEmitters(true);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Re-read Data\\SKSE\\Plugins\\GPUParticles\\Emitters without restarting the game.");
+		ImGui::SetTooltip("Re-read Data\\SKSE\\Plugins\\GPUParticles\\Emitters, and reload every texture and point cloud they name, without restarting the game.");
 }
 
+bool GPUParticles::IsOverlayVisible() const
+{
+	// The anchor's marker is an overlay of its own: it has to be on screen even
+	// when no emitter is attached, because the anchor may well sit on a world
+	// point that no emitter follows at all.
+	if (shadowAnchorDiagnostics.captured) {
+		return true;
+	}
+
+	for (const auto& definition : emitters) {
+		if (definition.attachNode) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void GPUParticles::CaptureShadowAnchor()
+{
+	// The eye the draw used this frame, and the matrices it projected with.
+	// Both are the ones the production used, so the anchor is placed by the same
+	// camera the shadow's numbers will be measured with.
+	//
+	// Every failure below leaves the anchor with NO source at all, rather than
+	// with a stale one: a capture that did not happen must not leave the panel
+	// claiming a source that is no longer there.
+	const auto fail = [this]() {
+		shadowAnchorDiagnostics.captured = false;
+		shadowAnchorDiagnostics.haveValues = false;
+		shadowAnchorDiagnostics.source = static_cast<int>(ShadowAnchorSource::None);
+		shadowAnchorDiagnostics.emitterIndex = -1;
+		shadowAnchorDiagnostics.following = false;
+		shadowAnchorDiagnostics.nodeValid = false;
+		shadowAnchorDiagnostics.sourceLabel.clear();
+		shadowAnchorDiagnostics.emitterFile.clear();
+	};
+
+	if (!lastPerFrameValid) {
+		fail();
+		return;
+	}
+
+	// The camera's forward direction: the third ROW of the view matrix. The
+	// engine's matrices are row major and the shader multiplies them as
+	// mul(matrix, vector), which for a row major matrix is the row vector
+	// product - so the view space Z of a point is its distance in front of the
+	// camera, and the third row of the view matrix IS the camera's forward
+	// axis.
+	const float4x4& view = lastPerFrame.cameraView;
+	float3 forward = float3(view.m[2][0], view.m[2][1], view.m[2][2]);
+	const float length = sqrt(forward.x * forward.x + forward.y * forward.y + forward.z * forward.z);
+	if (length < 1e-4f) {
+		// A degenerate view matrix would put the anchor at the eye, which is not a
+		// point the shadow can say anything about.
+		fail();
+		logger::warn("[GPU Particles] The anchor was not captured: the camera's view matrix is degenerate");
+		return;
+	}
+	forward /= length;
+
+	// The engine's own projection, applied the way the shader applies it, so the
+	// anchor's position can be CHECKED rather than assumed: a point in front of
+	// the camera has a positive clip W, and one behind it has a negative one.
+	// The direction is therefore flipped if the first guess lands behind the
+	// camera - which is what a different matrix convention would produce.
+	const auto clipW = [this](const float3& a_point) {
+		const float4x4& matrix = lastPerFrame.cameraViewProj;
+		const float x = a_point.x - lastCameraPos.x;
+		const float y = a_point.y - lastCameraPos.y;
+		const float z = a_point.z - lastCameraPos.z;
+		const float w = x * matrix.m[3][0] + y * matrix.m[3][1] + z * matrix.m[3][2] + matrix.m[3][3];
+		return w;
+	};
+
+	const float distance = std::clamp(shadowAnchorDiagnostics.anchorDistance, 1.0f, 100000.0f);
+	float3 anchor = lastCameraPos + forward * distance;
+	if (clipW(anchor) <= 0.0f) {
+		forward = -forward;
+		anchor = lastCameraPos + forward * distance;
+	}
+	if (clipW(anchor) <= 0.0f) {
+		fail();
+		logger::warn("[GPU Particles] The anchor was not captured: the camera's projection does not put it in front of the camera");
+		return;
+	}
+
+	shadowAnchorDiagnostics.anchorWorld = anchor;
+	shadowAnchorDiagnostics.enabled = true;
+	anchorProbeFailed = false;
+	anchorProbePending = false;
+	shadowAnchorDiagnostics.captured = true;
+	shadowAnchorDiagnostics.haveValues = false;
+	shadowAnchorDiagnostics.valuesFrame = 0;
+	// A NEW point: the measurements of the old one do not describe this one.
+	++shadowAnchorDiagnostics.revision;
+	// The eye-and-distance capture is one fixed world point, and it is not bound to
+	// anything: it stays where it was put, even though the eye moves on.
+	shadowAnchorDiagnostics.source = static_cast<int>(ShadowAnchorSource::EyeForward);
+	shadowAnchorDiagnostics.emitterIndex = -1;
+	shadowAnchorDiagnostics.following = false;
+	shadowAnchorDiagnostics.nodeValid = false;
+	shadowAnchorDiagnostics.sourceLabel.clear();
+	shadowAnchorDiagnostics.emitterFile.clear();
+	logger::info("[GPU Particles] The fixed world anchor was captured at ({:.1f}, {:.1f}, {:.1f}), {:.1f} units in front of the eye",
+		shadowAnchorDiagnostics.anchorWorld.x,
+		shadowAnchorDiagnostics.anchorWorld.y,
+		shadowAnchorDiagnostics.anchorWorld.z,
+		distance);
+}
+
+/**
+ * @brief Puts the anchor at the selected emitter's resolved world origin.
+ * @details The cloud's centre is not the INI's Position field: it is whatever the
+ * emitter really resolves to this frame - a node's pivot when the emitter is
+ * attached to one, the panel's source override when it is on, the INI position
+ * otherwise, and the player's reference position when it follows the player.
+ * ResolveWorldOrigin() is that decision, already made once per frame by the draw,
+ * so the anchor is placed by the same call rather than by a second, parallel one.
+ *
+ * The result is a FIXED world point. An emitter that follows the player keeps
+ * moving and the anchor does not - that is the whole point of an anchor. To
+ * measure a point that moves with a node, bind to the node instead.
+ */
+void GPUParticles::PlaceShadowAnchorAtEmitterOrigin()
+{
+	if (emitters.empty()) {
+		logger::warn("[GPU Particles] The anchor was not placed: no emitter is loaded");
+		return;
+	}
+
+	const int index = std::clamp(anchorEmitterIndex, 0, static_cast<int>(emitters.size()) - 1);
+	const auto& definition = emitters[index];
+	const float3 origin = ResolveWorldOrigin(definition);
+
+	shadowAnchorDiagnostics.anchorWorld = origin;
+	shadowAnchorDiagnostics.enabled = true;
+	anchorProbeFailed = false;
+	anchorProbePending = false;
+	shadowAnchorDiagnostics.captured = true;
+	shadowAnchorDiagnostics.haveValues = false;
+	shadowAnchorDiagnostics.valuesFrame = 0;
+	// A NEW point: the measurements of the old one do not describe this one.
+	++shadowAnchorDiagnostics.revision;
+	shadowAnchorDiagnostics.source = static_cast<int>(ShadowAnchorSource::EmitterOrigin);
+	shadowAnchorDiagnostics.emitterIndex = index;
+	shadowAnchorDiagnostics.following = false;
+	shadowAnchorDiagnostics.nodeValid = false;
+	shadowAnchorDiagnostics.sourceLabel = definition.name + " [" + definition.fileName + "]";
+	shadowAnchorDiagnostics.emitterFile = definition.fileName;
+
+	logger::info("[GPU Particles] The fixed world anchor was placed at the cloud centre of emitter[{}]='{}' ({:.1f}, {:.1f}, {:.1f}); it stays there while the emitter may move on",
+		index, definition.fileName, origin.x, origin.y, origin.z);
+}
+
+/**
+ * @brief Binds the anchor to the selected emitter's resolved engine node.
+ * @details The anchor then follows that node: the node's own world transform is
+ * read on the CPU every frame, so an animated or parented node carries the anchor
+ * with it. No GPU read back is involved - the node's transform is engine state,
+ * not a buffer the GPU has to answer for.
+ *
+ * An emitter whose attachment did NOT resolve has no node to follow. Binding it
+ * anyway would mean following the INI or the player source instead, which is a
+ * different point than the one the panel names - so the press is refused and the
+ * anchor keeps the source it had.
+ */
+void GPUParticles::BindShadowAnchorToEmitterNode()
+{
+	if (emitters.empty()) {
+		logger::warn("[GPU Particles] The anchor was not bound: no emitter is loaded");
+		return;
+	}
+
+	const int index = std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
+	const auto& definition = emitters[index];
+	if (!definition.attachNode) {
+		logger::warn("[GPU Particles] The anchor was not bound: emitter '{}' has no resolved node ({}); the anchor keeps the source it had",
+			definition.fileName, definition.attachLabel);
+		return;
+	}
+
+	// The node's own anchor point - the same one the emitter spawns from, so the
+	// anchor sits exactly where the cloud does.
+	RE::NiPoint3 position = definition.attachNode->world.translate;
+	if (definition.attachAnchor == static_cast<int>(AttachAnchor::BoundsCentre)) {
+		position = definition.attachNode->worldBound.center;
+	}
+
+	shadowAnchorDiagnostics.anchorWorld = float3(position.x, position.y, position.z);
+	shadowAnchorDiagnostics.enabled = true;
+	anchorProbeFailed = false;
+	anchorProbePending = false;
+	shadowAnchorDiagnostics.captured = true;
+	shadowAnchorDiagnostics.haveValues = false;
+	shadowAnchorDiagnostics.valuesFrame = 0;
+	// The anchor JUMPED onto the node: it is a different point than the one
+	// the old measurements describe.
+	++shadowAnchorDiagnostics.revision;
+	shadowAnchorDiagnostics.source = static_cast<int>(ShadowAnchorSource::EmitterNode);
+	shadowAnchorDiagnostics.emitterIndex = index;
+	shadowAnchorDiagnostics.following = true;
+	shadowAnchorDiagnostics.nodeValid = true;
+	shadowAnchorDiagnostics.sourceLabel = definition.attachLabel;
+	shadowAnchorDiagnostics.emitterFile = definition.fileName;
+
+	logger::info("[GPU Particles] The fixed world anchor now follows the node of emitter[{}]='{}' ({}) at ({:.1f}, {:.1f}, {:.1f})",
+		index, definition.fileName, definition.attachLabel, position.x, position.y, position.z);
+}
+
+/**
+ * @brief Moves the anchor onto its node, when it is bound to one and following.
+ * @details The only thing this does is read the node's world transform and write
+ * the anchor's position, so it costs nothing and needs no GPU round trip. It is
+ * called before the probe uploads the anchor and before the overlay draws the
+ * marker, so both see the same position.
+ *
+ * A node that cannot be resolved leaves the anchor exactly where it was and
+ * clears nodeValid. It never falls back to the player or to the origin: a silent
+ * jump would make the numbers describe a point that is not the one on screen,
+ * which is the one thing this diagnostic must not do.
+ */
+void GPUParticles::UpdateShadowAnchorFollow()
+{
+	auto& diagnostics = shadowAnchorDiagnostics;
+	if (diagnostics.source != static_cast<int>(ShadowAnchorSource::EmitterNode)) {
+		return;
+	}
+
+	if (diagnostics.emitterIndex < 0 || diagnostics.emitterIndex >= static_cast<int>(emitters.size())) {
+		// The emitter list was rebuilt and the bound emitter is not in it any more.
+		diagnostics.nodeValid = false;
+		return;
+	}
+
+	const auto& definition = emitters[diagnostics.emitterIndex];
+	if (!diagnostics.emitterFile.empty() && definition.fileName != diagnostics.emitterFile) {
+		// The list was rebuilt and the ORDER changed, so this index now names a
+		// DIFFERENT emitter. Following its node would move the anchor onto
+		// somebody else's object, which is exactly the kind of silent jump this
+		// diagnostic must not make.
+		diagnostics.nodeValid = false;
+		return;
+	}
+
+	if (!definition.attachNode) {
+		diagnostics.nodeValid = false;
+		return;
+	}
+
+	diagnostics.nodeValid = true;
+	if (!diagnostics.following) {
+		// Frozen: the anchor keeps the position it had, which is what makes it
+		// measurable while the camera only turns.
+		return;
+	}
+
+	RE::NiPoint3 position = definition.attachNode->world.translate;
+	if (definition.attachAnchor == static_cast<int>(AttachAnchor::BoundsCentre)) {
+		position = definition.attachNode->worldBound.center;
+	}
+	diagnostics.anchorWorld = float3(position.x, position.y, position.z);
+}
+
+/**
+ * @brief Stops the follow and keeps the anchor's current position.
+ * @details The binding is kept, so the panel still names the node and the follow
+ * can be resumed. Freezing is how a point that moves is measured: the anchor
+ * stops moving, the camera keeps turning, and the numbers then describe one
+ * fixed world position.
+ */
+void GPUParticles::FreezeShadowAnchor()
+{
+	if (shadowAnchorDiagnostics.source != static_cast<int>(ShadowAnchorSource::EmitterNode)) {
+		return;
+	}
+
+	shadowAnchorDiagnostics.following = false;
+	logger::info("[GPU Particles] The fixed world anchor stopped following its node and stays at ({:.1f}, {:.1f}, {:.1f})",
+		shadowAnchorDiagnostics.anchorWorld.x, shadowAnchorDiagnostics.anchorWorld.y, shadowAnchorDiagnostics.anchorWorld.z);
+}
+
+/**
+ * @brief Starts following the bound node again.
+ * @details The anchor jumps back onto the node's current position, which is where
+ * it was when it was frozen.
+ */
+void GPUParticles::ResumeShadowAnchorFollow()
+{
+	if (shadowAnchorDiagnostics.source != static_cast<int>(ShadowAnchorSource::EmitterNode)) {
+		return;
+	}
+
+	shadowAnchorDiagnostics.following = true;
+	UpdateShadowAnchorFollow();
+	// The anchor JUMPED back onto its node: it is a different point than the
+	// one the old measurements describe.
+	++shadowAnchorDiagnostics.revision;
+	logger::info("[GPU Particles] The fixed world anchor follows its node again, at ({:.1f}, {:.1f}, {:.1f})",
+		shadowAnchorDiagnostics.anchorWorld.x, shadowAnchorDiagnostics.anchorWorld.y, shadowAnchorDiagnostics.anchorWorld.z);
+}
+
+/**
+ * @brief Drops the node binding; the anchor stays a fixed point where it is.
+ * @details The position is kept, so the numbers that were measured at it stay
+ * meaningful - only the binding and the following are gone.
+ */
+void GPUParticles::ReleaseShadowAnchorFollow()
+{
+	if (shadowAnchorDiagnostics.source != static_cast<int>(ShadowAnchorSource::EmitterNode)) {
+		return;
+	}
+
+	shadowAnchorDiagnostics.following = false;
+	shadowAnchorDiagnostics.nodeValid = false;
+	shadowAnchorDiagnostics.source = static_cast<int>(ShadowAnchorSource::None);
+	shadowAnchorDiagnostics.emitterIndex = -1;
+	shadowAnchorDiagnostics.sourceLabel.clear();
+	shadowAnchorDiagnostics.emitterFile.clear();
+	logger::info("[GPU Particles] The fixed world anchor was released from its node and stays at ({:.1f}, {:.1f}, {:.1f})",
+		shadowAnchorDiagnostics.anchorWorld.x, shadowAnchorDiagnostics.anchorWorld.y, shadowAnchorDiagnostics.anchorWorld.z);
+}
+
+void GPUParticles::RunShadowAnchorProbe()
+{
+	auto context = globals::d3d::context;
+	if (!context || !anchorProbeVS || !anchorProbePS || !anchorProbeBuffer || !anchorProbeStaging ||
+		!anchorProbeTarget || !anchorProbeCB || !anchorProbeBuffer->uav || !anchorProbeTarget->rtv) {
+		return;
+	}
+
+	// The anchor, uploaded to the probe.
+	const float3 anchor = shadowAnchorDiagnostics.anchorWorld;
+	anchorProbeCB->Update(float4(anchor.x, anchor.y, anchor.z, 1.0f));
+
+	// The shadow input the probe measures: the view bound at the shadow map's
+	// slot, which is the view the PARTICLES read - the particle pass bound it
+	// a moment ago, and the probe runs inside that pass.
+	//
+	// Its IDENTITY is recorded, not just its existence: the existence of a
+	// member texture says nothing about which view the particles actually
+	// read, and the two are not guaranteed to be the same resource. The view
+	// pointer, its mip range and the producer's generation together say what
+	// was measured (docs/issues/camera-space-saga.md, §41).
+	winrt::com_ptr<ID3D11ShaderResourceView> shadowMapView;
+	context->PSGetShaderResources(VolumetricShadows::kSharedShadowMapShaderSlot, 1, shadowMapView.put());
+
+	const ShadowAvailability availability = EvaluateShadowAvailability(shadowMapView.get());
+	shadowAnchorDiagnostics.inputAvailability = availability;
+	shadowAnchorDiagnostics.inputView = shadowMapView.get();
+	shadowAnchorDiagnostics.inputMostDetailedMip = 0;
+	shadowAnchorDiagnostics.inputMipLevels = 0;
+	shadowAnchorDiagnostics.inputViewDimension = 0;
+	if (shadowMapView) {
+		D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
+		shadowMapView->GetDesc(&viewDesc);
+		shadowAnchorDiagnostics.inputViewDimension = static_cast<uint32_t>(viewDesc.ViewDimension);
+		if (viewDesc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
+			shadowAnchorDiagnostics.inputMostDetailedMip = viewDesc.Texture2D.MostDetailedMip;
+			shadowAnchorDiagnostics.inputMipLevels = viewDesc.Texture2D.MipLevels;
+		}
+	}
+	shadowAnchorDiagnostics.inputGeneration = globals::features::volumetricShadows.shadowMapGeneration;
+
+	// The ONE decision the anchor probe makes. The input has to be there for the
+	// probe to run at all, and the same rule decides whether a completed
+	// measurement may be shown (GPUParticlesShadowAnchorDecision.h).
+	const GPUParticlesShadowAnchor::ShadowAnchorDecision decision = GPUParticlesShadowAnchor::DecideShadowAnchor(
+		ShadowAnchorInputOf(availability),
+		ShadowAnchorInputOf(lastFrameShadowAvailability),
+		true);
+
+	if (!decision.maySubmit) {
+		// The input is not there, so there is no shadow to measure. The probe
+		// is NOT run: a shadow map that is not bound reads as zero moments,
+		// and the bound reads zero moments as FULLY OCCLUDED, so publishing
+		// that would publish the map's absence as a shadow.
+		shadowAnchorDiagnostics.haveValues = false;
+		return;
+	}
+
+	// The probe's own bindings. The four it READS - the shared data block (b5),
+	// the engine's per frame block (b12), the shadow map (t18) and the
+	// directional shadow data (t98) - are already bound by the particle pass
+	// above, and they are the very same four the production shadow path reads.
+	// The probe adds only what is its own: the anchor block at b0, the sampler
+	// the shadow map is read with, and the UAV the numbers are published into.
+	ScopedPixelConstantBufferSlot anchorConstantSlot(context, 0);
+	ID3D11Buffer* anchorBuffers[] = { anchorProbeCB->CB() };
+	context->PSSetConstantBuffers(0, 1, anchorBuffers);
+
+	ScopedPixelSamplerSlot anchorSamplerSlot(context, 0);
+	ID3D11SamplerState* anchorSampler = linearClampSampler.get();
+	context->PSSetSamplers(0, 1, &anchorSampler);
+
+	// The shaders the pass had bound, so they can be put back: the probe is not
+	// the last thing this pass does, and the engine's own pass after it must not
+	// inherit the probe's shaders.
+	winrt::com_ptr<ID3D11VertexShader> previousVS;
+	winrt::com_ptr<ID3D11PixelShader> previousPS;
+	context->VSGetShader(previousVS.put(), nullptr, nullptr);
+	context->PSGetShader(previousPS.put(), nullptr, nullptr);
+
+	// The one pixel target and the one pixel draw.
+	//
+	// The viewport is saved and put back: the probe changes it, and the pass
+	// that comes after this one may rely on the one it found.
+	UINT viewportCount = 0;
+	context->RSGetViewports(&viewportCount, nullptr);
+	std::vector<D3D11_VIEWPORT> savedViewports(viewportCount);
+	if (viewportCount > 0)
+		context->RSGetViewports(&viewportCount, savedViewports.data());
+
+	ID3D11RenderTargetView* anchorTargets[] = { anchorProbeTarget->rtv.get() };
+	context->OMSetRenderTargets(1, anchorTargets, nullptr);
+	D3D11_VIEWPORT anchorViewport{};
+	anchorViewport.Width = 1.0f;
+	anchorViewport.Height = 1.0f;
+	anchorViewport.MaxDepth = 1.0f;
+	context->RSSetViewports(1, &anchorViewport);
+
+	// The UAV a PIXEL shader writes to is an OUTPUT MERGER slot, not a pixel
+	// stage slot of its own - D3D11 has no PSSetUnorderedAccessViews. The slot
+	// is ONE, not zero: in a pixel shader the UAV registers share their name
+	// space with the render target outputs, so u0 belongs to SV_Target0 and a
+	// UAV has to start at u1. The clip probe uses u1 and u2 for the same reason.
+	const UINT unwritten[4] = { 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff };
+	context->ClearUnorderedAccessViewUint(anchorProbeBuffer->uav.get(), unwritten);
+	ID3D11UnorderedAccessView* anchorViews[] = { anchorProbeBuffer->uav.get() };
+	context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 1, 1, anchorViews, nullptr);
+
+	winrt::com_ptr<ID3D11RasterizerState> previousRasterizer;
+	winrt::com_ptr<ID3D11DepthStencilState> previousDepth;
+	UINT previousStencilReference = 0;
+	context->RSGetState(previousRasterizer.put());
+	context->OMGetDepthStencilState(previousDepth.put(), &previousStencilReference);
+	context->RSSetState(nullptr);
+	context->OMSetDepthStencilState(nullptr, 0);
+	context->VSSetShader(anchorProbeVS.get(), nullptr, 0);
+	context->PSSetShader(anchorProbePS.get(), nullptr, 0);
+	D3D11_PRIMITIVE_TOPOLOGY previousTopology;
+	context->IAGetPrimitiveTopology(&previousTopology);
+	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	context->Draw(3, 0);
+	context->IASetPrimitiveTopology(previousTopology);
+	context->RSSetState(previousRasterizer.get());
+	context->OMSetDepthStencilState(previousDepth.get(), previousStencilReference);
+
+	// The payload cannot be copied while it is still bound as an output.
+	ID3D11UnorderedAccessView* noAnchorViews[] = { nullptr };
+	context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 1, 1, noAnchorViews, nullptr);
+
+	// The shaders the pass had, back.
+	context->VSSetShader(previousVS.get(), nullptr, 0);
+	context->PSSetShader(previousPS.get(), nullptr, 0);
+
+	// The target, unbound again: the particle pass has already finished drawing.
+	ID3D11RenderTargetView* noTargets[] = { nullptr };
+	context->OMSetRenderTargets(1, noTargets, nullptr);
+
+	// The viewport, back to what the pass found.
+	if (viewportCount > 0)
+		context->RSSetViewports(viewportCount, savedViewports.data());
+
+	// The copy into the staging mirror. It is a GPU side copy: nothing waits for
+	// it here, and the read back below asks for the numbers without blocking.
+	context->CopyResource(anchorProbeStaging->resource.get(), anchorProbeBuffer->resource.get());
+	anchorProbePending = true;
+	// The frame the numbers were MEASURED on, not the frame they are read back
+	// on: the copy reaches the GPU later, and the read back can be a frame or
+	// more behind it.
+	anchorProbeFrame = frameIndex;
+	anchorProbeWorld = anchor;
+	anchorProbeMapFrame = globals::features::volumetricShadows.shadowMapFrame;
+	anchorProbeLightFrame = globals::deferred ? globals::deferred->directionalShadowLightFrame : 0;
+}
+
+void GPUParticles::ReadBackShadowAnchor()
+{
+	auto context = globals::d3d::context;
+	if (!context || !anchorProbeStaging || !anchorProbePending)
+		return;
+
+	D3D11_MAPPED_SUBRESOURCE mapped{};
+	// DO_NOT_WAIT: the copy may not have reached the GPU yet, and a blocking Map
+	// here would stall the CPU on the GPU every time the probe ran
+	// (docs/issues/performance.md).
+	const HRESULT hr = context->Map(anchorProbeStaging->resource.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+	if (hr == S_OK) {
+		// The shadow input's availability RIGHT NOW. The numbers were measured
+		// a frame or more ago, and the input may have gone away in between: a
+		// read back that arrives after that must not put an old valid reading
+		// back on the panel as if it were current.
+		winrt::com_ptr<ID3D11ShaderResourceView> shadowMapView;
+		context->PSGetShaderResources(VolumetricShadows::kSharedShadowMapShaderSlot, 1, shadowMapView.put());
+		const ShadowAvailability availability = EvaluateShadowAvailability(shadowMapView.get());
+		std::memcpy(shadowAnchorDiagnostics.values, mapped.pData, sizeof(shadowAnchorDiagnostics.values));
+		context->Unmap(anchorProbeStaging->resource.get(), 0);
+		bool finite = true;
+		for (const auto& value : shadowAnchorDiagnostics.values)
+			finite = finite && std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z) && std::isfinite(value.w);
+		// The numbers are a shadow only when the input they were measured from
+		// was there - both when it was measured AND now. A read back that
+		// arrives after the input went away must not put an old valid reading
+		// back on the panel as if it were current.
+		//
+		// The decision is the SAME one the submission gate uses
+		// (GPUParticlesShadowAnchorDecision.h), so the two cannot disagree
+		// about what a missing input means.
+		const bool dataValid = finite && shadowAnchorDiagnostics.values[6].y == 1.0f;
+		const GPUParticlesShadowAnchor::ShadowAnchorDecision decision = GPUParticlesShadowAnchor::DecideShadowAnchor(
+			ShadowAnchorInputOf(availability),
+			ShadowAnchorInputOf(lastFrameShadowAvailability),
+			dataValid);
+		shadowAnchorDiagnostics.haveValues = decision.mayDisplay;
+		// A read back that produced nothing usable is a failure of the READ
+		// BACK. A missing input is not: the probe is simply not run, and it
+		// runs again as soon as the input is there.
+		anchorProbeFailed = decision.gpuFailure;
+		shadowAnchorDiagnostics.valuesFrame = anchorProbeFrame;
+		shadowAnchorDiagnostics.mapFrame = anchorProbeMapFrame;
+		shadowAnchorDiagnostics.lightFrame = anchorProbeLightFrame;
+		shadowAnchorDiagnostics.sampleWorld = anchorProbeWorld;
+		anchorProbePending = false;
+		return;
+	}
+
+	if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+		// Not ready yet: the copy is still on its way. The next frame reads it.
+		return;
+	}
+
+	// Anything else is a failure that will not fix itself, and a read back that
+	// cannot work is not worth retrying every frame.
+	logger::warn("[GPU Particles] The fixed world anchor read back failed (hr=0x{:08x}); the anchor readout is switched off", static_cast<uint32_t>(hr));
+	anchorProbePending = false;
+	anchorProbeFailed = true;
+	shadowAnchorDiagnostics.enabled = false;
+	shadowAnchorDiagnostics.haveValues = false;
+}
+
+void GPUParticles::DrawShadowAnchorReadout()
+{
+	GPUParticlesUtilityProbe::DrawReadout();
+	const auto& diagnostic = shadowAnchorDiagnostics;
+	ImGui::TextUnformatted(T(TKEY("shadow_anchor_readout"), "Fixed world anchor - read only"));
+	ImGui::Text("%s: (%.1f, %.1f, %.1f)", T(TKEY("shadow_anchor_world"), "anchor world position"),
+		diagnostic.anchorWorld.x, diagnostic.anchorWorld.y, diagnostic.anchorWorld.z);
+	const char* status = anchorProbeFailed ? T(TKEY("shadow_anchor_failed"), "Unavailable: GPU readback failed or probe did not publish valid data; place or bind to retry") :
+		!diagnostic.enabled ? T(TKEY("shadow_anchor_disabled"), "Unavailable: measurement disabled") :
+		!anchorProbeVS || !anchorProbePS ? T(TKEY("shadow_anchor_no_shader"), "Unavailable: anchor probe shader missing") :
+		lastFrameShadowAvailability != ShadowAvailability::Available ? T(TKEY("shadow_anchor_input_unavailable"), "Unavailable: the shadow map or the directional shadow data is not there, so there is no shadow to measure") :
+		anchorProbePending ? T(TKEY("shadow_anchor_pending"), "Waiting: GPU copy pending (nonblocking)") :
+		!diagnostic.haveValues ? T(TKEY("shadow_anchor_no_sample"), "Waiting: next particle pass measurement") :
+		T(TKEY("shadow_anchor_ready"), "Latest completed GPU sample");
+	ImGui::TextWrapped("%s", status);
+	// The shadow input the probe measured, by IDENTITY: which view it was,
+	// which part of it, and which generation of the map. The existence of a
+	// member texture is not that - it says nothing about what the particles
+	// actually read.
+	ImGui::Text("%s: %s", T(TKEY("shadow_anchor_input_view"), "shadow input view / mip range / generation"),
+		diagnostic.inputView
+			? std::format("{:p} / mip {}..{} / gen {}", diagnostic.inputView,
+				diagnostic.inputMostDetailedMip,
+				diagnostic.inputMostDetailedMip + (diagnostic.inputMipLevels ? diagnostic.inputMipLevels - 1 : 0),
+				diagnostic.inputGeneration).c_str()
+			: T(TKEY("shadow_anchor_input_none"), "none"));
+	const bool valid = diagnostic.haveValues;
+	const auto& values = diagnostic.values;
+	const char* unavailable = T(TKEY("shadow_anchor_unavailable"), "N/A (no completed sample)");
+	ImGui::Text("%s: %s", T(TKEY("shadow_anchor_light_space0"), "raw light space 0 (x, y, z) / covered"),
+		valid ? std::format("({:.4f}, {:.4f}, {:.4f}) / {:.0f}", values[2].x, values[2].y, values[2].z, values[2].w).c_str() : unavailable);
+	ImGui::Text("%s: %s", T(TKEY("shadow_anchor_light_space1"), "raw light space 1 (x, y, z) / covered"),
+		valid ? std::format("({:.4f}, {:.4f}, {:.4f}) / {:.0f}", values[3].x, values[3].y, values[3].z, values[3].w).c_str() : unavailable);
+	ImGui::Text("%s: %s", T(TKEY("shadow_anchor_compact_values"), "Raw VSM / Fade factor / Final shadow"),
+		valid ? std::format("{:.4f} / {:.4f} / {:.4f}", values[1].x, values[0].z, values[1].y).c_str() : unavailable);
+	if (valid && values[6].z < 0.5f)
+		ImGui::TextWrapped("%s", T(TKEY("shadow_anchor_overlay_no_directional"), "No directional shadows: raw map is leftover data; production final shadow is fully lit"));
+	ImGui::Text("%s: %s", T(TKEY("shadow_anchor_sample_age"), "Sample frame / age (frames)"),
+		valid ? std::format("{} / {}", diagnostic.valuesFrame, frameIndex - diagnostic.valuesFrame).c_str() : unavailable);
+	ImGui::Text("%s: %s", T(TKEY("shadow_anchor_producers"), "producer frames"),
+		valid ? std::format("map={} light={} (0=N/A)", diagnostic.mapFrame, diagnostic.lightFrame).c_str() : unavailable);
+	if (valid)
+		ImGui::Text("%s: (%.1f, %.1f, %.1f)", T(TKEY("shadow_anchor_sample_world"), "Sample world point"),
+			diagnostic.sampleWorld.x, diagnostic.sampleWorld.y, diagnostic.sampleWorld.z);
+}
+
+void GPUParticles::DrawOverlay()
+{
+	// Yellow = the CPU projection of the attached node through the matrices this feature uploads.
+	// White  = the GPU's own report: the vertex shader publishes the quad centre's NDC (before the
+	//          billboard expansion) and the pixel shader stores it in the probe buffer, so this is
+	//          literally where the GPU drew the sprite centre. If those two crosses separate, the
+	//          draw is not using the transform we think it is; if they coincide, the sprite is where
+	//          we think and anything else on screen is a different draw.
+	//
+	// Cyan   = the fixed world anchor: the one world point the shadow numbers below are measured
+	//          at. It is drawn only while it is in front of the camera and inside the frame - a
+	//          point behind the camera has no screen position at all, and a marker drawn for one
+	//          would sit somewhere the anchor is not.
+	//
+	// The earlier engine-function cross has been removed: NiCamera::WorldPtToScreenPt3 was drawn
+	// with the wrong y convention, which only produced a misleading red cross on the floor.
+	if (!settings.Enabled) {
+		return;
+	}
+
+	// The anchor follows its node, so its position is refreshed here: the marker has
+	// to sit on the node's CURRENT place, not on the one it had last frame.
+	UpdateShadowAnchorFollow();
+	if (shadowAnchorDiagnostics.captured) {
+		ImGui::SetNextWindowPos(ImVec2(16.0f, 80.0f), ImGuiCond_Always);
+		ImGui::SetNextWindowBgAlpha(0.88f);
+		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.02f, 0.02f, 0.02f, 1.0f));
+		if (ImGui::Begin("##GPUParticlesAnchorReadout", nullptr,
+			ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+			ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing)) {
+			DrawShadowAnchorReadout();
+		}
+		ImGui::End();
+		ImGui::PopStyleColor(2);
+	}
+
+	const ImVec2 size = ImGui::GetIO().DisplaySize;
+	ImDrawList* drawList = ImGui::GetBackgroundDrawList();
+	if (!drawList || size.x <= 1.0f || size.y <= 1.0f) {
+		return;
+	}
+
+	const EmitterDefinition* attached = nullptr;
+	for (const auto& definition : emitters) {
+		if (definition.attachNode) {
+			attached = &definition;
+			break;
+		}
+	}
+
+	constexpr ImU32 kOurs = IM_COL32(255, 230, 0, 255);    // CPU projection, our matrices
+	constexpr ImU32 kGpu = IM_COL32(255, 255, 255, 255);    // GPU report, quad centre
+	constexpr ImU32 kAnchor = IM_COL32(0, 220, 255, 255);  // the fixed world anchor
+
+	auto cross = [&](float a_x, float a_y, ImU32 a_color, float a_arm) {
+		drawList->AddLine(ImVec2(a_x - a_arm, a_y), ImVec2(a_x + a_arm, a_y), a_color, 2.0f);
+		drawList->AddLine(ImVec2(a_x, a_y - a_arm), ImVec2(a_x, a_y + a_arm), a_color, 2.0f);
+		drawList->AddCircle(ImVec2(a_x, a_y), a_arm * 0.6f, a_color, 24, 1.0f);
+	};
+
+	// The anchor marker. The projection is the one the production uses - the
+	// matrices this feature uploaded - through the very same helper the node
+	// cross uses, so the marker is where the anchor is for the camera the
+	// numbers are measured with.
+	bool anchorOnScreen = false;
+	float2 anchorPx(0.0f, 0.0f);
+	if (shadowAnchorDiagnostics.captured && lastPerFrameValid) {
+		const float3 eye(lastPerFrame.cameraPosAdjust.x, lastPerFrame.cameraPosAdjust.y, lastPerFrame.cameraPosAdjust.z);
+		const float3 rel(shadowAnchorDiagnostics.anchorWorld.x - eye.x,
+			shadowAnchorDiagnostics.anchorWorld.y - eye.y,
+			shadowAnchorDiagnostics.anchorWorld.z - eye.z);
+		float2 ndc{};
+		// ProjectToNdcUploaded() returns false for a point on or behind the camera.
+		if (ProjectToNdcUploaded(lastPerFrame, rel, ndc)) {
+			anchorPx = float2((ndc.x * 0.5f + 0.5f) * size.x, (0.5f - ndc.y * 0.5f) * size.y);
+			if (anchorPx.x >= 0.0f && anchorPx.x <= size.x && anchorPx.y >= 0.0f && anchorPx.y <= size.y) {
+				anchorOnScreen = true;
+				cross(anchorPx.x, anchorPx.y, kAnchor, 30.0f);
+			}
+		}
+	}
+
+	// The attached node's own crosses. They belong to the attachment test, so
+	// they only exist while an emitter is attached.
+	RE::NiPoint3 point{};
+	float2 oursPx(0.0f, 0.0f);
+	bool ours = false;
+	float2 gpuPx(0.0f, 0.0f);
+	if (attached) {
+		point = attached->attachNode->world.translate;
+		if (attached->attachAnchor == static_cast<int>(AttachAnchor::BoundsCentre)) {
+			point = attached->attachNode->worldBound.center;
+		}
+
+		if (lastPerFrameValid) {
+			const float3 eye(lastPerFrame.cameraPosAdjust.x, lastPerFrame.cameraPosAdjust.y, lastPerFrame.cameraPosAdjust.z);
+			const float3 rel(point.x - eye.x, point.y - eye.y, point.z - eye.z);
+			float2 ndc{};
+			if (ProjectToNdcUploaded(lastPerFrame, rel, ndc)) {
+				ours = true;
+				oursPx = float2((ndc.x * 0.5f + 0.5f) * size.x, (0.5f - ndc.y * 0.5f) * size.y);
+				cross(oursPx.x, oursPx.y, kOurs, 42.0f);
+			}
+		}
+
+		if (lastProbeValid) {
+			gpuPx = float2((lastProbeNdc.x * 0.5f + 0.5f) * size.x, (0.5f - lastProbeNdc.y * 0.5f) * size.y);
+			cross(gpuPx.x, gpuPx.y, kGpu, 26.0f);
+		}
+	}
+
+	char lineWorld[256];
+	char lineOurs[256];
+	char lineGpu[256];
+	char lineAnchor[320];
+	if (attached) {
+		std::snprintf(lineWorld, sizeof(lineWorld), "GPU Particles | %s | node world=(%.2f, %.2f, %.2f)",
+			attached->fileName.c_str(), point.x, point.y, point.z);
+		if (ours) {
+			std::snprintf(lineOurs, sizeof(lineOurs), "CPU yellow = (%.1f, %.1f)", oursPx.x, oursPx.y);
+		} else {
+			std::snprintf(lineOurs, sizeof(lineOurs), "CPU yellow = n/a");
+		}
+		if (lastProbeValid) {
+			const float dx = gpuPx.x - oursPx.x;
+			const float dy = gpuPx.y - oursPx.y;
+			std::snprintf(lineGpu, sizeof(lineGpu), "GPU white  = (%.1f, %.1f)   delta=(%+.1f, %+.1f)", gpuPx.x, gpuPx.y, dx, dy);
+		} else {
+			std::snprintf(lineGpu, sizeof(lineGpu), "GPU white  = n/a (no probe write yet)");
+		}
+	}
+
+	// The anchor's own line: what it is, where it is, and whether it is on screen
+	// at all. A point behind the camera is reported as such instead of being
+	// given a made up screen position.
+	const char* anchorKind = T(TKEY("shadow_anchor_source_none"), "unbound");
+	switch (shadowAnchorDiagnostics.source) {
+	case static_cast<int>(ShadowAnchorSource::EyeForward):
+		anchorKind = T(TKEY("shadow_anchor_source_eye"), "eye forward");
+		break;
+	case static_cast<int>(ShadowAnchorSource::EmitterOrigin):
+		anchorKind = T(TKEY("shadow_anchor_source_emitter"), "cloud centre");
+		break;
+	case static_cast<int>(ShadowAnchorSource::EmitterNode):
+		anchorKind = T(TKEY("shadow_anchor_source_node"), "node");
+		break;
+	default:
+		break;
+	}
+
+	if (shadowAnchorDiagnostics.captured) {
+		const char* anchorScreen = T(TKEY("shadow_anchor_overlay_offscreen"), "not on screen");
+		char anchorScreenText[64];
+		if (anchorOnScreen) {
+			std::snprintf(anchorScreenText, sizeof(anchorScreenText), "screen=(%.0f, %.0f)", anchorPx.x, anchorPx.y);
+			anchorScreen = anchorScreenText;
+		}
+		std::snprintf(lineAnchor, sizeof(lineAnchor), "%s | %s%s%s | world=(%.1f, %.1f, %.1f) | %s",
+			T(TKEY("shadow_anchor_overlay_title"), "GPU Particles | anchor"),
+			anchorKind,
+			shadowAnchorDiagnostics.sourceLabel.empty() ? "" : " | ",
+			shadowAnchorDiagnostics.sourceLabel.c_str(),
+			shadowAnchorDiagnostics.anchorWorld.x, shadowAnchorDiagnostics.anchorWorld.y, shadowAnchorDiagnostics.anchorWorld.z,
+			anchorScreen);
+	} else {
+		lineAnchor[0] = '\0';
+	}
+
+	const ImVec2 textPos(18.0f, 18.0f);
+	float line = 0.0f;
+	if (attached) {
+		drawList->AddText(textPos, IM_COL32(255, 255, 255, 255), lineWorld);
+		drawList->AddText(ImVec2(textPos.x, textPos.y + 18.0f), kOurs, lineOurs);
+		drawList->AddText(ImVec2(textPos.x, textPos.y + 36.0f), kGpu, lineGpu);
+		line = 54.0f;
+	}
+	if (shadowAnchorDiagnostics.captured) {
+		drawList->AddText(ImVec2(textPos.x, textPos.y + line), kAnchor, lineAnchor);
+		// The name next to the marker as well: the corner line is easy to lose in
+		// a busy scene, and the marker's own label is what says what it is.
+		if (anchorOnScreen) {
+			drawList->AddText(ImVec2(anchorPx.x + 34.0f, anchorPx.y - 8.0f), kAnchor,
+				T(TKEY("shadow_anchor_overlay_marker"), "GPU Particles anchor"));
+		}
+	}
+
+	static double lastLogTime = -1.0e9;
+	const double now = ImGui::GetTime();
+	if (now - lastLogTime > 1.0) {
+		lastLogTime = now;
+		if (attached) {
+			logger::info("[GPU Particles] OVERLAY {} | {} | {}", lineWorld, lineOurs, lineGpu);
+		}
+		if (shadowAnchorDiagnostics.captured) {
+			logger::info("[GPU Particles] OVERLAY {}", lineAnchor);
+		}
+	}
+}
 void GPUParticles::LoadSettings(json& o_json)
 {
 	settings = o_json;
+	// Attachments live in the settings file, so a settings reload (a profile apply, the remote
+	// control, a hand edited file) can change them under definitions that were built earlier.
+	// Re-resolving here keeps the two in step; it is a no-op before the emitters exist.
+	ApplyAttachments();
 }
 
 void GPUParticles::SaveSettings(json& o_json)
@@ -1131,6 +4660,7 @@ void GPUParticles::SaveSettings(json& o_json)
 void GPUParticles::RestoreDefaultSettings()
 {
 	settings = {};
+	ApplyAttachments();
 }
 
 /**
@@ -1186,6 +4716,20 @@ void GPUParticles::SetupResources()
 {
 	logger::info("[GPU Particles] SetupResources begin");
 	CreateParticleBuffer();
+	// The sort buffers follow the particle buffer: they are sized by the biggest
+	// render group, which the emitters themselves define. On startup this runs before
+	// DataLoaded has parsed them, so there is nothing to size yet and Draw() builds
+	// them on the first frame that has emitters (docs/design/depth-sorting.md).
+	CreateSortResources();
+	// The per emitter render data is a device object like the rest of them, so it is
+	// dropped here and rebuilt by the first frame that needs it. A device reset
+	// invalidates the old buffer.
+	emitterRenderDataBuffer = nullptr;
+	renderDataCapacity = 0;
+	emitterRenderDataScratch.clear();
+	// Frustum culling is disabled again (2026-10-18, docs/design/culling-indirect.md
+	// section 20.16): the engine / CS already culls off screen particles, so this pass
+	// bought nothing and its profiler interaction is unexplained. Restore as a block.
 //	try {
 //		CreateCullingResources();
 //	} catch (const std::exception& e) {
@@ -1199,6 +4743,61 @@ void GPUParticles::SetupResources()
 
 	emitterCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<EmitterData>(), "GPUParticles::EmitterCB");
 	perFrameCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<PerFrameData>(), "GPUParticles::PerFrameCB");
+
+	// The fixed world anchor probe (see ShadowAnchorDiagnostics). Three resources
+	// and a constant buffer:
+	//
+	//   anchorProbeBuffer   the payload the probe's pixel shader writes through a
+	//                       UAV; DEFAULT usage, because the GPU writes it and a
+	//                       DEFAULT buffer is the one that can be copied OUT of
+	//   anchorProbeStaging  the mirror the numbers are read back through
+	//   anchorProbeTarget   the one pixel render target the probe draws into
+	//   anchorProbeCB       the captured anchor
+	//
+	// None of them is created per frame: a frame never allocates a resource
+	// (the note in Reset()).
+	{
+		D3D11_BUFFER_DESC anchorDesc{};
+		anchorDesc.Usage = D3D11_USAGE_DEFAULT;
+		anchorDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+		anchorDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+		anchorDesc.StructureByteStride = sizeof(float4);
+		anchorDesc.ByteWidth = static_cast<UINT>(sizeof(float4) * kAnchorProbeWords);
+		anchorProbeBuffer = eastl::make_unique<Buffer>(anchorDesc, nullptr, "GPUParticles::AnchorProbe");
+
+		D3D11_UNORDERED_ACCESS_VIEW_DESC anchorUavDesc{};
+		anchorUavDesc.Format = DXGI_FORMAT_UNKNOWN;
+		anchorUavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+		anchorUavDesc.Buffer.FirstElement = 0;
+		anchorUavDesc.Buffer.NumElements = kAnchorProbeWords;
+		anchorUavDesc.Buffer.Flags = 0;
+		anchorProbeBuffer->CreateUAV(anchorUavDesc);
+
+		D3D11_BUFFER_DESC anchorStagingDesc{};
+		anchorStagingDesc.Usage = D3D11_USAGE_STAGING;
+		anchorStagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		anchorStagingDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+		anchorStagingDesc.StructureByteStride = sizeof(float4);
+		anchorStagingDesc.ByteWidth = anchorDesc.ByteWidth;
+		anchorProbeStaging = eastl::make_unique<Buffer>(anchorStagingDesc, nullptr, "GPUParticles::AnchorProbeStaging");
+
+		D3D11_TEXTURE2D_DESC anchorTargetDesc{};
+		anchorTargetDesc.Width = 1;
+		anchorTargetDesc.Height = 1;
+		anchorTargetDesc.MipLevels = 1;
+		anchorTargetDesc.ArraySize = 1;
+		anchorTargetDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		anchorTargetDesc.SampleDesc.Count = 1;
+		anchorTargetDesc.Usage = D3D11_USAGE_DEFAULT;
+		anchorTargetDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+		anchorProbeTarget = eastl::make_unique<Texture2D>(anchorTargetDesc, "GPUParticles::AnchorProbeTarget");
+		D3D11_RENDER_TARGET_VIEW_DESC anchorRtvDesc{};
+		anchorRtvDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		anchorRtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+		anchorProbeTarget->CreateRTV(anchorRtvDesc);
+
+		anchorProbeCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<float4>(), "GPUParticles::AnchorProbeCB");
+	}
 
 	// Additive blending is order independent, which is what lets this first version
 	// skip sorting the particles back to front. Alpha blending would need a GPU
@@ -1214,12 +4813,39 @@ void GPUParticles::SetupResources()
 	blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
 	DX::ThrowIfFailed(globals::d3d::device->CreateBlendState(&blendDesc, additiveBlendState.put()));
 
-	// The premultiplied counterpart: ONE / INV_SRC_ALPHA, with the sprite premultiplied by
-	// RenderPS.hlsl. Also order independent, so it needs no particle sort either. Only the
-	// colour blend changes: the alpha blend terms stay as they are above, because this pass
-	// has no business perturbing the alpha the rest of the frame accumulates.
+	// The alpha counterpart: ONE / INV_SRC_ALPHA, with the sprite premultiplied by
+	// RenderPS.hlsl. It blends with the sprite's alpha, so it needs the particles back to
+	// front - which the depth sort provides. Only the colour blend changes: the alpha
+	// blend terms stay as they are above, because this pass has no business perturbing
+	// the alpha the rest of the frame accumulates.
+	//
+	// BOTH alpha modes use this one. For a straight alpha sprite it is the same composite
+	// as SRC_ALPHA / INV_SRC_ALPHA: the shader multiplies the colour with the sprite's own
+	// alpha, and the blend adds that product while fading the background by the same alpha.
+	// It is also the only pairing in which the shader can know how a fade has to be applied:
+	// the premultiplied variant and this blend state are bound together, so the two can never
+	// disagree about it (docs/issues/blending-modes.md).
 	blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
 	DX::ThrowIfFailed(globals::d3d::device->CreateBlendState(&blendDesc, premultipliedBlendState.put()));
+
+
+
+	// The sprite sampler RenderPS.hlsl reads at s1: MIN_MAG_MIP_LINEAR with clamped
+	// addressing. The shader cannot carry the state itself, so it is built here with
+	// the rest of the device state and bound by Draw() for the particle pass
+	// (docs/issues/texture-array.md).
+	//
+	// The description itself is NOT written out here: the same sampler reads the
+	// variance shadow map, whose two cascades live in two mip levels, and the
+	// production reads them with SampleLevel(.., 1u - cascadeIndex). The state
+	// therefore has to be able to address every mip, which is a property of the
+	// description and not of this call site - so the description lives in one
+	// place, and the offline regression probe builds the very same state from it
+	// (tools/gpuparticles-regression/shadow_sampler_probe.cpp,
+	// docs/issues/shadow-sampling.md).
+	D3D11_SAMPLER_DESC samplerDesc = Util::MakeLinearClampSamplerDesc();
+	DX::ThrowIfFailed(globals::d3d::device->CreateSamplerState(&samplerDesc, linearClampSampler.put()));
+	Util::SetResourceName(linearClampSampler.get(), "GPUParticles::LinearClampSampler");
 
 	// The depth states the occlusion pass binds are device state like the two blend states
 	// above, so they belong here as well. Building them is idempotent and records which
@@ -1228,9 +4854,16 @@ void GPUParticles::SetupResources()
 	EnsureDepthStates();
 
 	// On startup this runs before DataLoaded has parsed the emitters and does
-	// nothing. After a device reset the emitters are already known, so the
-	// texture is recreated here.
-	LoadEmitterTexture();
+	// nothing. After a device reset the emitters are already known, but the SRVs and
+	// point cloud buffers belonged to the previous device, so both caches are rebuilt
+	// here without re-reading the INIs (which would also reset every emitter's runtime
+	// emission state for no reason).
+	if (!emitters.empty()) {
+		ClearEmitterTextures();
+		ClearPointClouds();
+		LoadEmitterTextures();
+		LoadPointClouds();
+	}
 	logger::info("[GPU Particles] SetupResources done");
 }
 
@@ -1258,20 +4891,33 @@ void GPUParticles::ClearShaderCache()
 	// from paying for five HLSL compiles inline.
 	renderVS = nullptr;
 	renderVSCulled = nullptr;
+	renderVSSorted = nullptr;
 	renderPS = nullptr;
 	renderPSPremultiplied = nullptr;
+	renderPSProbe = nullptr;
+	renderPSPremultipliedProbe = nullptr;
 	simulateCS = nullptr;
 	emitCS = nullptr;
 	cullCS = nullptr;
+	sortBuildCS = nullptr;
+	sortHistogramCS = nullptr;
+	sortScanCS = nullptr;
+	sortScatterCS = nullptr;
+	anchorProbeVS = nullptr;
+	anchorProbePS = nullptr;
 }
 
 void GPUParticles::DataLoaded()
 {
-	LoadEmitters();
+	LoadEmitters(true);
 }
 
 void GPUParticles::CreateParticleBuffer()
 {
+	// The probe readings describe slots of the buffer that is about to be replaced, so
+	// they go with it (docs/issues/performance.md).
+	InvalidateParticleProbes();
+
 	// Read once per recreation so the buffers and their views agree on the size, and
 	// so a settings or emitter change cannot leave them out of step part way through
 	// the function.
@@ -1290,6 +4936,7 @@ void GPUParticles::CreateParticleBuffer()
 		deadCountStagingCapacity = 0;
 		particleProbeStaging = nullptr;
 		bufferCapacity = 0;
+		bufferEmitterCount = 0;
 		return;
 	}
 
@@ -1419,9 +5066,325 @@ void GPUParticles::CreateParticleBuffer()
 	probeStagingDesc.ByteWidth = static_cast<UINT>(sizeof(ParticleData) * kProbeSlots);
 	particleProbeStaging = eastl::make_unique<Buffer>(probeStagingDesc, nullptr, "GPUParticles::ParticleProbeStaging");
 
-	// Only record the size once the buffers and their views exist, so a failed creation
-	// leaves the previous size in place and Draw() retries the rebuild on the next frame.
+	// Clip probe (see kClipProbeWords). Two independent byte address buffers: the payload RenderPS.hlsl
+	// publishes with one 128 bit atomic exchange per fragment, and the flag that says a fragment ran at
+	// all. They are separate resources on purpose - Buffer owns a single UAV per object, so two views
+	// over one resource would overwrite each other. Buffer does NOT create its views on construction,
+	// and leaving that out fails silently: the buffer exists, its resource pointer is non-null, and
+	// only the view stays null.
+	{
+		D3D11_BUFFER_DESC clipProbeDesc{};
+		clipProbeDesc.Usage = D3D11_USAGE_DEFAULT;
+		clipProbeDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+		clipProbeDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+		clipProbeDesc.StructureByteStride = sizeof(uint32_t);
+		clipProbeDesc.ByteWidth = static_cast<UINT>(sizeof(uint32_t) * kClipProbeWords);
+		clipProbeBuffer = eastl::make_unique<Buffer>(clipProbeDesc, nullptr, "GPUParticles::ClipProbe");
+
+		D3D11_UNORDERED_ACCESS_VIEW_DESC clipProbeUavDesc{};
+		clipProbeUavDesc.Format = DXGI_FORMAT_UNKNOWN;
+		clipProbeUavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+		clipProbeUavDesc.Buffer.FirstElement = 0;
+		clipProbeUavDesc.Buffer.NumElements = kClipProbeWords;
+		clipProbeUavDesc.Buffer.Flags = 0;
+		clipProbeBuffer->CreateUAV(clipProbeUavDesc);
+
+		D3D11_BUFFER_DESC clipProbeFlagDesc = clipProbeDesc;
+		clipProbeFlagDesc.ByteWidth = static_cast<UINT>(sizeof(uint32_t) * kClipProbeFlagWords);
+		clipProbeFlagBuffer = eastl::make_unique<Buffer>(clipProbeFlagDesc, nullptr, "GPUParticles::ClipProbeFlag");
+		clipProbeUavDesc.Buffer.NumElements = kClipProbeFlagWords;
+		clipProbeFlagBuffer->CreateUAV(clipProbeUavDesc);
+
+		D3D11_BUFFER_DESC clipProbeStagingDesc{};
+		clipProbeStagingDesc.Usage = D3D11_USAGE_STAGING;
+		clipProbeStagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		clipProbeStagingDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+		clipProbeStagingDesc.StructureByteStride = sizeof(uint32_t);
+		clipProbeStagingDesc.ByteWidth = clipProbeDesc.ByteWidth;
+		clipProbeStaging = eastl::make_unique<Buffer>(clipProbeStagingDesc, nullptr, "GPUParticles::ClipProbeStaging");
+
+		clipProbeStagingDesc.ByteWidth = clipProbeFlagDesc.ByteWidth;
+		clipProbeFlagStaging = eastl::make_unique<Buffer>(clipProbeStagingDesc, nullptr, "GPUParticles::ClipProbeFlagStaging");
+	}
+
+	// Only record the sizes once the buffers and their views exist, so a failed creation
+	// leaves the previous sizes in place and Draw() retries the rebuild on the next frame.
 	bufferCapacity = totalSlots;
+	// The freelist head buffer has one entry per emitter, so its size is tracked
+	// separately from the slot count: an emitter added without the total changing still
+	// needs a head of its own.
+	bufferEmitterCount = emitterCount;
+}
+
+void GPUParticles::CreateSortResources()
+{
+	// The sort runs on one render group at a time, so its buffers have to be as
+	// large as the biggest group - not as large as the pool. A group holds the
+	// particles of the emitters that share its draw, and with the cross emitter
+	// shared list that is the sum of their quotas.
+	// That size can be much larger than the biggest single emitter's quota:
+	// every emitter that shares a blend mode and a depth state ends up in the
+	// same group, so the lists grow with the number of emitters in it.
+	uint32_t maxEntries = 0;
+	for (const auto& group : renderGroups)
+		maxEntries = std::max(maxEntries, group.totalEntries);
+
+	if (maxEntries == 0) {
+		sortSlotBuffer = nullptr;
+		sortKeyBuffer = nullptr;
+		sortSortedSlotBuffer = nullptr;
+		sortBinBuffer = nullptr;
+		sortRankBuffer = nullptr;
+		sortCapacity = 0;
+		return;
+	}
+
+	// The three list buffers: the slots, their distance keys, and the sorted list.
+	// All three are uint arrays of the group's length.
+	D3D11_BUFFER_DESC listDesc{};
+	listDesc.Usage = D3D11_USAGE_DEFAULT;
+	listDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+	listDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+	listDesc.StructureByteStride = sizeof(uint32_t);
+	listDesc.ByteWidth = static_cast<UINT>(sizeof(uint32_t) * maxEntries);
+
+	// The buffers are built into locals and only handed over at the very end.
+	// A creation that fails halfway through (the views are the part that can
+	// fail) would otherwise leave the members in a half built state, and the
+	// next frame would use a buffer whose views are missing - which looks like
+	// a sort that produced no order at all. This way a failure leaves the
+	// previous buffers alone, and SortResourcesUsable() is what keeps a
+	// previous buffer that is too small from being used.
+	auto slots = eastl::make_unique<Buffer>(listDesc, nullptr, "GPUParticles::SortSlots");
+	auto keys = eastl::make_unique<Buffer>(listDesc, nullptr, "GPUParticles::SortKeys");
+	auto sorted = eastl::make_unique<Buffer>(listDesc, nullptr, "GPUParticles::SortSortedSlots");
+
+	// Every one of them is written by one pass and read by another, so each needs a
+	// shader resource view and an unordered access view. They are never bound in both
+	// roles at the same time: the build pass writes the first two while the particle
+	// buffer is the only thing read, and the scatter pass reads them while it writes
+	// the third.
+	D3D11_SHADER_RESOURCE_VIEW_DESC listSrvDesc{};
+	listSrvDesc.Format = DXGI_FORMAT_UNKNOWN;
+	listSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+	listSrvDesc.Buffer.FirstElement = 0;
+	listSrvDesc.Buffer.NumElements = maxEntries;
+
+	D3D11_UNORDERED_ACCESS_VIEW_DESC listUavDesc{};
+	listUavDesc.Format = DXGI_FORMAT_UNKNOWN;
+	listUavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+	listUavDesc.Buffer.FirstElement = 0;
+	listUavDesc.Buffer.NumElements = maxEntries;
+	listUavDesc.Buffer.Flags = 0;
+
+	for (auto* buffer : { slots.get(), keys.get(), sorted.get() }) {
+		buffer->CreateSRV(listSrvDesc);
+		buffer->CreateUAV(listUavDesc);
+	}
+
+	// The two bin sized buffers: the histogram (rewritten in place into the base
+	// offsets by the scan pass) and the per bin counters of the scatter pass. They are
+	// fixed size, because the number of bins is a property of the sort and not of the
+	// content: 32768 entries is 128 KB each.
+	D3D11_BUFFER_DESC binDesc{};
+	binDesc.Usage = D3D11_USAGE_DEFAULT;
+	binDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+	binDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+	binDesc.StructureByteStride = sizeof(uint32_t);
+	binDesc.ByteWidth = static_cast<UINT>(sizeof(uint32_t) * kSortBinCount);
+
+	auto bins = eastl::make_unique<Buffer>(binDesc, nullptr, "GPUParticles::SortBins");
+	auto ranks = eastl::make_unique<Buffer>(binDesc, nullptr, "GPUParticles::SortRank");
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC binSrvDesc{};
+	binSrvDesc.Format = DXGI_FORMAT_UNKNOWN;
+	binSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+	binSrvDesc.Buffer.FirstElement = 0;
+	binSrvDesc.Buffer.NumElements = kSortBinCount;
+
+	D3D11_UNORDERED_ACCESS_VIEW_DESC binUavDesc{};
+	binUavDesc.Format = DXGI_FORMAT_UNKNOWN;
+	binUavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+	binUavDesc.Buffer.FirstElement = 0;
+	binUavDesc.Buffer.NumElements = kSortBinCount;
+	binUavDesc.Buffer.Flags = 0;
+
+	bins->CreateSRV(binSrvDesc);
+	bins->CreateUAV(binUavDesc);
+	ranks->CreateUAV(binUavDesc);
+
+	// Everything is there: the members change now.
+	sortSlotBuffer = std::move(slots);
+	sortKeyBuffer = std::move(keys);
+	sortSortedSlotBuffer = std::move(sorted);
+	sortBinBuffer = std::move(bins);
+	sortRankBuffer = std::move(ranks);
+	sortCapacity = maxEntries;
+}
+
+/**
+ * @brief Whether the sort buffers can serve this frame's groups.
+ * @details The sort passes need more than the buffers themselves: the build
+ * pass writes the slot and key lists and reads them back as shader resources,
+ * the scatter writes the sorted list and the vertex shader reads it, and the
+ * histogram and the scatter write the bin and rank buffers. A buffer whose
+ * view is missing makes the pass write nothing, so the views are part of the
+ * check.
+ *
+ * The capacity is part of it too: the lists are sized by the biggest group,
+ * and a group that outgrew the buffer would have the vertex shader read past
+ * the end of the list. A rebuild that failed leaves the previous (smaller)
+ * buffers in place, so the capacity has to be asked for explicitly instead of
+ * being inferred from the buffers being there.
+ *
+ * @param a_maxEntries The biggest group of this frame, in entries.
+ * @return True when the sort can run. False means the emitters fall back to
+ *         additive drawing.
+ */
+bool GPUParticles::SortResourcesUsable(uint32_t a_maxEntries) const
+{
+	// No group, no sort, no fallback either: there is nothing to sort.
+	if (a_maxEntries == 0)
+		return true;
+
+	// The lists have to be at least as long as the biggest group.
+	if (sortCapacity < a_maxEntries)
+		return false;
+
+	if (!sortSlotBuffer || !sortKeyBuffer || !sortSortedSlotBuffer || !sortBinBuffer || !sortRankBuffer)
+		return false;
+
+	if (!sortSlotBuffer->srv || !sortSlotBuffer->uav)
+		return false;
+	if (!sortKeyBuffer->srv || !sortKeyBuffer->uav)
+		return false;
+	if (!sortSortedSlotBuffer->srv || !sortSortedSlotBuffer->uav)
+		return false;
+	if (!sortBinBuffer->srv || !sortBinBuffer->uav)
+		return false;
+	if (!sortRankBuffer->uav)
+		return false;
+
+	return true;
+}
+
+/**
+ * @brief Sorts the particles of one render group back to front.
+ * @details The group is sorted as ONE list: the emitters share the histogram and the
+ * per bin counters, so their particles interleave by depth instead of one emitter's
+ * whole block being drawn over the other's (docs/design/depth-sorting.md).
+ *
+ * The group wide histogram and the group wide per bin counters are what make
+ * the sharing work: they are cleared once per group, and the group's emitters
+ * all land in them, so the scan produces one list for the whole group.
+ *
+ * The list lives in the shared sort buffers, so one group is sorted and drawn before
+ * the next one is sorted: the draw reads the list the passes just produced.
+ */
+void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
+{
+	auto context = globals::d3d::context;
+	if (!context || a_group.totalEntries == 0)
+		return;
+
+	// The compute stage's bindings are not covered by the post FX backup, and D3D11
+	// refuses to have one buffer bound as an unordered access view while another pass
+	// reads it through a shader resource view - the runtime silently drops the
+	// conflicting view. Every pass therefore starts from a clean slate: the particle
+	// buffer is still bound as a UAV from the simulation, the sort buffers are a UAV
+	// in one pass and a read in the next, and none of that may overlap.
+	const auto clearComputeState = [context]() {
+		ID3D11UnorderedAccessView* nullViews[] = { nullptr, nullptr, nullptr, nullptr };
+		context->CSSetUnorderedAccessViews(0, 4, nullViews, nullptr);
+		ID3D11ShaderResourceView* nullReadViews[] = { nullptr, nullptr, nullptr, nullptr };
+		context->CSSetShaderResources(0, 4, nullReadViews);
+		ID3D11Buffer* nullConstantBuffers[] = { nullptr, nullptr };
+		context->CSSetConstantBuffers(0, 2, nullConstantBuffers);
+		context->CSSetShader(nullptr, nullptr, 0);
+	};
+
+	// The histogram and the per bin counters belong to the whole group, so they are
+	// cleared once here rather than once per emitter: the bins of the previous frame
+	// would otherwise still be in them, and the group's emitters have to land in ONE
+	// histogram for the scan to produce one list for the group.
+	{
+		clearComputeState();
+		const UINT zero[4] = { 0u, 0u, 0u, 0u };
+		context->ClearUnorderedAccessViewUint(sortBinBuffer->uav.get(), zero);
+		context->ClearUnorderedAccessViewUint(sortRankBuffer->uav.get(), zero);
+	}
+
+	// Passes 1 and 2, once per emitter of the group. The emitter block has to be the
+	// one being sorted: the build pass reads the slot range and the quota out of it,
+	// and the camera position comes from the per frame block, which the draw loop has
+	// already published.
+	for (uint32_t emitterIndex : a_group.emitters) {
+		const auto& definition = emitters[emitterIndex];
+		emitterCB->Update(BuildEmitterData(definition, definition.previousWorldPosition, emitterIndex, definition.slotBase, 0));
+
+		const uint32_t groups = (definition.quota + kSortThreadGroupSize - 1) / kSortThreadGroupSize;
+
+		// Pass 1: the slot list and the distance key of every entry. The entries go
+		// into the group's list at this emitter's own offset inside it.
+		{
+			clearComputeState();
+			ID3D11UnorderedAccessView* views[] = { sortSlotBuffer->uav.get(), sortKeyBuffer->uav.get() };
+			context->CSSetUnorderedAccessViews(0, 2, views, nullptr);
+			ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get() };
+			context->CSSetShaderResources(0, 1, particleViews);
+			ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+			context->CSSetConstantBuffers(0, 2, constantBuffers);
+			context->CSSetShader(sortBuildCS.get(), nullptr, 0);
+			context->Dispatch(groups, 1, 1);
+		}
+
+		// Pass 2: how many entries fall into each distance bin.
+		{
+			clearComputeState();
+			ID3D11UnorderedAccessView* views[] = { sortBinBuffer->uav.get() };
+			context->CSSetUnorderedAccessViews(0, 1, views, nullptr);
+			ID3D11ShaderResourceView* keyViews[] = { sortKeyBuffer->srv.get() };
+			context->CSSetShaderResources(0, 1, keyViews);
+			ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+			context->CSSetConstantBuffers(0, 2, constantBuffers);
+			context->CSSetShader(sortHistogramCS.get(), nullptr, 0);
+			context->Dispatch(groups, 1, 1);
+		}
+	}
+
+	// Pass 3: the base offset of every bin. One workgroup, so it is dispatched once -
+	// and once is enough, because the histogram it reads is the group's.
+	{
+		clearComputeState();
+		ID3D11UnorderedAccessView* views[] = { sortBinBuffer->uav.get() };
+		context->CSSetUnorderedAccessViews(0, 1, views, nullptr);
+		context->CSSetShader(sortScanCS.get(), nullptr, 0);
+		context->Dispatch(1, 1, 1);
+	}
+
+	// Pass 4: the sorted list itself, once per emitter of the group. The counters
+	// were cleared above, before the group's first emitter ran.
+	for (uint32_t emitterIndex : a_group.emitters) {
+		const auto& definition = emitters[emitterIndex];
+		emitterCB->Update(BuildEmitterData(definition, definition.previousWorldPosition, emitterIndex, definition.slotBase, 0));
+
+		const uint32_t groups = (definition.quota + kSortThreadGroupSize - 1) / kSortThreadGroupSize;
+
+		clearComputeState();
+		ID3D11UnorderedAccessView* views[] = { sortRankBuffer->uav.get(), sortSortedSlotBuffer->uav.get() };
+		context->CSSetUnorderedAccessViews(0, 2, views, nullptr);
+		ID3D11ShaderResourceView* readViews[] = { sortKeyBuffer->srv.get(), sortSlotBuffer->srv.get(), sortBinBuffer->srv.get() };
+		context->CSSetShaderResources(0, 3, readViews);
+		ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+		context->CSSetConstantBuffers(0, 2, constantBuffers);
+		context->CSSetShader(sortScatterCS.get(), nullptr, 0);
+		context->Dispatch(groups, 1, 1);
+	}
+
+	// The sorted list is read by the vertex shader right after this returns, so the
+	// passes have to let go of it: a buffer cannot stay bound as an unordered access
+	// view while the vertex shader reads it.
+	clearComputeState();
 }
 
 void GPUParticles::CreateCullingResources()
@@ -1518,6 +5481,9 @@ void GPUParticles::CreateCullingResources()
 void GPUParticles::CreateShaders()
 {
 	try {
+	// Culling is disabled (docs/design/culling-indirect.md section 20.16): the engine / CS
+	// already removes off screen particles, so neither the extra VS variant nor CullCS.hlsl
+	// is compiled. Both lines below are kept so the pass can be restored as a block.
 //	// RenderVS.hlsl is compiled twice: once for the fallback path that draws every
 //	// slot, and once with the compacted list indirection that CullCS.hlsl feeds.
 //	// Both variants stay in one file so the billboard maths cannot drift apart.
@@ -1525,39 +5491,302 @@ void GPUParticles::CreateShaders()
 
 	renderVS.attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderVS.hlsl", {}, "vs_5_0")));
 //	renderVSCulled.attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderVS.hlsl", culledDefines, "vs_5_0")));
-	renderPS.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderPS.hlsl", {}, "ps_5_0")));
+	// The depth sorted variant: same file, one more define, so the billboard maths is
+	// literally the same code that draws the unsorted list (docs/design/depth-sorting.md).
+	const std::vector<std::pair<const char*, const char*>> sortedDefines{ { "GPUPARTICLES_SORTED_LIST", "1" } };
+	renderVSSorted.attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderVS.hlsl", sortedDefines, "vs_5_0")));
+
+	// The scene lighting. The SSGI feature, the volumetric shadow feature and the
+	// skylighting feature each contribute one term, and each is compiled in only when
+	// its feature is loaded: the shader then HAS the term, and the resources behind it
+	// are bound by Draw(). A feature that is not loaded leaves its term out and the
+	// rest of the lighting is unaffected (docs/design/particle-lighting.md).
+	//
+	// The skylighting term is the sky's visibility at the particle's own position, and
+	// it needs the probe grid to be there: without the grid the shader would sample an
+	// empty texture, read a zero SH out of it and take the sky's visibility to be zero
+	// - which would put the ambient out rather than leave it alone. The feature's
+	// resources are set up before this one (the feature list has the skylighting
+	// feature first), so the grid is there by the time the shaders are compiled.
+	//
+	// The features are loaded before the resources are set up, so their state is final
+	// by the time the shaders are compiled.
+	std::vector<std::pair<const char*, const char*>> lightingDefines;
+	if (globals::features::screenSpaceGI.loaded)
+		lightingDefines.push_back({ "SSGI", nullptr });
+	if (globals::features::volumetricShadows.loaded)
+		lightingDefines.push_back({ "VOLUMETRIC_SHADOWS", nullptr });
+	if (globals::features::skylighting.loaded && globals::features::skylighting.texProbeArray)
+		lightingDefines.push_back({ "SKYLIGHTING", nullptr });
+
+	renderPS.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderPS.hlsl", lightingDefines, "ps_5_0")));
 	// The same file compiled with the premultiplied sprite output enabled. One file for
 	// both, like the two RenderVS variants above, so the sprite maths cannot drift apart
 	// (docs/particle-emission-pool.md section 14).
-	const std::vector<std::pair<const char*, const char*>> premultipliedDefines{ { "GPUPARTICLES_PREMULTIPLIED", "1" } };
+	std::vector<std::pair<const char*, const char*>> premultipliedDefines = lightingDefines;
+	premultipliedDefines.push_back({ "GPUPARTICLES_PREMULTIPLIED", "1" });
 	renderPSPremultiplied.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderPS.hlsl", premultipliedDefines, "ps_5_0")));
+	// The clip probe variants: the same file with the probe's UAV writes compiled in. A pixel
+	// shader that writes to a UAV costs the whole pass its early-Z rejection, so the probe
+	// lives in a variant of its own and is only bound on the frames somebody asked for it
+	// (docs/issues/performance.md).
+	std::vector<std::pair<const char*, const char*>> probeDefines = lightingDefines;
+	probeDefines.push_back({ "GPUPARTICLES_CLIP_PROBE", "1" });
+	renderPSProbe.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderPS.hlsl", probeDefines, "ps_5_0")));
+	std::vector<std::pair<const char*, const char*>> premultipliedProbeDefines = lightingDefines;
+	premultipliedProbeDefines.push_back({ "GPUPARTICLES_PREMULTIPLIED", "1" });
+	premultipliedProbeDefines.push_back({ "GPUPARTICLES_CLIP_PROBE", "1" });
+	renderPSPremultipliedProbe.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderPS.hlsl", premultipliedProbeDefines, "ps_5_0")));
 	simulateCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SimulateCS.hlsl", {}, "cs_5_0")));
 	emitCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\EmitCS.hlsl", {}, "cs_5_0")));
 //	cullCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\CullCS.hlsl", {}, "cs_5_0")));
+	// The four sort passes (docs/design/depth-sorting.md): build the list and the keys,
+	// count the bins, turn the counts into offsets, scatter the list into order.
+	sortBuildCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SortBuildCS.hlsl", {}, "cs_5_0")));
+	sortHistogramCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SortHistogramCS.hlsl", {}, "cs_5_0")));
+	sortScanCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SortScanCS.hlsl", {}, "cs_5_0")));
+	sortScatterCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SortScatterCS.hlsl", {}, "cs_5_0")));
+
+	// The fixed world anchor probe. ONE file, TWO stages: the pixel stage reads the
+	// directional shadow light data at t98, which a vertex shader cannot address,
+	// so the stage define (VSHADER / PSHADER, added by Util::CompileShader) picks
+	// the half of the file that is compiled.
+	//
+	// The probe is a DIAGNOSTIC: losing it costs the fixed world anchor readout and
+	// nothing else, so a failure is a warning rather than a failure of the feature.
+	anchorProbeVS.attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\ShadowAnchorProbe.hlsl", {}, "vs_5_0")));
+	anchorProbePS.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\ShadowAnchorProbe.hlsl", {}, "ps_5_0")));
+	if (!anchorProbeVS || !anchorProbePS)
+		logger::warn("[GPU Particles] The fixed world anchor probe failed to compile; the anchor readout will not have numbers");
 
 	if (!renderVS || !renderPS || !simulateCS || !emitCS)
 		logger::error("[GPU Particles] One or more shaders failed to compile, the feature will not draw");
 	// Optional variant: losing only this one costs the premultiplied emitters their blend
 	// mode (Draw() falls back to additive for them), so it is a warning, not a failure.
 	if (!renderPSPremultiplied)
-		logger::warn("[GPU Particles] RenderPS premultiplied variant failed to compile; emitters asking for BlendMode = Premultiplied will draw additively");
-//	// Only the culling pass is lost here, so the draw simply falls back to the full
-//	// slot range instead of dropping the whole feature.
+		logger::warn("[GPU Particles] RenderPS premultiplied variant failed to compile; emitters asking for BlendMode = Alpha or Premultiplied will draw additively");
+	// The clip probe is a diagnostic: losing it costs the GPU position readout and nothing
+	// else, so it is a warning rather than a failure.
+	if (!renderPSProbe || !renderPSPremultipliedProbe)
+		logger::warn("[GPU Particles] RenderPS clip probe variants failed to compile; the GPU position readout is unavailable");
+	// The sort is optional in the same way: without it the alpha and premultiplied
+	// emitters draw additively, which is wrong but stable. The additive ones are
+	// unaffected either way, so a missing sort never costs the whole feature.
+	if (!renderVSSorted || !sortBuildCS || !sortHistogramCS || !sortScanCS || !sortScatterCS)
+		logger::warn("[GPU Particles] The depth sort shaders failed to compile; emitters asking for BlendMode = Alpha or Premultiplied will draw additively");
+	// Only the culling pass is lost here, so the draw simply falls back to the full
+	// slot range instead of dropping the whole feature.
 //	if (!renderVSCulled || !cullCS)
 //		logger::warn("[GPU Particles] Culling shaders failed to compile, drawing every slot instead");
 	} catch (const std::exception& e) {
 		logger::error("[GPU Particles] Shader compilation threw ({}); the feature will not draw", e.what());
 		renderVS = nullptr;
 		renderVSCulled = nullptr;
+		renderVSSorted = nullptr;
 		renderPS = nullptr;
+		renderPSPremultiplied = nullptr;
+		renderPSProbe = nullptr;
+		renderPSPremultipliedProbe = nullptr;
 		simulateCS = nullptr;
 		emitCS = nullptr;
 		cullCS = nullptr;
+		sortBuildCS = nullptr;
+		sortHistogramCS = nullptr;
+		sortScanCS = nullptr;
+		sortScatterCS = nullptr;
+		anchorProbeVS = nullptr;
+		anchorProbePS = nullptr;
+	}
+}
+
+namespace
+{
+	/**
+	 * @brief The engine's post processing entry point, hooked from here when
+	 *        this feature owns the call site.
+	 * @details The particle draw runs first and the engine's own function
+	 *          afterwards, so the particles are in the colour buffer before the
+	 *          upscale and before the tone mapping.
+	 */
+	struct Main_PostProcessing
+	{
+		static void thunk(RE::ImageSpaceManager* a_this, uint32_t a3, RE::RENDER_TARGET a_target, void* a4, bool a5)
+		{
+			globals::features::gpuParticles.DrawForPostProcess(a_target);
+			func(a_this, a3, a_target, a4, a5);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+}
+
+void GPUParticles::PostPostLoad()
+{
+	// The engine's post processing entry point is a single call instruction, and
+	// two features patching the same call instruction means one of them silently
+	// stops running. The ownership is therefore explicit:
+	//
+	//   * the upscaling feature is loaded -> it owns the call site and calls
+	//     into this feature (Features/Upscaling.cpp);
+	//   * the upscaling feature is not loaded but the HDR display feature is ->
+	//     the HDR display feature owns the call site and calls into this
+	//     feature (Features/HDRDisplay.cpp);
+	//   * neither of them is loaded -> this feature owns the call site and
+	//     installs the hook below.
+	//
+	// All three end up at the same point in the frame, so the particles are
+	// drawn after the scene's ambient occlusion and its fog in every
+	// configuration.
+	if (globals::features::upscaling.loaded || globals::features::hdrDisplay.loaded) {
+		logger::info("[GPU Particles] The post processing draw runs through the {} feature's hook",
+			globals::features::upscaling.loaded ? "upscaling" : "HDR display");
+		return;
+	}
+
+	logger::info("[GPU Particles] Installing the post processing draw hook");
+	stl::write_thunk_call<Main_PostProcessing>(REL::RelocationID(100430, 107148).address() + REL::Relocate(0x1F0, 0x1E7));
+}
+
+void GPUParticles::OnDeferredPassEnded()
+{
+	// The viewport the scene was rasterised with. The post processing pass runs
+	// with the viewport of whatever the engine did last - the volumetric
+	// lighting pass runs at half resolution - and a viewport that does not
+	// match the one the scene was drawn with maps NDC differently, which shifts
+	// every particle by that difference. The scene's own viewport is therefore
+	// captured here, where the scene was drawn.
+	auto context = globals::d3d::context;
+	if (!context)
+		return;
+
+	UINT viewportCount = 1;
+	D3D11_VIEWPORT viewport{};
+	context->RSGetViewports(&viewportCount, &viewport);
+	if (viewportCount == 0) {
+		drawGate.CaptureViewport(GPUParticlesUtil::SceneViewport{}, globals::state ? globals::state->frameCount : 0);
+		return;
+	}
+
+	GPUParticlesUtil::SceneViewport sceneViewport{};
+	sceneViewport.x = viewport.TopLeftX;
+	sceneViewport.y = viewport.TopLeftY;
+	sceneViewport.width = viewport.Width;
+	sceneViewport.height = viewport.Height;
+	sceneViewport.minDepth = viewport.MinDepth;
+	sceneViewport.maxDepth = viewport.MaxDepth;
+	drawGate.CaptureViewport(sceneViewport, globals::state ? globals::state->frameCount : 0);
+}
+
+void GPUParticles::DrawForPostProcess(RE::RENDER_TARGET a_target)
+{
+	if (!loaded || !settings.Enabled)
+		return;
+
+	auto state = globals::state;
+	if (!state)
+		return;
+
+	auto renderer = globals::game::renderer;
+	if (!renderer)
+		return;
+
+	// The draw goes into the MAIN render target, because that is the texture the
+	// upscale and the post processing chain read: Upscaling::Upscale() reads
+	// main.texture, and it runs right after this call.
+	//
+	// The engine's own argument - the target the post processing entry point was
+	// given - is not consumed by this draw: the particles go into the MAIN render
+	// target, and the local input contract (the upscale reads main.texture)
+	// therefore does not require the two to be the same render target view.
+	// Demanding that equality was not a requirement of anything this code depends
+	// on: if the two differ, the old gate rejected the draw, and because the
+	// rejection happened before Draw(), it also prevented the first pool rebuild.
+	//
+	// What is checked here is the contract the draw itself depends on: the render
+	// target the draw binds has to exist and be usable. That is a property of the
+	// resource the draw reads, and it is the check that keeps a draw into a
+	// missing target from happening.
+	const auto& renderTargets = renderer->GetRuntimeData().renderTargets;
+	auto& main = renderTargets[RE::RENDER_TARGETS::kMAIN];
+	const bool mainReady = main.RTV != nullptr && main.texture != nullptr;
+	const bool targetChanged = lastPostProcessTarget != a_target || lastPostProcessTargetReady != mainReady;
+
+	GPUParticlesUtil::PostProcessDrawGate::Inputs inputs{};
+	inputs.frame = state->frameCount;
+	inputs.featureEnabled = settings.Enabled;
+	inputs.menuOpen = state->IsMainOrLoadingMenuOpen();
+	inputs.cameraPresent = RE::Main::WorldRootCamera() != nullptr;
+	inputs.targetReady = mainReady;
+
+	auto decision = drawGate.Evaluate(inputs);
+	if (decision == GPUParticlesUtil::PostProcessDrawGate::Decision::AlreadyDrawn) {
+		// A second call in the same frame. The particles are already on the
+		// screen, so this is a repeat and not a state change: it neither logs
+		// nor updates the recorded decision, which would otherwise oscillate
+		// between "drawn" and "already drawn" and log every frame.
+		return;
+	}
+
+	// The viewport has to fit into the target the draw goes into. A viewport
+	// that reaches past the target would put the sprites outside the render
+	// target, and the simulation would have produced a whole batch of particles
+	// that cannot be drawn. The check is therefore here, BEFORE the draw and
+	// therefore before the simulation, and not after it.
+	if (decision == GPUParticlesUtil::PostProcessDrawGate::Decision::Draw && main.texture) {
+		D3D11_TEXTURE2D_DESC targetDesc{};
+		main.texture->GetDesc(&targetDesc);
+		const auto& captured = drawGate.Viewport();
+		const bool fits = captured.x >= 0.0f && captured.y >= 0.0f &&
+		                   captured.x + captured.width <= static_cast<float>(targetDesc.Width) &&
+		                   captured.y + captured.height <= static_cast<float>(targetDesc.Height);
+		if (!fits)
+			decision = GPUParticlesUtil::PostProcessDrawGate::Decision::InvalidViewport;
+	}
+
+	const bool decisionChanged = decision != lastPostProcessDecision;
+	lastPostProcessDecision = decision;
+	lastPostProcessTarget = a_target;
+	lastPostProcessTargetReady = mainReady;
+	if (decision != GPUParticlesUtil::PostProcessDrawGate::Decision::Draw) {
+		// A frame that drew nothing has to say why, but only when the reason
+		// CHANGES: a log line every frame is a frame rate problem of its own,
+		// and the reason does not change from one frame to the next.
+		if (decisionChanged || targetChanged) {
+			logger::info("[GPU Particles] The post processing draw was skipped: {} (target={} mainReady={})",
+				GPUParticlesUtil::PostProcessDrawGate::DecisionName(decision),
+				static_cast<uint32_t>(a_target),
+				mainReady);
+		}
+		return;
+	}
+
+	// Marked before the draw, not after: the draw simulates the particles, and a
+	// half finished simulation must not be started a second time in the same
+	// frame. This records the ATTEMPT, not a success.
+	drawGate.MarkDrawAttempted(state->frameCount);
+	// The draw must not take the game down with it: this runs inside the
+	// engine's post processing call, and an exception that escapes here would
+	// unwind through the engine's own frame code.
+	try {
+		Draw();
+	} catch (const std::exception& e) {
+		logger::error("[GPU Particles] The post processing draw failed ({}); the frame continues without the particles", e.what());
+	} catch (...) {
+		logger::error("[GPU Particles] The post processing draw failed with an unknown error; the frame continues without the particles");
 	}
 }
 
 void GPUParticles::Draw()
 {
+	// The panel's visibility, resolved before anything else: DrawSettings runs only
+	// while these settings are on screen, so the flag it sets is the panel saying "I am
+	// being drawn". It is a one frame pulse, because the menu renders after the draw.
+	// The menu's own open state is checked live as well - a flag that is only ever set
+	// stays true after the panel closed, and the request flags it arms are sticky
+	// checkboxes (docs/issues/performance.md).
+	const bool menuOpen = globals::menu && globals::menu->IsEnabled;
+	const bool panelVisible = menuOpen && diagnosticsPanelVisible;
+	diagnosticsPanelVisible = false;
+
 	// Runs after the deferred composite (see Deferred::DeferredPasses), so the main
 	// render target already holds the shaded scene and the additive particles can be
 	// layered straight on top of it.
@@ -1577,19 +5806,23 @@ void GPUParticles::Draw()
 	// Reloading the emitters re-clamps every INI slot count against the new capacity,
 	// which is what lets raising it also un-truncate an emitter that asks for more
 	// particles.
-	if (bufferCapacity != ComputeTotalSlots()) {
+	if (bufferCapacity != ComputeTotalSlots() || bufferEmitterCount != static_cast<uint32_t>(emitters.size())) {
 		// Re-run the FCFS allocation first: it re-reads ParticleCapacity and hands every
 		// emitter a fresh quota, so the slot ranges the buffers are rebuilt from match the
 		// new capacity. Rebuilding against the stale quotas would write the freelist out
 		// of bounds when the capacity shrank (the buffers would already be sized to the
 		// smaller total) - the crash fixed in docs/particle-emission-pool.md section 12.5.
-		LoadEmitters();
+		// The assets stay loaded: a capacity change does not edit any DDS or CSV, and
+		// re-reading them on a slider drag would hitch for nothing.
+		LoadEmitters(false);
 		try {
 			CreateParticleBuffer();
 		} catch (const std::exception& e) {
 			logger::error("[GPU Particles] Particle buffer rebuild failed ({}); keeping the previous buffer", e.what());
 		}
-//		// The culling buffers are optional, so a failure here only drops that pass.
+		// The culling buffers are optional and currently unused: culling is disabled
+		// (docs/design/culling-indirect.md section 20.16), so a rebuild is skipped rather
+		// than recreating buffers nothing reads.
 //		try {
 //			CreateCullingResources();
 //		} catch (const std::exception& e) {
@@ -1604,24 +5837,54 @@ void GPUParticles::Draw()
 	if (emitters.empty() || !particleBuffer || !deadListBuffer || !deadCountBuffer || !emitterCB || !perFrameCB)
 		return;
 
+	// The render groups of this frame. They have to exist before the sort buffers are
+	// sized, because the sort runs on a group rather than on an emitter.
+	BuildRenderGroups();
+
+	// The sort buffers are sized by the biggest render group, not by the pool: the
+	// sort runs on one group at a time. A group holds the particles of the emitters
+	// that share its draw, so the size is the sum of their quotas
+	// (docs/design/depth-sorting.md). That size can change without the pool
+	// size changing - two emitters trading their share of the capacity do exactly
+	// that - so it is checked on its own, after the pool rebuild above has settled
+	// the quotas.
+	{
+		uint32_t maxEntries = 0;
+		for (const auto& group : renderGroups)
+			maxEntries = std::max(maxEntries, group.totalEntries);
+		if (sortCapacity != maxEntries) {
+			try {
+				CreateSortResources();
+			} catch (const std::exception& e) {
+				logger::error("[GPU Particles] Sort buffer rebuild failed ({}); alpha and premultiplied emitters draw additively", e.what());
+				sortCapacity = 0;
+			}
+		}
+	}
+
 	// ClearShaderCache() only releases the shader pointers, so compile them here, on
 	// the frame that actually needs them, instead of in a frame that never draws.
 	if (!renderVS || !renderPS || !simulateCS || !emitCS)
 		CreateShaders();
 
-	if (!renderVS || !renderPS || !simulateCS || !emitCS || !additiveBlendState)
+	// The sprite sampler is part of that list: without it the pixel shader samples an
+	// unbound slot, which returns zero, so the frame would draw black sprites rather
+	// than no sprites at all.
+	if (!renderVS || !renderPS || !simulateCS || !emitCS || !additiveBlendState || !linearClampSampler)
 		return;
 
-//	// The culled path needs the extra shader, both culling buffers and the user's
-//	// consent. Anything missing falls back to drawing the full slot range, which is
-//	// also the A/B comparison the settings toggle offers.
-//	const bool cullParticles = settings.FrustumCulling && cullCS && renderVSCulled &&
-//	                           visibleListBuffer && indirectArgsBuffer && countBuffer;
-	// Frustum culling is disabled for now: the engine already prunes off screen particles,
-	// so the CullCS pass is redundant. Everything that used to gate on cullParticles
-	// (the cull pass, the culled draw path, the two extra shader compiles and the
-	// culling buffers) is commented out and can be restored as a block; the original
-	// gate is kept, commented, just above.
+	// Frustum culling is disabled again (2026-10-18). The engine / CS already removes off
+	// screen particles before they reach this pass, and the hardware depth test hides
+	// whatever is behind geometry, so drawing the full slot range costs nothing that can be
+	// measured. When the per emitter cull was enabled, the profiler's
+	// Upscaling::EncodeTexture time also appeared to accumulate, which is not explained yet;
+	// until that is understood the pass stays off.
+	//
+	// The whole culled path is kept, commented, and can be restored as a block:
+	// CreateShaders() (the culled VS variant and CullCS.hlsl), SetupResources() /
+	// the buffer rebuild below (CreateCullingResources), the per emitter pass in the draw
+	// loop, and the indirect draw call. See docs/design/culling-indirect.md section 20.16
+	// for the observation and the restored-then-disabled history.
 
 	auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
 	if (!main.RTV || !main.texture)
@@ -1648,12 +5911,36 @@ void GPUParticles::Draw()
 	// showed n/a for every emitter on the frames its numbers were printed
 	// (docs/particle-emission-pool.md section 17.9).
 	const bool diagFrame = (frameIndex % 30) == 0;
+
+	// The diagnostics are expensive - the readbacks stall the pipeline, the screen
+	// measurement copies the whole render target twice, the clip probe costs the particle
+	// pass its early-Z rejection, and the log lines format and flush every 30th frame -
+	// so they run only while the GPUParticles panel is on screen and the request behind
+	// them is live. The request flags are sticky checkboxes, so without the panel gate
+	// all of this kept running with the GUI closed (docs/issues/performance.md).
+	const bool diagnosticFrame = diagFrame && panelVisible;
+
+	// The clip probe runs on the diagnostic frames and only when the panel asked for it.
+	// A pixel shader that writes to a UAV makes D3D11 run the depth test before the
+	// shader, so the whole particle pass loses its early-Z rejection, and every fragment
+	// that overlaps the same address serialises on it. That cost belongs to a diagnostic,
+	// not to the shipping draw, so the probe is a shader variant of its own and is bound
+	// on these frames only (docs/issues/performance.md).
+	const bool clipProbeActive = clipProbeRequested && diagnosticFrame && renderPSProbe && renderPSPremultipliedProbe;
+
+	// With the probe switched off there is no GPU position to show, so the overlay's
+	// second crosshair is withdrawn rather than left pointing at an old frame. While it
+	// is switched on the last sample stays: the probe only runs on the diagnostic frames,
+	// so clearing it every frame would make the crosshair flicker.
+	if (!clipProbeRequested)
+		lastProbeValid = false;
 	// Captured and cleared rather than only cleared: the per emitter live counts at the
 	// end of the emitter loop are the other consumer of this request, and they run after
-	// the simulation step. The 1-in-30 frame term is what lets a captured log carry the same
-	// numbers as the panel without the game having to run inside a menu: both readbacks below
-	// stall the pipeline, so they must never run on every frame of normal play.
-	const bool readbackCounts = countReadbackRequested || diagFrame;
+	// the simulation step. Both readbacks stall the pipeline, so they run only while the
+	// panel asked for them AND on the same 1-in-30 cadence the log lines use. They used
+	// to run on every 30th frame whether or not anybody was looking, which put a
+	// periodic hitch into ordinary play (docs/issues/performance.md).
+	const bool readbackCounts = countReadbackRequested && diagnosticFrame;
 	countReadbackRequested = false;
 
 	// The emission state below is per emitter (LoadEmitters partitioned the pool in
@@ -1814,15 +6101,23 @@ void GPUParticles::Draw()
 	diagLog("before");
 #endif // TEMP DISABLED: DIAG / DIAGM / DIAGB
 
-	// The draw runs at the end of the deferred pass, after water / cubemap / shadow
-	// passes have re-uploaded the engine per frame buffer with their own cameras.
-	// Those leave the register(b12) CameraView / CameraProj pointing at the wrong
-	// camera, so a particle absolute world position is projected with a stale
-	// orientation and drags along with the camera in third person and TFC.
+	// The draw runs after the water / cubemap / shadow passes have re-uploaded the
+	// engine per frame buffer with their own cameras. Those leave the register(b12)
+	// CameraView / CameraProj pointing at the wrong camera, so a particle absolute
+	// world position is projected with a stale orientation and drags along with the
+	// camera in third person and TFC.
+	//
 	// Re-establish the active camera the same way TerrainBlending.cpp does before its
 	// pass, so the b12 matrices and the shadow state posAdjust (Util::GetEyePosition())
 	// both describe the main camera again (docs/PLAN.md section 30).
-	globals::game::graphicsState->SetCameraData(RE::Main::WorldRootCamera(), 1);
+	// Re-establish the active camera the same way TerrainBlending.cpp does before its
+	// pass, so the b12 matrices and the shadow state posAdjust (Util::GetEyePosition())
+	// both describe the main camera again (docs/PLAN.md section 30).
+	//
+	// The camera can be gone: the post processing entry point also runs for the
+	// menus, and a frame without a world camera has no camera to restore.
+	if (RE::NiCamera* worldCamera = RE::Main::WorldRootCamera())
+		globals::game::graphicsState->SetCameraData(worldCamera, 1);
 	// diagLog("after"); // TEMP DISABLED: debug instrumentation (docs/PLAN.md section 30)
 
 	PerFrameData perFrame{};
@@ -1838,65 +6133,131 @@ void GPUParticles::Draw()
 	// RenderVS.hlsl switches on them (docs/particle-emission-pool.md section 17). Clamped
 	// rather than trusted, because the settings file is hand editable and an out of range
 	// value would otherwise select a mode the shader has no branch for.
-	const int projectionMode = std::clamp(settings.ProjectionProbe, 0, static_cast<int>(DebugProjectionMode::EmitterCentre));
+	const int projectionMode = std::clamp(settings.ProjectionProbe, 0, static_cast<int>(DebugProjectionMode::TransposeLateral));
 	perFrame.padding0 |= static_cast<uint32_t>(projectionMode) << kPerFrameFlagProjectionShift;
-	// The consumers (RenderVS.hlsl, CullCS.hlsl) subtract this to reach the camera
-	// relative space CameraView / CameraViewProj consume. It is the active camera's eye
-	// position straight out of the renderer's shadow state
-	// (Util::GetEyePosition() == shadowState->posAdjust.getEye()), deliberately not the
-	// Globals::game::frameBufferCached snapshot and not the shader's register(b12) copy.
-	// The per frame cache is captured by the Map/Unmap hook, so it can still hold
-	// whichever pass uploaded the engine's per frame buffer last (water, shadow,
-	// cubemap) rather than the camera this draw actually runs under - and that mismatch
-	// is what dragged the source along with the camera in third person and TFC. The
-	// shadow state's posAdjust is the camera the engine is rendering with right now, the
-	// same source GrassCollision.cpp already subtracts in its vertex stage. That is the
-	// default; which of the three camera positions actually goes into the block is selectable
-	// per frame below (Settings::CameraOriginProbe), so the two sources this comment rejected
-	// can be compared against it in game instead of in a comment.
-	const RE::NiPoint3 eyePosition = Util::GetEyePosition();
-	// TEMPORARY PROBE (GPUParticles::CameraOriginSource, docs/particle-emission-pool.md
-	// section 17): the eye above is the shipping source, and the two alternatives are the
-	// per frame cache section 27 shipped first and the camera object itself. All three are per
-	// frame camera positions, so a cloud displaced by the difference between two of them moves
-	// with the camera while the terrain, which is transformed by register(b12), does not -
-	// which is the reported symptom. Selecting it here rather than in the shader makes the
-	// whole draw follow it, including the CPU side prediction in the diagnostic block below,
-	// which is built from this same float4.
-	RE::NiPoint3 cameraOriginPosition = eyePosition;
-	const char* cameraOriginName = "eye";
+	// The camera position this draw subtracts is picked by the Camera Origin probe; the value the
+	// engine's own buffer carries is resolved alongside it so the diagnostic can print both. The
+	// matrices themselves are not chosen here at all - they come from the engine's per frame buffer
+	// read live, verbatim (docs/issues/camera-space-saga.md section 39.11).
+	float3 uploadedCameraPos{};
+	float3 engineCameraPos{};
+	MatrixSource matrixSource = MatrixSource::CachedPair;
+	if (!ResolveCameraMatrices(perFrame, uploadedCameraPos, engineCameraPos, matrixSource)) {
+		// No camera this frame. The last valid block is used instead of the zero matrices
+		// the failed resolve left behind: a camera one frame old is still a camera,
+		// while zero matrices project nothing and would be reported as valid. Without a
+		// previous block there is nothing to draw with, so the frame is skipped.
+		if (!lastPerFrameValid)
+			return;
+		perFrame.cameraView = lastPerFrame.cameraView;
+		perFrame.cameraProj = lastPerFrame.cameraProj;
+		perFrame.cameraViewProj = lastPerFrame.cameraViewProj;
+		perFrame.cameraViewInverse = lastPerFrame.cameraViewInverse;
+		perFrame.cameraPosAdjust = lastPerFrame.cameraPosAdjust;
+		// The selector bit goes with the matrices: the cached block was uploaded with
+		// the cached bit, so a restored matrix and a mismatched selector would project
+		// with the wrong expression. The frame's other flags (soft UV, projection mode,
+		// tint) are kept as they are.
+		perFrame.padding0 = (perFrame.padding0 & ~kPerFrameFlagTerrainViewProj) | (lastPerFrame.padding0 & kPerFrameFlagTerrainViewProj);
+		uploadedCameraPos = float3(lastPerFrame.cameraPosAdjust.x, lastPerFrame.cameraPosAdjust.y, lastPerFrame.cameraPosAdjust.z);
+		engineCameraPos = lastEngineCameraPos;
+	} else {
+		lastEngineCameraPos = engineCameraPos;
+	}
 	const int cameraOriginProbe = std::clamp(settings.CameraOriginProbe, 0, static_cast<int>(CameraOriginSource::CameraObject));
+	const char* cameraOriginName = "eye";
 	if (cameraOriginProbe == static_cast<int>(CameraOriginSource::EngineFrameBuffer)) {
-		// The CPU snapshot of the engine's per frame block - free to read, unlike the true
-		// register(b12) readback, which stalls the pipeline and therefore only runs on
-		// diagnostic frames. Those frames print both, so a stale snapshot shows up as a
-		// mismatch instead of as an unexplained offset.
-		const auto& cached = globals::game::frameBufferCached.GetCameraPosAdjust();
-		cameraOriginPosition.x = cached.x;
-		cameraOriginPosition.y = cached.y;
-		cameraOriginPosition.z = cached.z;
 		cameraOriginName = "cached(b12)";
 	} else if (cameraOriginProbe == static_cast<int>(CameraOriginSource::CameraObject)) {
-		// The third opinion: the camera object's own translation column, which is neither
-		// constant buffer and cannot be a snapshot of one.
-		RE::NiCamera* camera = RE::Main::WorldRootCamera();
-		if (camera) {
-			cameraOriginPosition = camera->world.translate;
-			cameraOriginName = "camera";
-		} else {
-			cameraOriginName = "eye(no camera)";
-		}
+		cameraOriginName = "camera";
 	}
-	perFrame.cameraPosAdjust = float4(cameraOriginPosition.x, cameraOriginPosition.y, cameraOriginPosition.z, 0.0f);
 	// The panel reports this exact value instead of asking the camera again: DrawSettings() runs
 	// after this frame's Draw(), and a second query is free to return something the vertex shader
 	// never saw - which is the class of mistake the readout exists to catch.
-	lastCameraPos = float3(perFrame.cameraPosAdjust.x, perFrame.cameraPosAdjust.y, perFrame.cameraPosAdjust.z);
+	lastCameraPos = uploadedCameraPos;
 	// Uploaded last, once every Emit / Simulate pass has already run: the probe position is read
 	// by RenderVS.hlsl alone, so it never reaches the particle buffer, and the panel's ParticlePos
 	// readout keeps reporting what the simulation itself produced.
 	perFrame.debugParticlePos = float4(settings.InjectX, settings.InjectY, settings.InjectZ, 0.0f);
+	// Bit 6: solid magenta output from RenderPS. Same spare dword as the probes above.
+	if (settings.DebugTintMagenta) {
+		perFrame.padding0 |= 1u << 6;
+	}
+	// Bit 24: the material's colour comes from the sprite's own RGB instead of the
+	// emitter's colour key (Settings::UseTextureColor). The same spare dword as the
+	// probes above, so the GPU layout does not change: no field is added and no buffer
+	// grows. The shader decides the source once, before the material is composed.
+	if (settings.UseTextureColor) {
+		perFrame.padding0 |= kPerFrameFlagUseTextureColor;
+	}
+	// The material diagnostics, in the bits above the probes (see kPerFrameFlagDiag*). They
+	// are session only - they are not part of the settings file - and they change what the
+	// pixel shader does with the sprite, nothing else: the blend state, the sort and the
+	// draw itself are untouched.
+	const MaterialDiagnostics& diagnostics = materialDiagnostics;
+	// The material stage diagnostics (GPUParticles::MaterialStageDiagnostics) and the
+	// legacy material diagnostics are MUTUALLY EXCLUSIVE: while a stage diagnostic is on,
+	// the legacy switches are not packed at all, so a legacy switch left switched on
+	// cannot quietly change the baseline the stage diagnostic measures. The shader
+	// ignores them as well (see RenderPS.hlsl), so the guarantee does not rest on this
+	// side alone.
+	//
+	// Every field is clamped rather than trusted: they are numbers, and a value the
+	// shader has no branch for must not reach it.
+	const uint32_t stageDiagnosticMode = static_cast<uint32_t>(std::clamp(
+		diagnostics.stageDiagnosticMode, 0, static_cast<int>(MaterialStageDiagnosticMode::CumulativeError)));
+	// The shadow diagnostics are a THIRD group, and they are mutually exclusive with
+	// the two material groups: a shadow diagnostic replaces the material entirely, so
+	// neither the legacy switches nor the stage diagnostic may change what it shows.
+	// While one of them is on, neither of the others is packed at all - and the
+	// shader ignores them as well (see RenderPS.hlsl), so the guarantee does not rest
+	// on this side alone.
+	//
+	// The shadow diagnostic wins over the material diagnostics: it is the one that
+	// answers the question the material diagnostics cannot (the shadow is gathered
+	// from the scene, not out of the material).
+	const uint32_t shadowDiagnosticMode = static_cast<uint32_t>(std::clamp(
+		shadowDiagnostics.mode, 0, static_cast<int>(ShadowDiagnosticMode::Fade)));
+	if (shadowDiagnosticMode != static_cast<uint32_t>(ShadowDiagnosticMode::Off)) {
+		perFrame.padding0 |= (shadowDiagnosticMode << kPerFrameFlagShadowDiagModeShift) & (kPerFrameFlagShadowDiagModeMask << kPerFrameFlagShadowDiagModeShift);
+	} else if (stageDiagnosticMode != static_cast<uint32_t>(MaterialStageDiagnosticMode::Off)) {
+		// The stage goes through the same rule as the panel: the sample has no
+		// independent expectation, so the error modes start at the colour key. The flags
+		// therefore cannot carry a combination the shader would have to refuse.
+		const uint32_t stageDiagnosticStage = static_cast<uint32_t>(std::clamp(
+			NormalizeStageDiagnosticStage(static_cast<int>(stageDiagnosticMode), diagnostics.stageDiagnosticStage),
+			0, static_cast<int>(MaterialStage::Fog)));
+		const uint32_t stageDiagnosticInput = static_cast<uint32_t>(std::clamp(
+			diagnostics.stageDiagnosticInput, 0, static_cast<int>(MaterialStageInput::Fixed)));
+		const uint32_t stageDiagnosticFixed = static_cast<uint32_t>(std::clamp(diagnostics.stageDiagnosticFixedRGB, 0, 3));
+		perFrame.padding0 |= (stageDiagnosticMode << kPerFrameFlagStageDiagModeShift) & (kPerFrameFlagStageDiagModeMask << kPerFrameFlagStageDiagModeShift);
+		perFrame.padding0 |= (stageDiagnosticStage << kPerFrameFlagStageDiagStageShift) & (kPerFrameFlagStageDiagStageMask << kPerFrameFlagStageDiagStageShift);
+		perFrame.padding0 |= (stageDiagnosticInput << kPerFrameFlagStageDiagInputShift) & (kPerFrameFlagStageDiagInputMask << kPerFrameFlagStageDiagInputShift);
+		perFrame.padding0 |= (stageDiagnosticFixed << kPerFrameFlagStageDiagFixedShift) & (kPerFrameFlagStageDiagFixedMask << kPerFrameFlagStageDiagFixedShift);
+	} else {
+		if (diagnostics.whiteRGB)
+			perFrame.padding0 |= kPerFrameFlagDiagWhiteRGB;
+		if (diagnostics.ignoreAlpha)
+			perFrame.padding0 |= kPerFrameFlagDiagIgnoreAlpha;
+		if (diagnostics.bypassColorKey)
+			perFrame.padding0 |= kPerFrameFlagDiagBypassColorKey;
+		if (diagnostics.bypassFade)
+			perFrame.padding0 |= kPerFrameFlagDiagBypassFade;
+		if (diagnostics.bypassFog)
+			perFrame.padding0 |= kPerFrameFlagDiagBypassFog;
+		if (diagnostics.straightOutput)
+			perFrame.padding0 |= kPerFrameFlagDiagStraightOutput;
+		const uint32_t diagnosticView = static_cast<uint32_t>(std::clamp(diagnostics.view, 0, static_cast<int>(MaterialView::SampledAlpha)));
+		perFrame.padding0 |= (diagnosticView << kPerFrameFlagDiagViewShift) & (kPerFrameFlagDiagViewMask << kPerFrameFlagDiagViewShift);
+		const uint32_t diagnosticAlphaCount = static_cast<uint32_t>(std::clamp(diagnostics.alphaCount, 0, 2));
+		perFrame.padding0 |= (diagnosticAlphaCount << kPerFrameFlagDiagAlphaShift) & (kPerFrameFlagDiagAlphaMask << kPerFrameFlagDiagAlphaShift);
+	}
 	perFrameCB->Update(perFrame);
+	// What the panel's predictions run through: the exact block this draw uploaded. DrawSettings()
+	// runs after Draw() for the same frame, so this is the same set of matrices the vertex shader
+	// saw rather than a second query that could differ.
+	lastPerFrame = perFrame;
+	lastPerFrameValid = true;
 
 	// TEMP DIAGNOSTIC (docs/particle-emission-pool.md section 17). One line every 30th frame,
 	// and only on those frames is the engine's per frame buffer - the shader's register(b12) -
@@ -1928,61 +6289,169 @@ void GPUParticles::Draw()
 	// The pixel diff probe is the one diagnostic that can visibly hitch (it allocates a full
 	// screen resolve + staging pair per measurement), so it runs only while the panel's
 	// "measure on screen" box is ticked, on the same 1-in-30 frames the log line uses.
-	const bool measureFrame = diagFrame && screenMeasureRequested;
-	if (diagFrame) {
+	const bool measureFrame = diagnosticFrame && screenMeasureRequested;
+	if (diagnosticFrame) {
 		const RE::NiPoint3 eye = Util::GetEyePosition();
 		const auto& cached = globals::game::frameBufferCached.GetCameraPosAdjust();
 		RE::NiCamera* cam = RE::Main::WorldRootCamera();
 		const RE::NiPoint3 camPos = cam ? cam->world.translate : RE::NiPoint3{};
 		const RE::NiPoint3 playerPos = globals::game::player ? globals::game::player->GetPosition() : RE::NiPoint3{};
-		const float3 worldOrigin = emitters.empty() ? float3(0.0f, 0.0f, 0.0f) : ResolveWorldOrigin(emitters.front());
+		const int diagEmitterIndex = emitters.empty() ? -1 : std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
+		const float3 worldOrigin = diagEmitterIndex < 0 ? float3(0.0f, 0.0f, 0.0f) : ResolveWorldOrigin(emitters[diagEmitterIndex]);
 		const float3 eyeFloat = float3(perFrame.cameraPosAdjust.x, perFrame.cameraPosAdjust.y, perFrame.cameraPosAdjust.z);
 
-		globals::FrameBuffer engineFrame{};
-		const bool engineRead = ReadEnginePerFrameBuffer(engineFrame);
-		const float3 b12Pos = float3(engineFrame.CameraPosAdjust.x, engineFrame.CameraPosAdjust.y, engineFrame.CameraPosAdjust.z);
-		const bool b1MatchesB12 = engineRead &&
-		                          b12Pos.x == perFrame.cameraPosAdjust.x &&
+		// The engine's own per frame data, taken from the CPU side mirror - the same
+		// source the matrices come from. Reading it back from the GPU instead would
+		// cost a stall every 30th frame for numbers the mirror already holds.
+		const globals::FrameBuffer& engineFrame = globals::game::frameBufferCached.data;
+		const auto& enginePos = engineFrame.CameraPosAdjust;
+		const float3 b12Pos = float3(enginePos.x, enginePos.y, enginePos.z);
+		const bool b1MatchesB12 = b12Pos.x == perFrame.cameraPosAdjust.x &&
 		                          b12Pos.y == perFrame.cameraPosAdjust.y &&
 		                          b12Pos.z == perFrame.cameraPosAdjust.z;
 
-		const bool probeValid = !emitters.empty() && emitters.front().probeParticleValid;
-		const float3 probeWorld = probeValid ? emitters.front().probeParticlePosition : float3(0.0f, 0.0f, 0.0f);
+		const bool probeValid = diagEmitterIndex >= 0 && emitters[diagEmitterIndex].probeParticleValid;
+		const float3 probeWorld = probeValid ? emitters[diagEmitterIndex].probeParticlePosition : float3(0.0f, 0.0f, 0.0f);
+		// The prediction runs through the block this Draw actually uploaded, because that is what
+		// RenderVS.hlsl projects with now: the matrices are ours rather than the engine's
+		// register(b12) copy (docs/issues/camera-space-saga.md section 39.11). DIAGM prints the
+		// block next to the engine's own, so a divergence is a number instead of an assumption.
 		float2 probeNdc{};
-		const bool haveProbeNdc = probeValid && engineRead && ProjectToNdc(engineFrame, probeWorld - eyeFloat, probeNdc);
+		const bool haveProbeNdc = probeValid && ProjectToNdcUploaded(perFrame, probeWorld - eyeFloat, probeNdc);
 
-		// The injected position runs through the same prediction, with the expression belonging
-		// to the selected mode, so "point the box at the camera and watch whether the cloud
-		// follows" can be read off this line instead of two screenshots.
-		float3 injectedRelative = float3(settings.InjectX, settings.InjectY, settings.InjectZ);
-		if (projectionMode <= static_cast<int>(DebugProjectionMode::AbsolutePosition))
-			injectedRelative = injectedRelative - eyeFloat;
-		float2 injectedNdc{};
-		const bool haveInjectedNdc = engineRead && ProjectToNdc(engineFrame, injectedRelative, injectedNdc);
+		// What the SAME point projects to through a single pre-multiplied view-projection, i.e. the
+		// matrix the terrain geometry draw uses. The projection probe can make the shader use
+		// either the two matrices or this one, so printing both NDCs is what separates "the two
+		// matrices are wrong" from "multiplying them in the shader is wrong": they agree for a
+		// point at the camera and diverge in proportion to the view-space offset.
+		float2 probeNdcTerrain{};
+		const bool haveProbeNdcTerrain = probeValid && ProjectViewProjToNdc(perFrame.cameraViewProj, probeWorld - eyeFloat, probeNdcTerrain);
+
+		// Both blocks below are printed row normalised: NiCamera::worldToCam carries the
+		// projection scale on its rows (its row lengths are the projection diagonal, section
+		// 30.3) while a view matrix does not, so comparing them unnormalised compares units.
+		auto normalizeRows3x3 = [](const float* a_matrix, float a_out[3][3]) {
+			for (int row = 0; row < 3; ++row) {
+				const float* m = a_matrix + row * 4;
+				const float length = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+				const float scale = length > 1e-6f ? 1.0f / length : 0.0f;
+				for (int column = 0; column < 3; ++column)
+					a_out[row][column] = m[column] * scale;
+			}
+		};
+		const char* matrixSourceName = matrixSource == MatrixSource::TerrainViewProj ? "terrainViewProj" : "cachedPair";
 
 		logger::info(
-			"[GPU Particles] DIAG frame={} follow={} srcOverride={} mode={} originSrc={} origin=({:.2f},{:.2f},{:.2f}) world=({:.2f},{:.2f},{:.2f}) eye=({:.2f},{:.2f},{:.2f}) "
-			"b12Pos=({:.2f},{:.2f},{:.2f}) b1MatchesB12={} cached=({:.2f},{:.2f},{:.2f}) cam=({:.2f},{:.2f},{:.2f}) "
+			"[GPU Particles] DIAG frame={} follow={} srcOverride={} mode={} originSrc={} matrixSrc={} origin=({:.2f},{:.2f},{:.2f}) world=({:.2f},{:.2f},{:.2f}) eye=({:.2f},{:.2f},{:.2f}) "
+			"b12Pos=({:.2f},{:.2f},{:.2f}) b1MatchesB12={} enginePos=({:.2f},{:.2f},{:.2f}) cached=({:.2f},{:.2f},{:.2f}) cam=({:.2f},{:.2f},{:.2f}) "
 			"player=({:.2f},{:.2f},{:.2f}) render=({:.2f},{:.2f},{:.2f}) playerRender=({:.2f},{:.2f},{:.2f}) dEyeCam={:.2f} dEyePlayer={:.2f} "
-			"probe=({:.2f},{:.2f},{:.2f}) probeValid={} probeNdc=({:.3f},{:.3f}) haveProbeNdc={} "
-			"inject=({:.1f},{:.1f},{:.1f}) injectNdc=({:.3f},{:.3f}) haveInjectNdc={} perFrameUpload=({:.1f},{:.1f},{:.1f}) perFrameBytes={}",
+			"probe=({:.2f},{:.2f},{:.2f}) probeValid={} probeNdc=({:.4f},{:.4f}) probeNdcTerrain=({:.4f},{:.4f}) haveProbeNdc={} "
+			"perFrameBytes={}",
 			perFrame.frameIndex, settings.FollowPlayer, sourceOverride, projectionMode,
-			cameraOriginName, eyeFloat.x, eyeFloat.y, eyeFloat.z,
+			cameraOriginName, matrixSourceName,
+			uploadedCameraPos.x, uploadedCameraPos.y, uploadedCameraPos.z,
 			worldOrigin.x, worldOrigin.y, worldOrigin.z,
 			eye.x, eye.y, eye.z,
 			b12Pos.x, b12Pos.y, b12Pos.z, b1MatchesB12,
+			engineCameraPos.x, engineCameraPos.y, engineCameraPos.z,
 			cached.x, cached.y, cached.z,
 			camPos.x, camPos.y, camPos.z,
 			playerPos.x, playerPos.y, playerPos.z,
-			worldOrigin.x - eye.x, worldOrigin.y - eye.y, worldOrigin.z - eye.z,
-			playerPos.x - eye.x, playerPos.y - eye.y, playerPos.z - eye.z,
-			eye.GetDistance(camPos), eye.GetDistance(playerPos),
+			worldOrigin.x - uploadedCameraPos.x, worldOrigin.y - uploadedCameraPos.y, worldOrigin.z - uploadedCameraPos.z,
+			playerPos.x - uploadedCameraPos.x, playerPos.y - uploadedCameraPos.y, playerPos.z - uploadedCameraPos.z,
+			(uploadedCameraPos - float3(camPos.x, camPos.y, camPos.z)).Length(),
+			(uploadedCameraPos - float3(playerPos.x, playerPos.y, playerPos.z)).Length(),
 			probeWorld.x, probeWorld.y, probeWorld.z, probeValid,
-			probeNdc.x, probeNdc.y, haveProbeNdc,
-			settings.InjectX, settings.InjectY, settings.InjectZ,
-			injectedNdc.x, injectedNdc.y, haveInjectedNdc,
-			perFrame.debugParticlePos.x, perFrame.debugParticlePos.y, perFrame.debugParticlePos.z,
+			probeNdc.x, probeNdc.y, probeNdcTerrain.x, probeNdcTerrain.y, haveProbeNdc && haveProbeNdcTerrain,
 			static_cast<int>(sizeof(perFrame)));
+
+		// The matrices this frame actually uploaded, next to the engine's own copy of them.
+		// This is the line the "which matrix does the terrain agree with" test reads. The last
+		// four fields compare the two expressions the projection probe switches between: the
+		// engine's pre-multiplied view-projection against the product of the two matrices this
+		// block carries. A zero pairDiff means both expressions are the same transform, so a cloud
+		// that lands differently between the two probe settings cannot be blamed on the matrices.
+		float b1Rot[3][3] = {};
+		normalizeRows3x3(reinterpret_cast<const float*>(&perFrame.cameraView), b1Rot);
+		float b12Rot[3][3] = {};
+		normalizeRows3x3(reinterpret_cast<const float*>(&engineFrame.CameraView), b12Rot);
+
+		// Row major multiply in HLSL's order, spelled out so no transposed reading can hide a
+		// difference: element [row][col] is row `row` of the left matrix dotted with column `col`
+		// of the right one.
+		const float* pairLeft = reinterpret_cast<const float*>(&perFrame.cameraProj);
+		const float* pairRight = reinterpret_cast<const float*>(&perFrame.cameraView);
+		float pairProduct[16] = {};
+		for (int row = 0; row < 4; ++row) {
+			for (int column = 0; column < 4; ++column) {
+				float sum = 0.0f;
+				for (int k = 0; k < 4; ++k)
+					sum += pairLeft[row * 4 + k] * pairRight[k * 4 + column];
+				pairProduct[row * 4 + column] = sum;
+			}
+		}
+		const float* engineViewProj = reinterpret_cast<const float*>(&perFrame.cameraViewProj);
+		float pairDiff = 0.0f;
+		for (int i = 0; i < 16; ++i)
+			pairDiff = std::max(pairDiff, std::abs(pairProduct[i] - engineViewProj[i]));
+
+		logger::info(
+			"[GPU Particles] DIAGM matrixSrc={} b1ViewRot=[{:.5f},{:.5f},{:.5f}][{:.5f},{:.5f},{:.5f}][{:.5f},{:.5f},{:.5f}] "
+			"b12ViewRot=[{:.5f},{:.5f},{:.5f}][{:.5f},{:.5f},{:.5f}][{:.5f},{:.5f},{:.5f}] "
+			"b1ProjDiag=({:.6f},{:.6f},{:.6f},{:.6f}) b12ProjDiag=({:.6f},{:.6f},{:.6f},{:.6f}) "
+			"b1ViewProjDiag=({:.6f},{:.6f},{:.6f},{:.6f}) b12ViewProjDiag=({:.6f},{:.6f},{:.6f},{:.6f}) pairDiff={:.6f}",
+			matrixSourceName,
+			b1Rot[0][0], b1Rot[0][1], b1Rot[0][2], b1Rot[1][0], b1Rot[1][1], b1Rot[1][2], b1Rot[2][0], b1Rot[2][1], b1Rot[2][2],
+			b12Rot[0][0], b12Rot[0][1], b12Rot[0][2], b12Rot[1][0], b12Rot[1][1], b12Rot[1][2], b12Rot[2][0], b12Rot[2][1], b12Rot[2][2],
+			perFrame.cameraProj._11, perFrame.cameraProj._22, perFrame.cameraProj._33, perFrame.cameraProj._44,
+			engineFrame.CameraProj._11, engineFrame.CameraProj._22, engineFrame.CameraProj._33, engineFrame.CameraProj._44,
+			perFrame.cameraViewProj._11, perFrame.cameraViewProj._22, perFrame.cameraViewProj._33, perFrame.cameraViewProj._34,
+			engineFrame.CameraViewProj._11, engineFrame.CameraViewProj._22, engineFrame.CameraViewProj._33, engineFrame.CameraViewProj._34,
+			pairDiff);
+
+		// The raw view matrix, unnormalised, because that is where the pitch lives. A view rotation
+		// that is pitched down 88 degrees does NOT have unit rows in the engine's layout, and the
+		// earlier belief that it does came from a camera that happened to be level. If the three row
+		// lengths printed here are 1.0 while the camera is looking straight down, the matrix being
+		// read is not the camera the rest of the frame renders with.
+		const float* viewFlat = reinterpret_cast<const float*>(&perFrame.cameraView);
+		const float rowLen0 = std::sqrt(perFrame.cameraView._11 * perFrame.cameraView._11 + perFrame.cameraView._12 * perFrame.cameraView._12 + perFrame.cameraView._13 * perFrame.cameraView._13);
+		const float rowLen1 = std::sqrt(perFrame.cameraView._21 * perFrame.cameraView._21 + perFrame.cameraView._22 * perFrame.cameraView._22 + perFrame.cameraView._23 * perFrame.cameraView._23);
+		const float rowLen2 = std::sqrt(perFrame.cameraView._31 * perFrame.cameraView._31 + perFrame.cameraView._32 * perFrame.cameraView._32 + perFrame.cameraView._33 * perFrame.cameraView._33);
+		logger::info("[GPU Particles] DIAGV2 viewRaw=[{:.6f},{:.6f},{:.6f},{:.6f}][{:.6f},{:.6f},{:.6f},{:.6f}][{:.6f},{:.6f},{:.6f},{:.6f}][{:.6f},{:.6f},{:.6f},{:.6f}] rowLen=({:.6f},{:.6f},{:.6f}) viewT=({:.6f},{:.6f},{:.6f},{:.6f})",
+			viewFlat[0], viewFlat[1], viewFlat[2], viewFlat[3],
+			viewFlat[4], viewFlat[5], viewFlat[6], viewFlat[7],
+			viewFlat[8], viewFlat[9], viewFlat[10], viewFlat[11],
+			viewFlat[12], viewFlat[13], viewFlat[14], viewFlat[15],
+			rowLen0, rowLen1, rowLen2, viewFlat[12], viewFlat[13], viewFlat[14], viewFlat[15]);
+
+		// The rotund test for a rotation bug: is the rotation we are projecting with the rotation of
+		// the camera the engine is rendering with RIGHT NOW? The engine's per frame buffer is written
+		// by whichever pass uploaded it last, so its CameraView can belong to a shadow, water or
+		// cubemap camera - exactly the kind of stale value that produces a fixed angular offset while
+		// every individual number looks plausible. The live camera object is not a buffer snapshot,
+		// so comparing the two here turns "is the matrix stale" into a number.
+		//
+		// NiCamera::worldToCam carries the projection scale on its rows, so both sides are row
+		// normalised before the comparison; that is what makes the difference an angle rather than a
+		// unit mismatch (docs/issues/camera-space-saga.md section 30.3).
+		if (RE::NiCamera* liveCamera = RE::Main::WorldRootCamera()) {
+			float liveRot[3][3] = {};
+			normalizeRows3x3(&liveCamera->GetRuntimeData().worldToCam[0][0], liveRot);
+			// Angle between the two rotations, from the trace of their relative rotation. Done on the
+			// normalised 3x3 blocks so roll, pitch and yaw all count once.
+			float relative = 0.0f;
+			for (int i = 0; i < 3; ++i)
+				for (int j = 0; j < 3; ++j)
+					relative += liveRot[i][j] * b1Rot[i][j];
+			const float cosine = std::clamp((relative - 1.0f) * 0.5f, -1.0f, 1.0f);
+			logger::info("[GPU Particles] DIAGV3 liveCamViewRot=[{:.5f},{:.5f},{:.5f}][{:.5f},{:.5f},{:.5f}][{:.5f},{:.5f},{:.5f}] "
+						 "angleToUploaded={:.3f} deg liveCamPos=({:.2f},{:.2f},{:.2f}) uploadedPos=({:.2f},{:.2f},{:.2f})",
+				liveRot[0][0], liveRot[0][1], liveRot[0][2], liveRot[1][0], liveRot[1][1], liveRot[1][2], liveRot[2][0], liveRot[2][1], liveRot[2][2],
+				(float)std::acos(cosine) * 57.29577951f,
+				liveCamera->world.translate.x, liveCamera->world.translate.y, liveCamera->world.translate.z,
+				uploadedCameraPos.x, uploadedCameraPos.y, uploadedCameraPos.z);
+		}
 
 		// The particle side of the same comparison, one line per emitter the readback found a
 		// live slot for. Absent rather than zero when it did not: a zero position would read as
@@ -2003,6 +6472,16 @@ void GPUParticles::Draw()
 	// straight back, so all three live inside a single state save.
 	Effects11Util::D3D11ScopedPostFxBackup stateBackup;
 	stateBackup.Save(context);
+
+	// The slots the shared backup does not reach: the vertex stage's own constant
+	// buffers and views, the pixel stage's b12 and t17, the compute stage's later
+	// views and UAVs, and the output merger's UAV slots. They used to be cleared
+	// by hand at the end of this function and never given back, which cost the
+	// engine its own bindings (docs/issues/deferred-state-backup.md).
+	//
+	// The guard owns the whole exit sequence, the shared backup included, so the
+	// engine's bindings are put back whether the pass ends normally or not.
+	GPUParticlesUtil::ScopedParticleStateBackup particleSlots(context, stateBackup);
 
 	auto* profiler = globals::profiler;
 
@@ -2070,12 +6549,28 @@ void GPUParticles::Draw()
 		// frames to compare by eye. Logged before previousWorldPosition advances, so the value
 		// printed is the one the block above actually carries
 		// (docs/particle-emission-pool.md section 17.4).
-		if (diagFrame)
-			logger::info("[GPU Particles] DIAGE emitter={} name='{}' position=({:.2f},{:.2f},{:.2f}) prevPosition=({:.2f},{:.2f},{:.2f}) spawnCount={} travel={:.2f} quota={}",
-				emitterIndex, definition.name,
+		if (diagnosticFrame)
+			logger::info("[GPU Particles] DIAGE emitter={} file='{}' name='{}' position=({:.2f},{:.2f},{:.2f}) prevPosition=({:.2f},{:.2f},{:.2f}) spawnCount={} travel={:.2f} quota={}",
+				emitterIndex, definition.fileName, definition.name,
 				emitterData.position.x, emitterData.position.y, emitterData.position.z,
 				emitterData.prevPosition.x, emitterData.prevPosition.y, emitterData.prevPosition.z,
 				emitterData.spawnCount, travelDistance, quota);
+
+		// Attached node, on the same 1-in-30 frames: its name, type, live world position and the
+		// distance to the origin the draw just used. delta is the whole point of the attachment
+		// test, and printing it here means the log carries the answer without the panel.
+		if (diagnosticFrame && definition.attachNode) {
+			const RE::NiPoint3 nodeWorld = definition.attachNode->world.translate;
+			const float3 nodePosition(nodeWorld.x, nodeWorld.y, nodeWorld.z);
+			const auto* nodeRtti = definition.attachNode->GetRTTI();
+			logger::info("[GPU Particles] DIAGA emitter={} file='{}' source={} node='{}' <{}> world=({:.2f}, {:.2f}, {:.2f}) origin=({:.2f}, {:.2f}, {:.2f}) delta={:.4f} rotate={}",
+				emitterIndex, definition.fileName, NodeSourceName(definition.attachSource),
+				definition.attachNode->name.c_str(),
+				(nodeRtti && nodeRtti->GetName()) ? nodeRtti->GetName() : "NiAVObject",
+				nodePosition.x, nodePosition.y, nodePosition.z,
+				worldOrigin.x, worldOrigin.y, worldOrigin.z,
+				(worldOrigin - nodePosition).Length(), definition.attachRotateDirection);
+		}
 		definition.previousWorldPosition = worldOrigin;
 
 		// Pass 1a: hand this frame's spawns to the pool. Skipped when nothing is due, which
@@ -2093,6 +6588,12 @@ void GPUParticles::Draw()
 			ID3D11Buffer* emitConstantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
 			context->CSSetConstantBuffers(0, 2, emitConstantBuffers);
 
+			// Point cloud shape input: EmitCS.hlsl reads the selected emitter's cloud at
+			// t0. Every emitter binds its own buffer (null for the analytic shapes), so
+			// there is no shared cloud index and no "first emitter" fallback anywhere.
+			ID3D11ShaderResourceView* cloudViews[] = { definition.shape.pointCloud ? definition.shape.pointCloud->srv.get() : nullptr };
+			context->CSSetShaderResources(0, 1, cloudViews);
+
 			// EmitCS.hlsl keeps the spawn position in absolute world space and reads no
 			// FrameBuffer state, so it needs no register(b12) binding here. The camera
 			// relative conversion belongs to the consumers instead: RenderVS.hlsl binds b12
@@ -2104,6 +6605,8 @@ void GPUParticles::Draw()
 
 			ID3D11UnorderedAccessView* nullEmitViews[] = { nullptr, nullptr, nullptr };
 			context->CSSetUnorderedAccessViews(0, 3, nullEmitViews, nullptr);
+			ID3D11ShaderResourceView* nullCloudViews[] = { nullptr };
+			context->CSSetShaderResources(0, 1, nullCloudViews);
 			ID3D11Buffer* nullEmitConstantBuffers[] = { nullptr };
 			context->CSSetConstantBuffers(0, 1, nullEmitConstantBuffers);
 			context->CSSetShader(nullptr, nullptr, 0);
@@ -2208,14 +6711,11 @@ void GPUParticles::Draw()
 
 			context->Unmap(particleProbeStaging->resource.get(), 0);
 		}
-	} else {
-		// Stale values from an earlier frame would read as this frame's measurement, and the
-		// panel is their only consumer, so leaving them behind is exactly the wrong default.
-		for (auto& definition : emitters) {
-			definition.probeParticleValid = false;
-			definition.probeAliveInWindow = 0;
-		}
 	}
+	// On the frames that carry no measurement the last measurement stays: the panel
+	// keeps showing the last live slot instead of flipping to n/a between the
+	// measurement frames. A reading that is no longer true is dropped where the thing
+	// it describes is rebuilt - the pool and the emitters (InvalidateParticleProbes).
 
 #if 0 // TEMP DISABLED: debug instrumentation (docs/PLAN.md section 32.2, probe C, DIAGP)
 	// TEMP DIAGNOSTIC (docs/PLAN.md section 32.2, probe C): read the particle buffer back
@@ -2301,79 +6801,12 @@ void GPUParticles::Draw()
 	}
 #endif // TEMP DISABLED: probe C, DIAGP
 
-//	// Pass 1.5: compact the slots that are alive and on screen into the visible
-//	// list and publish its length as the indirect instance count. This is also what
-//	// keeps dead slots out of the vertex shader, which the fallback path cannot do.
-//	if (cullParticles) {
-//		profiler->BeginPass("GPUParticles::Cull");
-//
-//		// Reset the counter to zero before the cull. InterlockedAdd then advances it
-//		// once per surviving particle, so it ends up holding the visible list length.
-//		const UINT zeroInstanceCount[4] = { 0, 0, 0, 0 };
-//		context->ClearUnorderedAccessViewUint(countBuffer->uav.get(), zeroInstanceCount);
-//
-//		context->CSSetShader(cullCS.get(), nullptr, 0);
-//
-//		// Slots 0 and 1 match the declarations in CullCS.hlsl: the counter, then the
-//		// compact list it fills.
-//		ID3D11UnorderedAccessView* cullViews[] = { countBuffer->uav.get(), visibleListBuffer->uav.get() };
-//		context->CSSetUnorderedAccessViews(0, 2, cullViews, nullptr);
-//
-//		ID3D11ShaderResourceView* cullParticleViews[] = { particleBuffer->srv.get() };
-//		context->CSSetShaderResources(0, 1, cullParticleViews);
-//
-//		ID3D11Buffer* cullConstantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
-//		context->CSSetConstantBuffers(0, 2, cullConstantBuffers);
-//
-//		// CullCS.hlsl reads the shared view-projection matrix out of FrameBuffer
-//		// (register(b12)), the same block the vertex shader uses, and its camera
-//		// position out of our own b1 per frame block (see RenderVS.hlsl).
-//		// DeferredPasses only binds the b12 layout for its own compute stage, so bind
-//		// it here rather than relying on what the engine left in slot 12.
-//		ID3D11Buffer* cullFrameBuffers[] = { *globals::game::perFrame };
-//		context->CSSetConstantBuffers(12, 1, cullFrameBuffers);
-//
-//		context->Dispatch((activeParticles + kThreadGroupSize - 1) / kThreadGroupSize, 1, 1);
-//
-//		// Move the counter into the instance count slot of the indirect argument block.
-//		// The vertex count was seeded once and stays put.
-//		D3D11_BOX countBox{};
-//		countBox.left = 0;
-//		countBox.right = sizeof(uint32_t);
-//		countBox.top = 0;
-//		countBox.bottom = 1;
-//		countBox.front = 0;
-//		countBox.back = 1;
-//		context->CopySubresourceRegion(indirectArgsBuffer->resource.get(), 0, sizeof(uint32_t) * kInstanceCountIndex, 0, 0, countBuffer->resource.get(), 0, &countBox);
-//
-//		// Unbind everything this pass bound, so the vertex shader can read the list
-//		// it just produced and the next compute dispatch starts from a clean slate.
-//		// The post FX backup does not cover compute stage bindings.
-//		ID3D11UnorderedAccessView* nullCullViews[] = { nullptr, nullptr };
-//		context->CSSetUnorderedAccessViews(0, 2, nullCullViews, nullptr);
-//		ID3D11ShaderResourceView* nullCullParticleViews[] = { nullptr };
-//		context->CSSetShaderResources(0, 1, nullCullParticleViews);
-//		ID3D11Buffer* nullCullConstantBuffers[] = { nullptr, nullptr };
-//		context->CSSetConstantBuffers(0, 2, nullCullConstantBuffers);
-//		context->CSSetShader(nullptr, nullptr, 0);
-//
-//		// Read the survivor count back for the settings UI. The copy has to happen after
-//		// the unbind above, because a resource cannot be copied while it is still bound as
-//		// a UAV. A readback stalls the pipeline until the frame the culling pass wrote is
-//		// done, so it only runs while the panel that shows the number is open (DrawSettings
-//		// sets the flag). The count the draw itself uses was already published to the
-//		// indirect arguments by the copy above, so nothing here is on the draw's path.
-//		if (countStagingBuffer && readbackCounts) {
-//			context->CopyResource(countStagingBuffer->resource.get(), countBuffer->resource.get());
-//			D3D11_MAPPED_SUBRESOURCE countMapping{};
-//			if (SUCCEEDED(context->Map(countStagingBuffer->resource.get(), 0, D3D11_MAP_READ, 0, &countMapping))) {
-//				std::memcpy(&visibleParticleCount, countMapping.pData, sizeof(uint32_t));
-//				context->Unmap(countStagingBuffer->resource.get(), 0);
-//			}
-//		}
-//
-//		profiler->EndPass();
-//	}
+	// Pass 1.5 (cull) runs inside the per emitter draw loop below, not here: the pool is
+	// hard partitioned per emitter, and CullCS.hlsl dispatches over one emitter's quota at
+	// a time, so each emitter needs its own counter clear, its own dispatch and its own
+	// indirect instance count immediately before its draw. A single pass over the whole
+	// pool could not do that without a per emitter segment table, which the pool design
+	// deliberately does not have (docs/design/emission-pool.md section 6.5).
 
 	// Pass 2: draw one camera facing quad per particle. The quad corners come from
 	// SV_VertexID and the particle from SV_InstanceID, which indexes either the
@@ -2382,16 +6815,35 @@ void GPUParticles::Draw()
 	{
 		profiler->BeginPass("GPUParticles::Render");
 
-		D3D11_TEXTURE2D_DESC mainTextureDesc{};
-		main.texture->GetDesc(&mainTextureDesc);
-		D3D11_VIEWPORT viewport{
-			0.0f,
-			0.0f,
-			static_cast<float>(mainTextureDesc.Width),
-			static_cast<float>(mainTextureDesc.Height),
-			0.0f,
-			1.0f
-		};
+		// Use the viewport the scene was rasterised with, NOT a full screen one
+		// built from the main texture. If the game renders into a sub rect
+		// (dynamic resolution), a full screen viewport maps NDC differently from
+		// the scene and shifts every particle by that difference.
+		//
+		// When the draw runs in the post processing pass, the viewport the engine
+		// has set up by then belongs to whatever the engine did last - the
+		// volumetric lighting pass runs at half resolution - so the scene's own
+		// viewport is the one that goes with the scene the particles are drawn
+		// into. It was captured at the end of the deferred pass for that reason.
+		D3D11_VIEWPORT viewport{};
+		bool haveViewport = false;
+		if (drawGate.HasViewport() && globals::state && drawGate.CapturedFrame() == globals::state->frameCount) {
+			const auto& captured = drawGate.Viewport();
+			if (captured.IsUsable()) {
+				viewport = D3D11_VIEWPORT{ captured.x, captured.y, captured.width, captured.height, captured.minDepth, captured.maxDepth };
+				haveViewport = true;
+			}
+		}
+		if (!haveViewport) {
+			UINT viewportCount = 1;
+			context->RSGetViewports(&viewportCount, &viewport);
+			haveViewport = viewportCount > 0 && viewport.Width > 0.0f && viewport.Height > 0.0f;
+		}
+		if (!haveViewport) {
+			D3D11_TEXTURE2D_DESC mainTextureDesc{};
+			main.texture->GetDesc(&mainTextureDesc);
+			viewport = D3D11_VIEWPORT{ 0.0f, 0.0f, static_cast<float>(mainTextureDesc.Width), static_cast<float>(mainTextureDesc.Height), 0.0f, 1.0f };
+		}
 
 		// TEMP DIAGNOSTIC (docs/particle-emission-pool.md section 17, probe I5 - PLAN.md section
 		// 31.3's grid, live again): locate the particle cluster on
@@ -2489,20 +6941,9 @@ void GPUParticles::Draw()
 		// The decision is per emitter ([Emitter] DepthTest: Inherit follows the panel's master
 		// toggle, On / Off override it), so the depth *state* is swapped inside the loop below;
 		// the view is bound once here, and only when some emitter actually asked for occlusion.
-		auto emitterOccluded = [this](const EmitterDefinition& a_definition) {
-			switch (a_definition.depthTest) {
-			case DepthTest::On:
-				return true;
-			case DepthTest::Off:
-				return false;
-			case DepthTest::Inherit:
-			default:
-				return settings.DepthOcclusion;
-			}
-		};
 		bool anyEmitterOccluded = false;
 		for (const auto& definition : emitters)
-			anyEmitterOccluded = anyEmitterOccluded || emitterOccluded(definition);
+			anyEmitterOccluded = anyEmitterOccluded || EmitterOccluded(definition);
 
 		// Clamped rather than trusted: the settings file is hand editable, and this value is
 		// also the index into occludeDepthStates.
@@ -2520,6 +6961,77 @@ void GPUParticles::Draw()
 			}
 			if (occludeDepthStates[depthFuncIndex])
 				mainDSV = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].views[0];
+		}
+
+		// The depth stencil view has to match the render target it is bound
+		// beside: D3D11 requires the same dimensions and the same sample count,
+		// and a view that does not match is undefined behaviour rather than an
+		// error the driver would report. The draw now happens in the post
+		// processing pass, where the render target and the depth buffer are not
+		// guaranteed to have been resized together, so the pair is checked
+		// here.
+		//
+		// A mismatch does NOT fall back to drawing without the depth test: the
+		// particles would then be drawn straight through the geometry, which is
+		// the one thing the depth test is there to prevent. The frame's render
+		// is skipped instead. The simulation that already ran stays - it is not
+		// what the mismatch is about.
+		if (mainDSV && main.texture) {
+			ID3D11Resource* depthResource = nullptr;
+			ID3D11Resource* targetResource = nullptr;
+			mainDSV->GetResource(&depthResource);
+			main.RTV->GetResource(&targetResource);
+			bool compatible = false;
+			if (depthResource && targetResource) {
+				ID3D11Texture2D* depthTexture = nullptr;
+				ID3D11Texture2D* targetTexture = nullptr;
+				if (SUCCEEDED(depthResource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&depthTexture))) &&
+					SUCCEEDED(targetResource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&targetTexture)))) {
+					D3D11_TEXTURE2D_DESC depthDesc{};
+					D3D11_TEXTURE2D_DESC targetDesc{};
+					depthTexture->GetDesc(&depthDesc);
+					targetTexture->GetDesc(&targetDesc);
+
+					// The views themselves: a render target view has to be a 2D one
+					// on the first mip, and the depth view has to be a 2D one on the
+					// first mip too, or the two describe different things.
+					D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+					D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+					main.RTV->GetDesc(&rtvDesc);
+					mainDSV->GetDesc(&dsvDesc);
+
+					compatible = depthDesc.Width == targetDesc.Width &&
+					             depthDesc.Height == targetDesc.Height &&
+					             depthDesc.SampleDesc.Count == targetDesc.SampleDesc.Count &&
+					             depthDesc.SampleDesc.Quality == targetDesc.SampleDesc.Quality &&
+					             rtvDesc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D &&
+					             rtvDesc.Texture2D.MipSlice == 0 &&
+					             dsvDesc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D &&
+					             dsvDesc.Texture2D.MipSlice == 0;
+				}
+				if (depthTexture)
+					depthTexture->Release();
+				if (targetTexture)
+					targetTexture->Release();
+			}
+			if (depthResource)
+				depthResource->Release();
+			if (targetResource)
+				targetResource->Release();
+			if (!compatible) {
+				// Once per transition, not once per frame: the message describes a
+				// configuration, and a configuration does not change from one
+				// frame to the next.
+				if (!depthIncompatibleLogged) {
+					depthIncompatibleLogged = true;
+					logger::warn("[GPU Particles] The depth buffer does not match the main render target; the particles are not drawn this frame");
+				}
+				profiler->EndPass();
+				return;
+			}
+			// The pair matches again, so the next mismatch is a new transition and
+			// has to be reported again.
+			depthIncompatibleLogged = false;
 		}
 
 		if (mainDSV && !depthDiagnosticsLogged) {
@@ -2566,6 +7078,24 @@ void GPUParticles::Draw()
 
 		ID3D11RenderTargetView* renderTargets[] = { main.RTV };
 		context->OMSetRenderTargets(1, renderTargets, mainDSV);
+
+		// Clip probe (see kClipProbeWords). Cleared before the draw and bound as output merger UAVs at
+		// slots 1 and 2, which is where RenderPS.hlsl publishes one fragment's view space position. The
+		// screen-space probe cannot resolve better than a hundred pixels per cell, so this is the only
+		// way to tell a small projection error from an exact one. It lives in the pixel stage because
+		// D3D11 exposes no vertex stage UAV slot. The payload is cleared to a NaN sentinel rather than
+		// to zero, so a missing write is distinguishable from a published zero; the flag says whether
+		// any fragment ran at all.
+		//
+		// Only on the frames the probe variant is actually bound: the shipping pixel shader does not
+		// declare these UAVs at all, and a pixel shader that writes to a UAV costs the pass its
+		// early-Z rejection (docs/issues/performance.md).
+		if (clipProbeActive && clipProbeBuffer && clipProbeBuffer->uav && clipProbeFlagBuffer && clipProbeFlagBuffer->uav) {
+			const UINT clipProbeSentinel[kClipProbeWords] = { 0x7FC00000u, 0x7FC00000u, 0x7FC00000u, 0x7FC00000u };
+			context->ClearUnorderedAccessViewUint(clipProbeBuffer->uav.get(), clipProbeSentinel);
+			const UINT clipProbeFlagZero[kClipProbeFlagWords] = {};
+			context->ClearUnorderedAccessViewUint(clipProbeFlagBuffer->uav.get(), clipProbeFlagZero);
+		}
 		context->RSSetViewports(1, &viewport);
 
 		// Defaults for the loop below: each emitter overrides the blend state, and the
@@ -2581,104 +7111,519 @@ void GPUParticles::Draw()
 		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
 		// Additive is the default here; each emitter overrides it (and the pixel shader
-		// that has to go with it) at the top of the draw loop below.
-		context->PSSetShader(renderPS.get(), nullptr, 0);
+		// that has to go with it) at the top of the draw loop below. The plain sprite
+		// shader is the additive one - its fade scales the brightness - and the clip
+		// probe variant is the same sprite maths with the probe's UAV writes compiled in.
+		context->PSSetShader(clipProbeActive ? renderPSProbe.get() : renderPS.get(), nullptr, 0);
 
-//		if (cullParticles) {
-//			// The compacted list variant indexes the visible list from SV_InstanceID,
-//			// so it reads both buffers: slots 0 and 1 match RenderVS.hlsl.
-//			context->VSSetShader(renderVSCulled.get(), nullptr, 0);
-//			ID3D11ShaderResourceView* culledParticleViews[] = { particleBuffer->srv.get(), visibleListBuffer->srv.get() };
-//			context->VSSetShaderResources(0, 2, culledParticleViews);
-//		} else {
-//			context->VSSetShader(renderVS.get(), nullptr, 0);
-//			ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get() };
-//			context->VSSetShaderResources(0, 1, particleViews);
-//		}
-		// Culling is disabled (see the cullParticles note above), so the full slot range
-		// variant always draws; the compacted list variant is kept above, commented.
-		context->VSSetShader(renderVS.get(), nullptr, 0);
-		ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get() };
-		context->VSSetShaderResources(0, 1, particleViews);
+		// The vertex shader is bound per emitter inside the loop below: with culling on it
+		// is the compacted list variant (and the visible list has to be re-bound after
+		// this emitter's cull), otherwise the full range variant. Nothing in this block
+		// depends on that choice.
 
-		// RenderVS still lifts the particle into clip space through the shared
-		// CameraView / CameraProj matrices in FrameBuffer (register(b12));
-		// DeferredPasses only binds that layout for its compute stage, so bind it for
-		// the vertex shader here as well instead of relying on whatever the engine
-		// last left in slot 12. The camera *position* is deliberately not taken from
-		// this block: RenderVS reads it from our own b1 instead, because the engine's
-		// per frame buffer does not reliably hold the active camera's position when
-		// the vertex shader runs. The buffer is the engine's own, so leaving it bound
-		// afterwards is harmless.
+		// The vertex stage reads no engine per frame data at all any more: RenderVS.hlsl projects
+		// with the matrices in our own per frame block (b1) and the position in the same block,
+		// so the draw is independent of whatever the engine left in register(b12). The pixel
+		// stage still gets the engine's buffer because ExponentialHeightFog.hlsli compiles
+		// references to FrameBuffer::CameraViewProj; the NoVolumetric path this pass takes never
+		// evaluates them, and the buffer belongs to the engine, so leaving it bound is harmless.
 		ID3D11Buffer* frameBuffers[] = { *globals::game::perFrame };
-		context->VSSetConstantBuffers(12, 1, frameBuffers);
-		// The pixel shader samples exponential height fog, whose scene depth probe
-		// needs FrameBuffer::CameraViewProj (register(b12)) as well, so bind it for
-		// the pixel stage too. The buffer belongs to the engine, so leaving it
-		// bound afterwards is harmless (same as the vertex stage binding above).
 		context->PSSetConstantBuffers(12, 1, frameBuffers);
 
-		// One draw per emitter, in the same load order the pool was partitioned in.
-		// The emitter block is re-published before each draw, so both stages see that
-		// emitter's textureIndex. StartInstanceLocation is deliberately left at 0:
-		// per D3D semantics it does NOT raise SV_InstanceID's start value, so passing
-		// the emitter's slotBase here made every draw read emitter 0's slots (proven
-		// in game - three offset draws all rendered emitter 0). RenderVS.hlsl instead
-		// lifts SV_InstanceID into the pool by adding this emitter's slotBase itself,
-		// which it already receives in the emitter block. Slot 0 is the emitter block
-		// RenderVS.hlsl / RenderPS.hlsl read; slot 1 is the per frame block RenderVS.hlsl
-		// takes its camera position from (b1).
-//		// The instance count is whatever the culling pass published, so the CPU does
-//		// not need to know how many particles survived.
+		// The lighting's own constant blocks: the shared data block (b5) and the
+		// feature data block (b6). The particle's pixel shader reads the SH ambient
+		// and the sun's colour out of the shared data block
+		// (Common/SharedData.hlsli: cbuffer SharedData : register(b5)) and the
+		// linear lighting and the skylighting settings out of the feature data
+		// block (cbuffer FeatureData : register(b6)).
+		//
+		// Both slots used to be left over from whatever pass ran before this one:
+		// the particle pass never bound them, so the lighting read whatever the
+		// previous pass happened to leave there. They are bound explicitly now and
+		// this pass owns them - the guards put the engine's own bindings back when
+		// the pass is done, so the pass that comes after this one still sees the
+		// bindings it expects. The deferred composite binds the very same two
+		// blocks this way (Deferred.cpp:736-737).
+		ScopedPixelConstantBufferSlot sharedDataConstantSlot(context, 5);
+		ScopedPixelConstantBufferSlot featureDataConstantSlot(context, 6);
+		if (globals::state && globals::state->sharedDataCB && globals::state->featureDataCB) {
+			ID3D11Buffer* sharedDataBuffers[] = { globals::state->sharedDataCB->CB() };
+			context->PSSetConstantBuffers(5, 1, sharedDataBuffers);
+			ID3D11Buffer* featureDataBuffers[] = { globals::state->featureDataCB->CB() };
+			context->PSSetConstantBuffers(6, 1, featureDataBuffers);
+		}
+
+		// The lighting inputs. Every one of them belongs to a feature that may not be
+		// loaded, and every one of them may be empty even when it is: the SSGI
+		// textures hold nothing while the feature has nothing to say, and the shadow
+		// map is only published when the engine rendered a shadow map.
+		//
+		// They are bound anyway - a null view is the documented way of saying "this
+		// input is not there", and the shader's own degradation paths handle it. The
+		// slots past the shared backup's sixteen (t18 and t98) are saved and put back
+		// by the guards, so the pass leaves the engine's own bindings alone.
+		//
+		// The shadow map is the one the volumetric shadow feature published in its own
+		// slot, so it is exactly the map the engine's other consumers read - and it is
+		// null when there is no map, which is the case the shader has to survive.
+		ScopedPixelResourceSlot sharedShadowMapSlot(context, VolumetricShadows::kSharedShadowMapShaderSlot);
+		ScopedPixelResourceSlot directionalShadowLightsSlot(context, kDirectionalShadowLightsShaderSlot);
+
+		// The screen space GI textures. The feature hands out four of them - the
+		// occlusion, the indirect light's Y and CoCg, and the specular GI - and only
+		// the two indirect light ones belong to the diffuse lighting now: the screen
+		// space AO describes the self occlusion of the opaque surface BEHIND the
+		// sprite, so it is that surface's number and not the particle's
+		// (docs/design/particle-lighting.md section 4.4). The tuple is indexed rather
+		// than destructured, so the ones that are not used do not have to be named.
+		auto ssgiTextures = globals::features::screenSpaceGI.GetOutputTextures();
+		ID3D11ShaderResourceView* ssgiViews[] = {
+			std::get<1>(ssgiTextures),
+			std::get<2>(ssgiTextures)
+		};
+		context->PSSetShaderResources(11, 2, ssgiViews);
+
+		// The skylighting probe grid: the sky's visibility at the particle's own
+		// position. The pixel shader declares it in slot fifty, which is outside the
+		// shared backup's sixteen, so the guard saves the engine's own binding and
+		// puts it back when the pass is done.
+		//
+		// A null view is the documented way of saying "this input is not there", and
+		// the shader's own degradation path handles it: without the probe the sky's
+		// visibility is one and the ambient is not reduced.
+		ScopedPixelResourceSlot skylightingProbeSlot(context, kSkylightingProbeShaderSlot);
+		ID3D11ShaderResourceView* skylightingProbeView = nullptr;
+		if (globals::features::skylighting.loaded && globals::features::skylighting.texProbeArray)
+			skylightingProbeView = globals::features::skylighting.texProbeArray->srv.get();
+		context->PSSetShaderResources(kSkylightingProbeShaderSlot, 1, &skylightingProbeView);
+
+		ID3D11ShaderResourceView* sharedShadowMapView = sharedShadowMapSlot.Saved();
+		context->PSSetShaderResources(VolumetricShadows::kSharedShadowMapShaderSlot, 1, &sharedShadowMapView);
+
+		ID3D11ShaderResourceView* directionalShadowLightsView =
+			globals::deferred && globals::deferred->directionalShadowLights ? globals::deferred->directionalShadowLights->srv.get() : nullptr;
+		context->PSSetShaderResources(kDirectionalShadowLightsShaderSlot, 1, &directionalShadowLightsView);
+
+		// The per emitter data the draws read: the curves, the sprite's slice and the
+		// soft particle distances. The grouped draw has no per emitter constant buffer
+		// to bind, so it looks them up in this buffer by the index the particle
+		// carries.
+		//
+		// The shadow strength travels with it: it is 1 only while the shadow map and
+		// the directional shadow data are both there, so a frame without them leaves
+		// the particles unshadowed instead of reading a shadow that is not there.
+		//
+		// The same answer is kept for the panel: the shadow diagnostic draws magenta
+		// when the shadow is not there, and the panel says which of the three things
+		// it needs is missing.
+		lastFrameShadowAvailability = EvaluateShadowAvailability(sharedShadowMapView);
+		UploadEmitterRenderData(lastFrameShadowAvailability == ShadowAvailability::Available ? 1.0f : 0.0f);
+
+		// The anchor probe measures the SAME input, so the frame's answer
+		// applies to it too: with no shadow input there is nothing to measure,
+		// and the panel must not keep an older valid reading on screen as if
+		// it were current.
+		if (lastFrameShadowAvailability != ShadowAvailability::Available) {
+			shadowAnchorDiagnostics.haveValues = false;
+		}
+
+		// The sort is what makes the alpha modes usable. A missing sort - the shaders
+		// failed to compile, the buffers are gone, or the panel's switch is off -
+		// falls back to additive rather than dropping the emitters from the frame:
+		// additive is wrong for a smoke sprite, but it is stable, and an emitter that
+		// flickers is worse than one that is too bright.
+		//
+		// The biggest group of this frame is what the sort buffers have to be able
+		// to hold, so it goes into the check: a rebuild that failed leaves the
+		// previous (smaller) buffers in place, and drawing a group from a list that
+		// is too short would have the vertex shader read past its end.
+		uint32_t maxGroupEntries = 0;
+		for (const auto& group : renderGroups)
+			maxGroupEntries = std::max(maxGroupEntries, group.totalEntries);
+
+		const bool sortReady = settings.DepthSort && renderVSSorted && renderPS &&
+			sortBuildCS && sortHistogramCS && sortScanCS && sortScatterCS &&
+			emitterRenderDataBuffer && emitterTextureArray &&
+			SortResourcesUsable(maxGroupEntries);
+
+		if (!sortReady && !sortFallbackReported) {
+			sortFallbackReported = true;
+			logger::warn("[GPU Particles] The depth sort is unavailable ({}); the alpha and premultiplied emitters are drawn additively instead",
+				!settings.DepthSort ? "the panel's Depth Sort switch is off" : "the sort shaders or buffers are missing");
+		}
+
+		// Which group each emitter belongs to, and which of those groups can be drawn
+		// the way they ask for. A group whose blend mode needs a shader variant that
+		// failed to compile falls back to additive as well.
+		constexpr uint32_t kNoGroup = 0xFFFFFFFFu;
+		std::vector<uint32_t> groupOfEmitter(emitters.size(), kNoGroup);
+		std::vector<bool> groupUsable(renderGroups.size(), false);
+		for (size_t groupIndex = 0; groupIndex < renderGroups.size(); ++groupIndex) {
+			const auto& group = renderGroups[groupIndex];
+			// Both alpha modes need the same two things: the premultiplied shader variant
+			// (it is what applies the coverage fade) and the blend state that goes with it.
+			// Without them the group is drawn additively instead, which is wrong but stable.
+			const bool usable = sortReady && renderPSPremultiplied && premultipliedBlendState;
+			groupUsable[groupIndex] = usable;
+
+			for (uint32_t emitterIndex : group.emitters)
+				groupOfEmitter[emitterIndex] = static_cast<uint32_t>(groupIndex);
+		}
+
+		// The sprite and the per emitter table, bound once: both draws read them the
+		// same way. The pixel shader branches on the slice number before it samples,
+		// so an emitter without a sprite never reads the array.
+		ID3D11ShaderResourceView* spriteViews[] = { emitterTextureArray ? emitterTextureArray->srv.get() : nullptr };
+		context->PSSetShaderResources(0, 1, spriteViews);
+		ID3D11ShaderResourceView* renderDataViews[] = { emitterRenderDataBuffer ? emitterRenderDataBuffer->SRV() : nullptr };
+		context->PSSetShaderResources(1, 1, renderDataViews);
+
+		// The sprite sampler RenderPS.hlsl reads at s1. The slot is saved and put back
+		// at the end of this pass, because the state backup this feature draws inside
+		// only covers the pixel shader's sampler 0 (docs/issues/texture-array.md).
+		ScopedPixelSamplerSlot spriteSamplerSlot(context, 1);
+		ID3D11SamplerState* spriteSampler = linearClampSampler.get();
+		context->PSSetSamplers(1, 1, &spriteSampler);
+
+		// Clip probe: RenderPS.hlsl publishes one fragment's view space position (OM UAV slots 1
+		// and 2), so the number that comes back is the shader's own output rather than something
+		// inverted from a screen position afterwards. Only the probe variant of the pixel shader
+		// declares these UAVs, so they are only bound on the frames it is bound.
+		if (clipProbeActive && clipProbeBuffer && clipProbeBuffer->uav && clipProbeFlagBuffer && clipProbeFlagBuffer->uav) {
+			ID3D11UnorderedAccessView* probeViews[] = { clipProbeBuffer->uav.get(), clipProbeFlagBuffer->uav.get() };
+			context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 1, 2, probeViews, nullptr);
+		}
+
+		// The two constant buffers every draw of this pass reads: the per emitter
+		// block (b0) and the per frame block (b1). They are bound ONCE here, before
+		// any draw of this pass, because the two draw paths below are independent
+		// of each other and neither may depend on the other having run first.
+		//
+		// The binding used to happen inside the additive emitter loop, and the
+		// grouped draw below relied on it: an all-alpha (or all-premultiplied)
+		// configuration never entered the additive loop's body at all, so the
+		// group drew with whatever the engine had left in those slots. The per
+		// frame block is what the vertex shader projects with
+		// (GPUParticles_CameraView / CameraProj / CameraPosAdjust) and what the
+		// pixel shader reads its flags from, so the group projected with foreign
+		// matrices and the particles landed nowhere
+		// (docs/issues/deferred-state-backup.md).
+		//
+		// The per emitter block's CONTENT is per emitter: the loops below
+		// republish it with emitterCB->Update(), which maps the same buffer, so
+		// the binding made here stays valid for every emitter that follows.
+		ID3D11Buffer* renderConstantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+		context->VSSetConstantBuffers(0, 2, renderConstantBuffers);
+		// The pixel shader reads the soft particle UV probe out of the per frame
+		// block's spare dword. D3D11ScopedPostFxBackup restores pixel shader
+		// constant buffers 0..1 and shader resource view 0 afterwards, so none of
+		// these bindings has to be undone by hand.
+		context->PSSetConstantBuffers(0, 2, renderConstantBuffers);
+
+		// The additive emitters first, one draw each, in the same load order the pool
+		// was partitioned in. They are order independent, so they need neither a sort
+		// nor a group.
+		//
+		// StartInstanceLocation is deliberately left at 0: per D3D semantics it does
+		// NOT raise SV_InstanceID's start value, so passing the emitter's slotBase
+		// here made every draw read emitter 0's slots (proven in game - three offset
+		// draws all rendered emitter 0). RenderVS.hlsl instead lifts SV_InstanceID
+		// into the pool by adding this emitter's slotBase itself, which it already
+		// receives in the emitter block. Slot 0 is the emitter block RenderVS.hlsl
+		// reads; slot 1 is the per frame block RenderVS.hlsl takes its camera
+		// position from (b1).
+		//
+		// The cull pass and its per emitter "Visible after cull" readback are disabled
+		// (docs/design/culling-indirect.md section 20.16), so every emitter below draws its
+		// full slot range and no survivor count is collected.
 		for (size_t emitterIndex = 0; emitterIndex < emitters.size(); ++emitterIndex) {
 			const auto& definition = emitters[emitterIndex];
 			const uint32_t quota = definition.quota;
 			if (quota == 0)
 				continue;
 
-			// Per emitter blending, plus the sprite shader that matches it: the
-			// premultiplied mode has to have its colour premultiplied by the shader, so the
-			// two always change together. A missing variant (a failed compile, say) falls
-			// back to additive rather than dropping the emitter from the frame.
-			const bool premultiplied = definition.blendMode == BlendMode::Premultiplied &&
-			                           renderPSPremultiplied && premultipliedBlendState;
-			context->OMSetBlendState(premultiplied ? premultipliedBlendState.get() : additiveBlendState.get(), nullptr, 0xFFFFFFFF);
-			context->PSSetShader(premultiplied ? renderPSPremultiplied.get() : renderPS.get(), nullptr, 0);
+			// The emitters of a group the group loop draws are drawn there, not here.
+			// The ones whose group fell back are drawn additively instead.
+			const uint32_t groupIndex = groupOfEmitter[emitterIndex];
+			const bool drawnAsGroup = groupIndex != kNoGroup && groupUsable[groupIndex];
+			if (definition.blendMode != BlendMode::Additive && drawnAsGroup)
+				continue;
 
-			// Occlusion follows the same per emitter rule as the blend state above: swap between
-			// the state that tests and the explicit "no test, no write" one (noDepthState, not
-			// nullptr - see its note above). An emitter only ever gets the testing state when
-			// the depth stencil view was actually obtained, because a depth state without a
-			// view tests nothing anyway; the conservative default says so out loud.
-			context->OMSetDepthStencilState(emitterOccluded(definition) && mainDSV ? occludeDepthStates[depthFuncIndex].get() : noDepthState, 0);
+			// The additive mode uses the plain sprite shader - the one whose fade scales
+			// the brightness, because the additive blend has no alpha term - and needs no
+			// sort. The same shader is what an alpha emitter falls back to when its group
+			// cannot be drawn, and it is drawn with the additive blend state then too, so
+			// the two always agree.
+			context->OMSetBlendState(additiveBlendState.get(), nullptr, 0xFFFFFFFF);
+			context->PSSetShader(clipProbeActive ? renderPSProbe.get() : renderPS.get(), nullptr, 0);
+
+			// Occlusion follows the same per emitter rule as the blend state: swap
+			// between the state that tests and the explicit "no test, no write" one
+			// (noDepthState, not nullptr - see its note above). An emitter only ever
+			// gets the testing state when the depth stencil view was actually
+			// obtained, because a depth state without a view tests nothing anyway;
+			// the conservative default says so out loud.
+			context->OMSetDepthStencilState(EmitterOccluded(definition) && mainDSV ? occludeDepthStates[depthFuncIndex].get() : noDepthState, 0);
 
 			// Rebuild the emitter block this draw reads. previousWorldPosition is this
 			// frame's origin by now (the Emit/Simulate loop wrote it back), and the draw
 			// reads nothing that depends on the spawn count, so 0 is fine here.
 			emitterCB->Update(BuildEmitterData(definition, definition.previousWorldPosition, static_cast<uint32_t>(emitterIndex), definition.slotBase, 0));
 
-			ID3D11Buffer* renderConstantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
-			context->VSSetConstantBuffers(0, 2, renderConstantBuffers);
-			// The pixel shader reads textureIndex from the same emitter block, so it needs the
-			// buffer too. Slot 1 is the per frame block: RenderPS.hlsl reads the soft particle
-			// UV probe out of its spare dword. D3D11ScopedPostFxBackup restores pixel shader
-			// constant buffers 0..1 and shader resource view 0 afterwards, so none of these
-			// bindings has to be undone by hand.
-			context->PSSetConstantBuffers(0, 2, renderConstantBuffers);
+			// Pass 1.5 for THIS emitter: compact the slots of [slotBase, slotBase + quota)
+			// that are alive and on screen. It has to run here rather than once over the
+			// whole pool: the pool is hard partitioned, CullCS.hlsl takes the range from the
+			// emitter block, the counter is cleared per emitter, and the count it publishes
+			// is copied into the indirect argument block immediately before this emitter's
+			// draw. The cull is also what keeps dead slots out of the vertex shader, which
+			// the full range path cannot do.
+			//
+			// TEMP DISABLED (2026-10-18): the engine / CS already culls off screen particles,
+			// so this pass bought nothing; enabling it also made the profiler's
+			// Upscaling::EncodeTexture time appear to accumulate
+			// (docs/design/culling-indirect.md section 20.16). Restore by deleting this
+			// #if 0 / #endif pair, re-adding the cullParticles gate near the top of Draw() and
+			// re-enabling the two shader compiles in CreateShaders().
+#if 0
+			if (cullParticles) {
+				profiler->BeginPass("GPUParticles::Cull");
 
-			// Null when the emitter declares no texture. The pixel shader branches on
-			// textureIndex before it samples, so a null view is never read.
-			ID3D11ShaderResourceView* textureViews[] = { particleTexture.get() };
-			context->PSSetShaderResources(0, 1, textureViews);
+				// Reset the counter: InterlockedAdd advances it once per surviving particle,
+				// so it ends up holding this emitter's visible list length.
+				const UINT zeroInstanceCount[4] = { 0u, 0u, 0u, 0u };
+				context->ClearUnorderedAccessViewUint(countBuffer->uav.get(), zeroInstanceCount);
 
-			// StartInstanceLocation is 0 on purpose: it does not offset SV_InstanceID,
-			// so RenderVS.hlsl adds this emitter's slotBase itself (see the comment
-			// above the loop).
+				context->CSSetShader(cullCS.get(), nullptr, 0);
+
+				// Slots 0 and 1 match the declarations in CullCS.hlsl: the counter, then the
+				// compact list it fills.
+				ID3D11UnorderedAccessView* cullViews[] = { countBuffer->uav.get(), visibleListBuffer->uav.get() };
+				context->CSSetUnorderedAccessViews(0, 2, cullViews, nullptr);
+
+				ID3D11ShaderResourceView* cullParticleViews[] = { particleBuffer->srv.get() };
+				context->CSSetShaderResources(0, 1, cullParticleViews);
+
+				ID3D11Buffer* cullConstantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+				context->CSSetConstantBuffers(0, 2, cullConstantBuffers);
+
+				// CullCS.hlsl reads no register(b12): the camera position and the matrices its
+				// planes come from are in our own b0 / b1 blocks, the same ones the vertex
+				// shader projects with. Nothing has to be bound at slot 12 here.
+
+				// One thread per slot of this emitter's quota. CullCS.hlsl lifts the thread id
+				// into the pool with emitter.slotBase itself.
+				context->Dispatch((quota + kThreadGroupSize - 1) / kThreadGroupSize, 1, 1);
+
+				// Unbind before reading: a UAV cannot stay bound while the vertex shader reads
+				// the list it produced, and the post FX backup does not cover compute stage
+				// bindings, so this is done by hand.
+				ID3D11UnorderedAccessView* nullCullViews[] = { nullptr, nullptr };
+				context->CSSetUnorderedAccessViews(0, 2, nullCullViews, nullptr);
+				ID3D11ShaderResourceView* nullCullParticleViews[] = { nullptr };
+				context->CSSetShaderResources(0, 1, nullCullParticleViews);
+				ID3D11Buffer* nullCullConstantBuffers[] = { nullptr, nullptr };
+				context->CSSetConstantBuffers(0, 2, nullCullConstantBuffers);
+				context->CSSetShader(nullptr, nullptr, 0);
+
+				// Move the counter into the instance count slot of the indirect argument
+				// block. The vertex count was seeded once (4) and stays put, so only the
+				// second uint is copied.
+				const D3D11_BOX countBox{ 0, 0, 0, sizeof(uint32_t), 1, 1 };
+				context->CopySubresourceRegion(indirectArgsBuffer->resource.get(), 0, sizeof(uint32_t) * kInstanceCountIndex, 0, 0, countBuffer->resource.get(), 0, &countBox);
+
+				// The panel's readback. It stalls the pipeline, so it only runs on frames
+				// DrawSettings asked for; the count the draw itself uses was already
+				// published above, so nothing here is on the draw's path.
+				if (countStagingBuffer && readbackCounts) {
+					context->CopyResource(countStagingBuffer->resource.get(), countBuffer->resource.get());
+					D3D11_MAPPED_SUBRESOURCE countMapping{};
+					if (SUCCEEDED(context->Map(countStagingBuffer->resource.get(), 0, D3D11_MAP_READ, 0, &countMapping))) {
+						uint32_t visibleCount = 0;
+						std::memcpy(&visibleCount, countMapping.pData, sizeof(uint32_t));
+						context->Unmap(countStagingBuffer->resource.get(), 0);
+						frameVisibleCount += visibleCount;
+						frameVisibleCountValid = true;
+					}
+				}
+
+				profiler->EndPass();
+			}
+#endif // TEMP DISABLED: per emitter cull pass, see docs/design/culling-indirect.md section 20.16
+
+// The vertex shader for this emitter. Culling is disabled, so the full range
+			// variant always draws; the compacted list variant and the visible list binding
+			// are kept, commented, next to it.
+//			if (cullParticles) {
+//				context->VSSetShader(renderVSCulled.get(), nullptr, 0);
+//				ID3D11ShaderResourceView* culledParticleViews[] = { particleBuffer->srv.get(), visibleListBuffer->srv.get() };
+//				context->VSSetShaderResources(0, 2, culledParticleViews);
+//			} else {
+//				context->VSSetShader(renderVS.get(), nullptr, 0);
+//				ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get() };
+//				context->VSSetShaderResources(0, 1, particleViews);
+//			}
+			context->VSSetShader(renderVS.get(), nullptr, 0);
+			// Slot 0 is the particle buffer. The unsorted variant lifts SV_InstanceID
+			// into the pool with the emitter's slotBase instead, which it reads out of
+			// the emitter block.
+			ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get(), nullptr };
+			context->VSSetShaderResources(0, 2, particleViews);
+
+			// The constant buffers this draw reads are bound once for the whole
+			// pass, above the two draw loops: b0 is the per emitter block (this
+			// emitter's, republished just above) and b1 is the per frame block.
+
+			// StartInstanceLocation is 0 on purpose: it does not offset SV_InstanceID, so
+			// RenderVS.hlsl adds this emitter's slotBase itself. Culling is disabled, so the
+			// full slot range is drawn; the indirect call is kept, commented, for the culled
+			// path.
+//			if (cullParticles)
+//				context->DrawInstancedIndirect(indirectArgsBuffer->resource.get(), 0);
+//			else
+//				context->DrawInstanced(4, quota, 0, 0);
 			context->DrawInstanced(4, quota, 0, 0);
+		}
+
+		// Then the alpha groups, one draw each. A group holds every emitter that
+		// shares its blend mode and its depth state, so the sprites of two
+		// overlapping emitters DO interleave by depth: they are one list, sorted
+		// back to front as a whole (docs/design/depth-sorting.md).
+		//
+		// The additive emitters go first: the two blend modes cannot be sorted against
+		// each other - they are different blend states, and a draw binds exactly one
+		// of them - so the order between them is a decision rather than a result. The
+		// alpha sprites being the last word on the frame reads as "the smoke sits in
+		// front of the glow".
+		for (size_t groupIndex = 0; groupIndex < renderGroups.size(); ++groupIndex) {
+			if (!groupUsable[groupIndex])
+				continue;
+
+			const auto& group = renderGroups[groupIndex];
+
+			// Both alpha modes draw with the SAME pair: the premultiplied sprite shader
+			// and the ONE / INV_SRC_ALPHA blend state. The variant is what tells the
+			// shader that a fade has to remove the sprite's coverage instead of its
+			// brightness, so the blend state and the shader always change together
+			// (docs/issues/blending-modes.md). The clip probe doubles the choice: the
+			// probe variant of the same sprite path.
+			context->OMSetBlendState(premultipliedBlendState.get(), nullptr, 0xFFFFFFFF);
+			context->PSSetShader(clipProbeActive ? renderPSPremultipliedProbe.get() : renderPSPremultiplied.get(), nullptr, 0);
+
+			// Occlusion is the group's: every emitter of it agrees on it.
+			context->OMSetDepthStencilState(group.occlude && mainDSV ? occludeDepthStates[depthFuncIndex].get() : noDepthState, 0);
+
+			// Sort the group's particles back to front, as one list.
+			profiler->BeginPass("GPUParticles::Sort");
+			SortRenderGroup(group);
+			profiler->EndPass();
+
+			// The grouped draw. Slot 0 is the particle buffer, slot 1 the group's
+			// sorted list, slot 2 the per emitter render data. The list holds the
+			// group's pool slots, so the vertex shader does not have to lift
+			// SV_InstanceID into the pool the way the per emitter draw does.
+			//
+			// The constant buffers are already bound - once for the whole pass,
+			// above the additive loop - and this path must not depend on the
+			// additive loop having run: an all-alpha configuration never enters
+			// that loop's body, and the group would then draw with the engine's
+			// leftovers instead of our own camera matrices.
+			//
+			// This draw reads the per frame block (b1: the camera matrices and the
+			// flags) but not the per emitter block (b0): the sorted vertex shader
+			// variant takes the emitter's curves, its origin and its index out of
+			// the render data buffer instead, so fxc strips the emitter block
+			// from that variant entirely. The block is still bound, so the draw
+			// does not depend on that stripping.
+			context->VSSetShader(renderVSSorted.get(), nullptr, 0);
+			ID3D11ShaderResourceView* sortedViews[] = { particleBuffer->srv.get(), sortSortedSlotBuffer->srv.get(), emitterRenderDataBuffer->SRV() };
+			context->VSSetShaderResources(0, 3, sortedViews);
+
+			context->DrawInstanced(4, group.totalEntries, 0, 0);
 		}
 
 		ID3D11RenderTargetView* nullRenderTargets[] = { nullptr };
 		context->OMSetRenderTargets(1, nullRenderTargets, nullptr);
+
+		// Unbind the clip probe UAVs before reading them back: a resource cannot be copied while it is
+		// still bound as an output, and D3D11ScopedPostFxBackup does not cover output merger UAVs.
+		if (clipProbeActive && clipProbeBuffer && clipProbeBuffer->uav && clipProbeFlagBuffer && clipProbeFlagBuffer->uav) {
+			ID3D11UnorderedAccessView* nullProbeViews[] = { nullptr, nullptr };
+			context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 1, 2, nullProbeViews, nullptr);
+		}
+
+		// What the vertex shader computed, straight out of the pixel stage (see kClipProbeWords). The
+		// payload is the view space position and positionCS.w of ONE fragment - the four floats were
+		// published by a single 128 bit atomic exchange, so they cannot be mixed - and the flag says
+		// whether any fragment ran at all. The pointers are named because a missing line has to be
+		// distinguishable from a line reporting zeroes.
+		//
+		// The read back only runs on the frames the probe variant was bound: without it the buffer
+		// still holds the last probe's values, and copying them back would report a stale frame.
+		if (clipProbeActive && (!clipProbeStaging || !clipProbeBuffer || !clipProbeBuffer->uav || !clipProbeFlagStaging || !clipProbeFlagBuffer || !clipProbeFlagBuffer->uav)) {
+			logger::warn("[GPU Particles] DIAGV clipProbe unavailable staging={} buffer={} uav={} flagStaging={} flagBuffer={} flagUav={}",
+				static_cast<const void*>(clipProbeStaging ? clipProbeStaging->resource.get() : nullptr),
+				static_cast<const void*>(clipProbeBuffer ? clipProbeBuffer->resource.get() : nullptr),
+				static_cast<const void*>(clipProbeBuffer ? clipProbeBuffer->uav.get() : nullptr),
+				static_cast<const void*>(clipProbeFlagStaging ? clipProbeFlagStaging->resource.get() : nullptr),
+				static_cast<const void*>(clipProbeFlagBuffer ? clipProbeFlagBuffer->resource.get() : nullptr),
+				static_cast<const void*>(clipProbeFlagBuffer ? clipProbeFlagBuffer->uav.get() : nullptr));
+		} else if (clipProbeActive) {
+			context->CopyResource(clipProbeStaging->resource.get(), clipProbeBuffer->resource.get());
+			context->CopyResource(clipProbeFlagStaging->resource.get(), clipProbeFlagBuffer->resource.get());
+
+			float payload[kClipProbeWords] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			bool havePayload = false;
+			D3D11_MAPPED_SUBRESOURCE clipMapped{};
+			if (SUCCEEDED(context->Map(clipProbeStaging->resource.get(), 0, D3D11_MAP_READ, 0, &clipMapped))) {
+				std::memcpy(payload, clipMapped.pData, sizeof(payload));
+				context->Unmap(clipProbeStaging->resource.get(), 0);
+				havePayload = true;
+			}
+
+			uint32_t flag = 0;
+			D3D11_MAPPED_SUBRESOURCE flagMapped{};
+			if (SUCCEEDED(context->Map(clipProbeFlagStaging->resource.get(), 0, D3D11_MAP_READ, 0, &flagMapped))) {
+				flag = *static_cast<const uint32_t*>(flagMapped.pData);
+				context->Unmap(clipProbeFlagStaging->resource.get(), 0);
+			}
+
+			// The probe carries the quad centre NDC in x,y now (RenderVS/RenderPS), so this is
+			// directly comparable with the CPU projection the overlay draws.
+			lastProbeNdc = float2(payload[0], payload[1]);
+			lastProbeValid = (flag != 0u);
+			logger::info("[GPU Particles] DIAGV gpuCentreNdc=({:.4f},{:.4f}) pixel=({:.1f},{:.1f}) wrote={} z={:.3f} clipW={:.3f}",
+				payload[0], payload[1],
+				(payload[0] * 0.5 + 0.5) * 2560.0, (0.5 - payload[1] * 0.5) * 1440.0,
+				flag != 0u, payload[2], payload[3]);
+			(void)havePayload;
+		}
+
+		// The anchor follows its node. The position is refreshed HERE, before the
+		// probe uploads it, so the measurement is taken at the node's current
+		// place and not at the one it had when the anchor was bound.
+		UpdateShadowAnchorFollow();
+
+		// The fixed world anchor probe. It runs HERE, at the end of the particle
+		// pass, for two reasons: the four resources it reads - the shared data
+		// block, the engine's per frame block, the shadow map and the
+		// directional shadow data - are the ones the particle pass has bound, and
+		// they are the very same four the production shadow path reads; and the
+		// probe is a pass of its own, so the particle draw never binds a UAV and
+		// keeps its early-Z rejection.
+		//
+		// It is LOW FREQUENCY on purpose: the probe measures one point, and the
+		// point does not move, so a few measurements a second are plenty. A probe
+		// that ran every frame would cost a copy and a read back every frame for
+		// numbers that change only when the camera turns.
+		if (shadowAnchorDiagnostics.enabled && shadowAnchorDiagnostics.captured && !anchorProbeFailed &&
+			!anchorProbePending && (frameIndex % kAnchorProbeInterval) == 0) {
+			RunShadowAnchorProbe();
+		}
+		// The read back is separate from the run, and it never waits: a copy that
+		// has not reached the GPU yet is skipped and read on a later frame.
+		if (shadowAnchorDiagnostics.enabled && shadowAnchorDiagnostics.captured && !anchorProbeFailed &&
+			anchorProbePending && frameIndex != anchorProbeFrame)
+			ReadBackShadowAnchor();
 
 		// TEMP DIAGNOSTIC (docs/particle-emission-pool.md section 17, probe I5): compare the grid captured before
 		// the draw with the one captured now. The difference is the particles alone, so
@@ -2724,29 +7669,22 @@ void GPUParticles::Draw()
 			}
 		}
 
-		// Binding a depth stencil view unbinds any shader resource view of the same texture
-		// (D3D11 does not let a texture be read and written at once), so if the scene depth SRV
-		// the deferred chain published at t17 is a view of the main depth buffer, this draw
-		// dropped it. The one line diagnostic above said whether that is the case; this puts the
-		// binding back either way, so the passes that run after this one - and the next frame -
-		// see what they expect instead of a null slot. Re-binding a different texture (Terrain
-		// Blending's 16 bit depth copy) is a no-op.
-		if (mainDSV) {
-			if (auto* sceneDepthSRV = Util::GetCurrentSceneDepthSRV(true))
-				context->PSSetShaderResources(17, 1, &sceneDepthSRV);
-		}
+		// Binding a depth stencil view unbinds any shader resource view of the same
+		// texture (D3D11 does not let a texture be read and written at once), so
+		// the scene depth SRV the deferred chain published at t17 may have been
+		// dropped by the draw. It does not have to be put back by hand: the state
+		// guard restores the slot to the value it had on entry, which is that same
+		// view. Forcing a new binding there instead would replace the engine's
+		// own view with whatever the helper reports at that moment
+		// (docs/issues/deferred-state-backup.md).
 
 		profiler->EndPass();
 	}
 
-	stateBackup.Restore(context);
-	stateBackup.Release();
-
-	// D3D11ScopedPostFxBackup does not capture the vertex shader SRV/CB we bound,
-	// so clear them explicitly to avoid leaking the particle buffer, the visible
-	// list and the emitter CB into the next deferred draw.
-	ID3D11ShaderResourceView* nullParticleViews[] = { nullptr, nullptr };
-	context->VSSetShaderResources(0, 2, nullParticleViews);
-	ID3D11Buffer* nullRenderCBs[] = { nullptr, nullptr };
-	context->VSSetConstantBuffers(0, 2, nullRenderCBs);
+	// The whole exit sequence: the particle's own bindings go first, then the
+	// engine's bindings go back - the shared backup's render targets, the slots it
+	// covers and the ones it does not.
+	particleSlots.RestoreAll();
 }
+
+#undef I18N_KEY_PREFIX

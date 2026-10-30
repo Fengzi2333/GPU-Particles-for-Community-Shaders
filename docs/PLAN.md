@@ -42,15 +42,31 @@
    （Per-Particle 状态 + Per-Emitter 参数）；**排序仅 alpha 需要，additive 跳过**。
 8. 与 CS 的能力分工对照（哪些**直接复用 / 参考改写 / 自研**）见配套速查表
    [`reference/CS-feature-map.md`](./reference/CS-feature-map.md)——**避免重复造轮子**。
-9. **当前状态（截至 2026-10-10）**：MVP 闭环已在游戏内画出粒子；方向 A 三项功能完善已落地
+9. **当前状态（截至 2026-10-22）**：MVP 闭环已在游戏内画出粒子；方向 A 三项功能完善已落地
    （贴图 / 软粒子 / 曲线，见 [`design/appearance-features.md`](./design/appearance-features.md)）；
    **性能问题已定位并修复** —— 根因是 `GPUParticles::Reset()` 被 CS 每帧调用（`Present` hook）
    而每帧重建资源 + 重编译 3 个 shader（56-57 → 13-14 fps），修复后实机 **55-56 fps**、日志零
    `Failed to compile shader`，见 [`issues/performance.md`](./issues/performance.md)；
    发射子系统与全局粒子池重构（D1/D2/D4/D5/D6/D7/D8）已实现，见
    [`design/emission-pool.md`](./design/emission-pool.md)；
-   相机 / 坐标空间长链的排查（含仍未闭合的「粒子相对地形漂移」，下一步靠干预式探针）见
-   [`issues/camera-space-saga.md`](./issues/camera-space-saga.md) 与 [`issues/debug-probes.md`](./issues/debug-probes.md)。
+   **每发射器贴图 + 数据驱动发射形状**（Sphere/Point/Box/Cone/Cylinder/PointCloud，Volume·Surface 可组合）
+   已落地，见 [`design/emitter-shapes.md`](./design/emitter-shapes.md)；
+   **相机 / 坐标空间长链已闭合** —— 「粒子相对地形漂移」的根因是粒子 pass 自设视口（NDC→像素），
+   改用引擎当前视口后位置正确，见 [`issues/camera-space-saga.md`](./issues/camera-space-saga.md) §40；
+   **节点附着**（发射源跟随引擎节点的世界变换）已落地，见
+   [`issues/node-attachment-test.md`](./issues/node-attachment-test.md)。
+   **深度排序与 `Alpha` 混合已落地**（2026-10-22）：自研 D3D11 计数排序（按相机距离分桶），
+   `Alpha` 终于可用，`Premultiplied` 一并纳入排序，见
+   [`design/depth-sorting.md`](./design/depth-sorting.md)。
+   **跨发射器全局 alpha 排序已恢复，1-7-3 后用户实机确认相关问题全部解决**
+   （2026-10-24）：同混合模式与深度状态的发射器共享列表与直方图，
+   合并为组级 draw；保留 `EmitterRenderData` 与 `Texture2DArray`。
+   见 [`design/depth-sorting.md`](./design/depth-sorting.md) §3.3 / §4 与
+   [`issues/global-alpha-sorting.md`](./issues/global-alpha-sorting.md)。
+   **仍未实现**：render mode 扩展（cross-billboard / ribbon / mesh）、碰撞、速度继承、
+   自旋 / 阻力 / UV 动画、运行期实例化、接收 CS 光照 / 阴影、Papyrus 开发者层接口。
+   **已实现但停用**：自建视锥剔除（引擎 / CS 剔除 + 硬件深度测试已够，见
+   [`design/culling-indirect.md`](./design/culling-indirect.md) §20.16）。
 10. **发射子系统与全局粒子池的重构设计（D1 / D2 / D4 / D5 / D6 / D7）**已独立成册：
     [`design/emission-pool.md`](./design/emission-pool.md)——**现状盘点 / 数据模型 / 改动清单 / 3 步实施顺序**
     都在其中；本文不再展开该线细节，只保留交叉引用。
@@ -118,12 +134,26 @@
 
 ## 7. 分阶段实施计划
 
-1. **MVP（范围：additive + 软粒子 + 视锥剔除）**：新 Feature `GPUParticles`，跑通
+> 状态快照（2026-10-25）：阶段 1 ✅ 完成；阶段 2 🟡 主体完成（Papyrus 接口后置）；阶段 3 🟡 部分完成（颜色来源、生命周期淡出、混合与组内排序已整体验收）；阶段 4 ⬜ 未开始。
+>
+> **当前优先级（用户决定，2026-10-25）**：先完善图形能力，Papyrus API 靠后。阶段编号不代表当前执行顺序；下一项具体图形 feature 尚未选定。
+
+1. **MVP（范围：additive + 软粒子 + 视锥剔除）** —— ✅ **已完成**：新 Feature `GPUParticles`，跑通
    "配置声明 emitter → 发射 / 模拟（含 Dead List）→ 视锥剔除 → instanced billboard 渲染"最短闭环
-   （先做固定世界坐标粒子柱 / 光团）。**只做 additive**，不碰半透明排序。
-2. **接口完善（配置优先）**：配置文件 emitter 参数完整化（生命周期 / 重力 / 颜色曲线 / 大小曲线 / 贴图 / 混合）+ **体积发射器**；底层 Papyrus API（仅开发者层）随后接入，支持动态触发 / 传位置。
-3. **能力扩展**：半透明排序（GPU Radix Sort / OIT）、碰撞、render mode（cross-billboard / ribbon / mesh）、接收 CS 光照 / 阴影、绑定游戏对象、真体积渲染模块。
-4. **生态**：文档 + 2~3 示例 + 配合内容 mod 推广。
+   （先做固定世界坐标粒子柱 / 光团）。这是历史 MVP 范围；当前已支持三种混合模式及渲染组内排序，自建视锥剔除保持停用。
+2. **接口完善（配置优先）** —— 🟡 **主体完成**：配置文件 emitter 参数完整化（生命周期 / 重力 / 颜色曲线 / 大小曲线 / 贴图 / 混合）+ **体积发射器**（数据驱动形状）；⬜ **底层 Papyrus API（仅开发者层）未做**，动态触发 / 传位置目前只能走 C++ API（`TriggerBurstByName` / `ByIndex` / `All`）。
+3. **能力扩展** —— 🟡 **部分完成**：✅ 绑定游戏对象（节点附着，见 [`issues/node-attachment-test.md`](./issues/node-attachment-test.md)）；
+   ✅ Alpha / Premultiplied 的渲染组内跨发射器排序（D3D11 深度分桶计数排序）；✅ 颜色来源选择、生命周期淡出与混合/排序已于 1-7-9 整体验收，见[验收记录](./issues/blending-modes.md#3107-实机回报2026-10-25)。
+   **后续图形能力（按用户决定的顺序，2026-10-25；2026-10-29 更新状态）**：
+   1. **接收 CS 光照 / 阴影与自发光** —— ✅ **已完成并实机验收**（2026-10-29，1-13-4）：用户确认粒子能正确接收光照、阴影，自发光也正确。
+      当前能力及边界见[粒子光照设计](./design/particle-lighting.md)，采样合同见[阴影采样合同](./design/lighting-parameter-audit.md#18-阴影采样与诊断的合同1-13-4)，现场闭环见[实机验收记录](./issues/camera-space-saga.md#实机验收2026-10-29)。
+      T2（运动矢量）、F3（粒子照亮环境）、T5（粒子中心反弹光）、L3（IBL / 集群点光）及 L4（粒子投射阴影）保留为独立后续扩展，不阻塞本项完成；F2（`Emissive`）不再列为待办。
+   2. **更多渲染形态**（cross-billboard / ribbon / mesh）—— 拖尾、流星、剑气、雨丝一类效果。
+   3. **碰撞** —— 火花落地弹开、粒子沿表面停留或消亡。
+   4. **真体积渲染** —— 厚雾 / 光柱在移动观察时仍有空间厚度。
+
+   跨混合模式统一逐粒子排序当前不支持，用户已接受组间覆盖限制。
+4. **生态**：文档 + 2~3 示例 + 配合内容 mod 推广 —— ⬜ **未开始**。
 
 ## 8. extern 依赖清单与定性
 
@@ -140,15 +170,20 @@
 - [x] Papyrus 工具链已放入 extern（见 [environment.md](./reference/environment.md)）。
 - [x] 体积光不走单张 billboard，见 [tech-design.md](./design/tech-design.md) §5.6 的两条路径设计。
 - [x] **系统架构**（见 [tech-design.md](./design/tech-design.md)）：5 阶段流水线；数据**两级分离**（Per-Particle + Per-Emitter）；
-  **Dead List** 回收；**additive 优先**（半透明排序延后）；深度 / pass 接驳用 CS 现成能力；视锥剔除。
+  **Dead List** 一帧延迟回收；Additive 先绘制，Alpha / Premultiplied 按渲染组排序后绘制；深度 / pass 接驳用 CS 现成能力；自建视锥剔除保持停用。
 - [x] **配置文件格式 = INI**，emitter 内容路径 = `Data\SKSE\Plugins\GPUParticles\Emitters\*.ini`。
-- [x] **MVP 混合模式 = `Additive`**（顺序无关，免排序）；`Alpha` 仍延后（需排序），`Premultiplied` 已于 2026-10-08 落地。
+- [x] **混合模式**：`Additive` / `Alpha` / `Premultiplied` 均已实现；后两者共用预乘材质与透明混合状态，按渲染组排序，见[深度排序设计](./design/depth-sorting.md)。
+- [x] **开发优先级（2026-10-25）**：先完善图形能力，Papyrus API 后置；不因阶段 2 尚有接口缺口而先开展 Papyrus 工作。
 
 ### 待办
 
-- [ ] 扩展 `Buffer.h`（或改用原生 D3D11）支持 append / consume UAV flag —— Dead List 前置条件
-  （见 [`reference/CS-feature-map.md`](./reference/CS-feature-map.md) §4）。**MVP 已用"死亡即重发"绕过**，
-  现由 [design/emission-pool.md](./design/emission-pool.md) 的"一帧延迟回收 freelist"承担该角色。
+- [x] **Dead List 回收能力已落地**：当前采用[一帧延迟回收 freelist](./design/emission-pool.md)，原先扩展 `Buffer.h` append / consume 的提案不再作为未完成前置任务。
+- [ ] **图形能力扩展优先**：顺序已定（用户决定，2026-10-25）——
+  ① 接收 CS 光照 / 阴影 → ② 更多渲染形态（cross-billboard / ribbon / mesh）→
+  ③ 碰撞 → ④ 真体积渲染。
+  **第 ① 项当前范围已完成**：接收光照、接收阴影与 `Emissive` 自发光已于 2026-10-29 经用户实机验收（1-13-4），见[验收记录](./issues/camera-space-saga.md#实机验收2026-10-29)。
+  不再将 F2 或本轮光照异常列为当前阻塞；后续实现项由用户另行决定，不因本次落档自动启动。独立扩展边界见[光照设计](./design/particle-lighting.md)。
+- [ ] **Papyrus API（仅开发者层，后置）**：保留为后续接口任务，当前不优先实施。
 - [x] 确定配置文件格式与 schema → **已定 INI**（原 JSON/INI 议题关闭）。
 - [x] 写文档：MVP 骨架蓝图（见 [design/mvp-blueprint.md](./design/mvp-blueprint.md)）。
 - [x] **落地 MVP 代码**：`GPUParticles` Feature 骨架 + "配置 → 模拟 → billboard" 最短闭环。
@@ -157,12 +192,27 @@
 - [x] **方向 A · 任务 1/2/3**（贴图 / 软粒子 / 4 点曲线）—— 见 [design/appearance-features.md](./design/appearance-features.md)。
 - [x] **性能归因与优化**：每帧 `Reset()` 重建 + 重编译 ⇒ 已修，见 [issues/performance.md](./issues/performance.md)。
 - [x] **多 emitter 同屏 + 每 emitter 独立 slot 区间** —— 见 [design/emission-pool.md](./design/emission-pool.md)（D2/D5/D7）。
-- [ ] `Alpha` 混合模式（需 GPU Radix Sort 前置）。
-- [x] 视锥剔除 + `DrawInstancedIndirect` —— **已实现**（死槽 + 视锥剔除 + GPU 侧计数），
-  见 [design/culling-indirect.md](./design/culling-indirect.md)；实机 fps 对照待跑。
+- [x] **每发射器贴图（D3）**：纹理注册表 + 每 emitter 独立 SRV，按路径去重 —— 见 [design/emitter-shapes.md](./design/emitter-shapes.md)。
+- [x] **数据驱动发射形状**：Sphere / Point / Box / Cone / Cylinder / PointCloud（CSV），
+  Volume / Surface 可任选或都选 —— 见 [design/emitter-shapes.md](./design/emitter-shapes.md)。
+- [ ] **Mesh 形状（蒙皮模型）** —— **2026-10-22 决定暂不做**：静态形状用 PointCloud 已够，
+  且便宜一个量级；只有「贴合会动的蒙皮模型」才非它不可，而那需要每帧传骨骼矩阵。
+  枚举值与表项保留（`implemented = false`）。取舍与将来要做的中间方案见
+  [design/emitter-shapes.md §2.4.1](./design/emitter-shapes.md)。
+- [x] `Alpha` 混合模式与跨发射器共享排序。
+  → **✅ 已实现（2026-10-22）**：自研 D3D11 计数排序（按相机距离分桶），非 FFX Parallel Sort
+  （它没有 DX11 后端）；`Premultiplied` 一并纳入排序。
+  → **✅ 已升级（2026-10-23，方案 B）**：排序粒度从 **每发射器** 改为 **每渲染组**，
+  跨发射器的全局 alpha 顺序**已实现**。
+  → **✅ 已恢复并实机验收（2026-10-24，1-7-3）**：用户确认跨发射器排序相关问题全部解决。
+  见 [design/depth-sorting.md](./design/depth-sorting.md) 与
+  [issues/global-alpha-sorting.md](./issues/global-alpha-sorting.md)。
+- [x] 视锥剔除 + `DrawInstancedIndirect` —— **已实现，但 2026-10-18 实机后再次停用**：引擎 / CS 自身剔除 +
+  硬件深度测试已覆盖可见性，自建剔除无收益，且开启时 `Upscaling::EncodeTexture` 计时出现未解释的累积。
+  **本项目不需要额外剔除**，代码整块保留注释。见 [design/culling-indirect.md](./design/culling-indirect.md) §20.16。
 - [ ] **深度遮挡 / 软粒子取样** 的两条老账已修，实机六条待验 —— 见 [issues/soft-particles-depth.md](./issues/soft-particles-depth.md)。
-- [ ] **相机 / 坐标空间「粒子相对地形漂移」** 仍未闭合 —— 下一步是干预式投影探针的实机切换，
-  见 [issues/camera-space-saga.md](./issues/camera-space-saga.md) 与 [issues/debug-probes.md](./issues/debug-probes.md)。
+- [x] **相机 / 坐标空间「粒子相对地形漂移」** 已闭合：根因是粒子 pass 自设视口（NDC→像素），
+  改用引擎当前视口后位置正确 —— 见 [issues/camera-space-saga.md](./issues/camera-space-saga.md) §40。
 
 ## 10. MVP 骨架蓝图（`GPUParticles` Feature）
 

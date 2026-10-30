@@ -58,6 +58,17 @@ public:
 	// Samplers
 	ID3D11SamplerState* linearSampler = nullptr;
 
+	/**
+	 * @brief The frame the shared shadow map was last written on, 0 if never.
+	 * @details Recorded by the PRODUCER - CopyShadowLightData() - so it is the frame
+	 * the map was written on and not a consumer's guess. The GPUParticles shadow
+	 * diagnostic prints it so "the map is stale" can be told apart from "the map is
+	 * wrong" (docs/design/lighting-parameter-audit.md).
+	 */
+	uint32_t shadowMapFrame = 0;
+	/** @brief Counts complete downsample/blur submissions, including multiple submissions in one frame; not GPU completion. */
+	uint64_t shadowMapGeneration = 0;
+
 	/** @brief Draws the ImGui settings panel for volumetric shadows. */
 	virtual void DrawSettings() override;
 	/** @brief Creates GPU resources including samplers, compute shaders, and shadow textures. */

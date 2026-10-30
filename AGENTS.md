@@ -1,0 +1,204 @@
+# AGENTS.md
+
+上古卷轴5 GPU 粒子系统 —— 在 Community Shaders 1.9.0 fork 上实现的 `GPUParticles` 图形 feature（基础设施/框架类 mod，供其他 mod 作者填充内容）。
+
+本文件是给 AI agent 看的项目定义。**上游 CS 的通用开发约定见 [`CommunityShaders/.claude/CLAUDE.md`](./CommunityShaders/.claude/CLAUDE.md)**（38KB，含 feature 生命周期、注册 5 步、资源命名、i18n、提交规范、发布分支模型）——本文件只做**提纯 + 本项目增量**，不重复搬运。
+
+---
+
+## 1. 工作边界（用户划定的硬约束，先读这条）
+
+> 唯一工作范围 = `D:\Documents\SSEMod\NewMod\`。
+
+| 范围内 | 范围外（不介入、不代劳、不擅自改动） |
+|---|---|
+| `CommunityShaders\` 内的 `src\`、`features\GPUParticles\`（C++/HLSL/ini）及配套构建配置 | Mod Organizer 2 的一切：`mods\`、`profiles\<profile>\modlist.txt`、`ModOrganizer.ini`；mod 的增删/启用/排序 |
+| configure / build / 产物生成（`CommunityShaders\build\<preset>\`） | 把产物装进 MO2 或游戏目录（部署动作本身） |
+| 打包成可部署形态（`build\ALL\gpuparticles-addon\`）+ `tools\*.bat` | 游戏启动与实机测试、运行期日志（`CommunityShaders.log`） |
+| `docs\` 全目录 | 实机环境判断：当前启用了哪些 mod、基础 CS 用哪个版本 |
+| `extern\`（**只读**：查 API / 对照上游，**不改、不编译**） | |
+
+- **需要实机验证的**：只输出「怎么验证」+「期望看到什么」（日志应出现哪一行、菜单应出现哪个开关），由用户执行后回报；据回报改代码/文档。
+- **疑似 MO2 侧问题**：只在文档里说明（现象 + 建议），**不动手改**。
+- 历史上曾直接改 MO2 环境（覆盖 mod 目录、新建 `GPUParticles-Addon`、备份 `modlist.txt`），这是越界，已记录在 `docs/PLAN.md` §15.4，**不再复现**。
+
+## 2. 目录结构
+
+```
+D:\Documents\SSEMod\NewMod\
+├── CommunityShaders\      CS 1.9.0 fork（工作副本）——代码、shader、编译都在这里
+├── extern\                NTFS Junction → D:\Documents\SSEMod\extern\ ——只读参考
+├── tools\                 本项目的构建/校验包装脚本（8 个 .bat）
+├── docs\                  文档中心（总纲 / design / reference / issues 四层）
+└── skse-clibng-template\  脚手架，当前未用
+```
+
+> ⚠️ **两个 `tools\` 目录，别搞混**：
+> - `tools\`（仓库根）= **本项目**的 8 个 `.bat` 包装脚本，构建与校验都从这里进。
+> - `CommunityShaders\tools\` = **上游 CS** 的 Python/PowerShell 工具（`extract-i18n.py`、`sort-i18n.py`、`feature_version_audit.py`、`verify-shader-refactor.ps1` 等）。调用时写全路径 `CommunityShaders\tools\...`，否则在根目录会找不到。
+
+- `CommunityShaders\` **不带 `.git`**（纯拷贝），因此 `CMakeLists.txt` 的 `git describe` 会命中本仓库，`Build version` 显示 NewMod 的短 hash（如 `f41b00f-dirty`）——**属预期**，仅影响版本字符串。
+- fork 与 `extern\CommunityShaders` 的 `VERSION` 均为 **1.9.0**，无漂移；本项目 = 「上游 1.9.0 + GPUParticles feature」，任何行为差异都能直接与上游对照排查。
+
+## 3. 构建与校验（本项目的实际门禁链）
+
+从 `D:\Documents\SSEMod\NewMod\` 执行：
+
+```bat
+tools\cs-build-task.bat        rem 【主门禁】增量编译 CommunityShaders 目标，输出到控制台，看 TASK_BUILD_EXIT=
+tools\cs-check-shaders.bat    rem 【HLSL 校验】fxc 逐 stage 检查 → 读 _shader-check.log 的 *_EXIT= 行
+tools\cs-prepare-shaders.bat  rem 把工作区 .hlsl 打包进 build\ALL\aio（改了 shader 必须跑）
+tools\cs-build-aio.bat        rem 产出完整部署树 build\ALL\aio\（前置：已跑过 cs-configure-all.bat）
+tools\cs-build-gpuparticles-addon.bat   rem 从 aio\ 抽增量包 → build\ALL\gpuparticles-addon\（前置：已跑过 cs-build-aio.bat）
+tools\cs-configure-all.bat    rem cmake -S . --preset=ALL（首次或预设变更时）
+tools\cs-fetch-submodules.bat rem 按固定 commit 钉住拉取 extern/Streamline-DX12 与 FidelityFX-SDK
+```
+
+**依赖顺序**：`cs-configure-all.bat` → `cs-build-aio.bat` → `cs-build-gpuparticles-addon.bat`。
+增量迭代只需 `cs-build-task.bat`（+ 改了 shader 就加 `cs-check-shaders.bat` / `cs-prepare-shaders.bat`）。
+
+`cs-fetch-submodules.bat` 不是普通 `git submodule update`：它按**固定 SHA** 钉住 Streamline-DX12（`a9ed1f58…`）与 FidelityFX-SDK（`d3fc8bcd…`）并带重试，目的是拿到与本项目兼容的确定版本。**不要改成"拉最新分支"**，也不要在无必要时重跑它（会覆盖 extern 内的本地状态）。
+
+**三条必须记住的门禁性质**：
+
+1. **HLSL 错误不会让 C++ 构建失败**。CS 在运行时才编译 shader（`Util::CompileShader` / `ShaderCache`），一个 HLSL 笔误只会在进游戏后才炸 → 所以 `cs-check-shaders.bat` 是独立且不可省的一步。
+2. **`cs-check-shaders.bat` 恒定 `exit /b 0`**。成败只看 `_shader-check.log` 里的 `RENDER_VS_EXIT=` / `RENDER_VS_CULLED_EXIT=` / `RENDER_VS_SORTED_EXIT=` / `RENDER_PS_EXIT=` / `RENDER_PS_PREMULTIPLIED_EXIT=` / `RENDER_PS_PROBE_EXIT=` / `RENDER_PS_SKYLIGHTING_EXIT=` / `RENDER_PS_PREMULTIPLIED_PROBE_EXIT=` / `SIMULATE_CS_EXIT=` / `EMIT_CS_EXIT=` / `CULL_CS_EXIT=` / `SORT_BUILD_CS_EXIT=` / `SORT_HISTOGRAM_CS_EXIT=` / `SORT_SCAN_CS_EXIT=` / `SORT_SCATTER_CS_EXIT=` 是否为 0（共 **15** 项）。脚本不覆盖 shader 打包。
+3. **改了 `.hlsl` 不 `cs-prepare-shaders.bat` 就等于没改**。CS 目标的 POST_BUILD 只拷 DLL+PDB 进 `build\ALL\aio`，shader 不在 DLL 里。
+
+`cs-build-task.bat` **不覆盖 shader 打包**；`cs-build-devfast.bat`（Ninja，`build\Dev-Fast`）**尚未 configure**，要用须先 `cmake -S . --preset=Dev-Fast`（需 vcpkg/代理，耗时长）。
+
+**新增/删除一个 shader stage 时**：`cs-check-shaders.bat` 的 stage 列表要同步增删 fxc 调用，**并**同步 bump `features/GPUParticles/Shaders/Features/GPUParticles.ini` 的 `[Info] Version`（当前 `1-9-0`）——否则只升 DLL 的升级会「安静地少一个 shader」。
+
+**新增一个 define 变体时**（例如为 Skylighting 多编一个 PS 变体）：打包出来的 shader 集合不变，**不需要** bump 版本，但**要**在 `cs-check-shaders.bat` 里加一条 fxc 调用 —— 否则那段 `#ifdef` 里的笔误只会在进游戏后才炸。
+
+### 工具链
+
+- VS **18 2026** Community；`cl.exe 14.50.35717`；Windows SDK `10.0.26100.0`；cmake `4.2.3-msvc3`；vcpkg = `C:\Program Files\Microsoft Visual Studio\18\Community\VC\vcpkg`
+- 裸 `cl.exe` 调用前先初始化环境：
+  `call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" && <命令>`
+- **代理 `127.0.0.1:7890` 必需**：git 侧靠 `http.proxy` 配置项，vcpkg 侧靠 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量，**两者缺一不可**。
+
+### 预设（本 fork 的 `CommunityShaders\CMakePresets.json` 实况）
+
+**configure presets**：`ALL`（继承 `skyrim`，SE+AE+VR 全开，**本项目默认**，产物 `build\ALL\`）/ `Dev-Fast`（继承 `skyrim-ninja`，Ninja + `/Od`）/ `ALL-DEBUG` / `PR` / `ALL-VS2022`。
+基础预设：`common` / `vcpkg` / `win64` / `msvc` / `ninja` / `skyrim` / `skyrim-ninja`。
+
+**build presets**：`Dev`（configure=ALL, target=**AIO**）/ `ALL`（target=Package-AIO-Manual）/ `Package` / `Shaders`（target=prepare_shaders）/ `Debug`（target=AIO）/ `Dev-Fast`（target=CommunityShaders）/ `PR` / `ALL-VS2022`。
+
+> ⚠️ **上游 CLAUDE.md 里列的 `SE` / `AE` / `FLATRIM` / `ALL-TRACY` 预设，在本 fork 的 CMakePresets.json 中并不存在**——那是上游文档的描述，照着敲会直接报 preset not found。以本 fork 的实际文件为准。Tracy 走 `TRACY_SUPPORT` 这个 CMake cache 变量，不是独立预设。
+
+## 4. 架构：CS feature 契约
+
+`Feature` 生命周期（`src/Feature.h`）：
+`Load → PostPostLoad（装 hook）→ DataLoaded → SetupResources（建 GPU 资源）→ EarlyPrepass / Prepass / ReflectionsPrepass（每帧）→ Reset`
+另含 `DrawSettings`（ImGui）、`LoadSettings` / `SaveSettings` / `RestoreDefaultSettings`（JSON）。
+
+**注册一个新 feature 的 5 步**（缺一不可）：
+1. `src/Globals.h`：前向声明 + `extern` 到 `globals::features`
+2. `src/Globals.cpp`：实例定义
+3. `src/Feature.cpp` 的 `GetFeatureList()`：加指针
+4. `features/<FeatureName>/`：shader 目录 + `Shaders/Features/<FeatureName>.ini`（+ 可选 `CORE` 标记文件）
+5. 自定义渲染 pass：参考 `Effects11::DrawVolumetricRays`
+
+**资源命名**：每个 D3D 资源必须 `Util::SetResourceName(ptr, "Feature::Name")`（规范实现在 `Utils/D3D.cpp`）。用 `Buffer.h` 的封装类型则把名字传给构造器，view 自动命名。**不要重复实现 GUID 或内联复制调用**——这是本仓库明确点名的 DRY 违规。
+
+**i18n**：所有用户可见字符串走 `T("key", "English default")`；feature 内用 `TKEY(...)` + `I18N_KEY_PREFIX`。英文源在 `CommunityShaders\package\SKSE\Plugins\CommunityShaders\Translations\en.json`。新增后 `python CommunityShaders\tools\extract-i18n.py --write`；提 PR 前跑 `--check` / `--orphans` / `CommunityShaders\tools\sort-i18n.py --check`。
+
+**feature 版本**：`[Info]` 里 `Version` 走语义化版本；`Alpha=True` / `Beta=True` / `Unreleased=True` 三旗标。`CommunityShaders\CMakeLists.txt` 与 `CommunityShaders\tools\feature_version_audit.py` 的旗标正则**必须保持同步**（两边都是行锚定）。
+
+## 5. 架构：GPUParticles 本体
+
+代码：`src/Features/GPUParticles.{h,cpp}`（C++ 侧约 90KB + 240KB）
+Shader：`features/GPUParticles/Shaders/GPUParticles/` —— `EmitCS.hlsl` / `SimulateCS.hlsl` / `CullCS.hlsl` / `RenderVS.hlsl` / `RenderPS.hlsl` / `GPUParticles.hlsli` / `Sort{Build,Histogram,Scan,Scatter}CS.hlsl` + `SortCommon.hlsli`
+配置：`package/SKSE/Plugins/GPUParticles/Emitters/*.ini`（内容接口，**配置优先**；Papyrus 仅开发者层，对普通用户屏蔽）
+
+**5 阶段流水线**：① 发射 → ② 模拟(+死亡回收) → ③ 剔除（已停用）→ ④ 排序（**alpha / premultiplied 需要**，additive 跳过）→ ⑤ 渲染。
+①~③ 是 compute，④ 可选，⑤ 是 draw。
+
+**两级数据分离**（铁律）：
+- Per-Particle（`StructuredBuffer`，高频读写，**越紧越好**）：裸 `float3` 占 12B，结构约 64B。
+- Per-Emitter（`ConstantBuffer`，只读）：**constant buffer 打包规则**——成员不跨 16B 行，`float3`+`float` 恰好填满一行。
+- **`src/Features/GPUParticles.h`（C++）与 `GPUParticles.hlsli`（HLSL）必须逐字段一致。** `STATIC_ASSERT_ALIGNAS_16` **只校验总大小**，字段顺序写错它不报错——症状是「参数看起来乱掉」的诡异现象。
+- 粒子只存 `emitterIndex`，**绝不把发射器常量塞进每粒子结构**（既浪费 VRAM 又浪费带宽）。
+
+**渲染组（2026-10-23 方案 B）**：alpha 跨发射器全局排序已落地。
+- **组 = （混合模式 × 深度状态）**。一次 draw 只能绑一套状态，所以只有同意组的发射器才能合批。`Additive` 顺序无关，**不成组**，保持逐发射器 draw。
+- 组内**共享一份直方图与一份每桶计数器** ⇒ 粒子在**同一张列表**里按深度交错（不再是「一个发射器整块盖住另一个」）。发射器在组内的起点是 `EmitterData::groupParams.x`（= `EmitterDefinition::groupEntryBase`）。
+- 排序缓冲按**最大组**分配（不是最大发射器）：1M 池单组时三张列表约 12 MB VRAM。
+- 组级 draw 没有「当前发射器」⇒ 每发射器参数放**第三个容器** `EmitterRenderData`（`StructuredBuffer`，192B，按 `emitterIndex` 索引，**成员全是 float4/uint4**，所以 cbuffer 与 structured buffer 布局一致、可被 `static_assert` 钉死）。精灵贴图放**一张 `Texture2DArray`**（每个 DDS 一个切片）。
+- 绘制顺序：**additive 先，alpha 组后**（两种混合模式无法互排，这是决策不是计算结果）。
+- 详见 `docs/design/depth-sorting.md`。
+
+**死亡回收**：一帧延迟 freelist，天然避开同帧 append/consume 竞争。
+`帧 N：Consume(上一帧 deadList) → 发射 → 模拟(死亡 Append) → 剔除 → 渲染`
+只把 `size` 设 0 而不回收槽位 → **buffer 必被逐步打满**，这是必须避免的经典陷阱。
+
+**混合模式**：Additive / Premultiplied / **Alpha 均可用**（2026-10-22 落地）。后两者需要**按相机距离分桶的 D3D11 计数排序**（自研，非 FFX Parallel Sort —— 它没有 DX11 后端），排序粒度 = **每渲染组**（2026-10-23 从「每发射器」升级为跨发射器全局排序）。见 `docs/design/depth-sorting.md`。
+
+**视锥剔除（`CullCS.hlsl`）已实现但整块停用**（2026-10-18 实机结论）：引擎/CS 自身剔除 + 硬件深度测试已覆盖可见性，自建剔除无收益，且开启时 `Upscaling::EncodeTexture` 计时出现未解释的累积。代码保留但注释掉——**不要"顺手启用"**。
+
+## 6. 已闭合的坑（勿复现）
+
+1. **每帧 `Reset()` 重建资源 + 重编译 3 个 shader** → 56-57 fps 掉到 13-14 fps。根因：CS 在 `Present` hook 里每帧调 `GPUParticles::Reset()`。修复后实机 55-56 fps、日志零 `Failed to compile shader`。见 `docs/issues/performance.md`。
+2. **粒子相对地形漂移** → 根因：粒子 pass 自设视口（NDC→像素）。改用引擎当前视口后位置正确。见 `docs/issues/camera-space-saga.md` §40。
+3. **粒子 position 必须全程绝对世界坐标** —— 相机相对空间会跨帧漂移。
+4. **VS 阶段 `register(b12)` 的相机位置不可靠** → 改取 renderer shadow state 的眼睛位置。
+5. **只发 DLL 不发 CS 数据包** → 游戏内 shader 编译失败。打包形态是「CS 增量 addon」，交付物只到 `build\ALL\gpuparticles-addon\` + 打包脚本。
+6. **`ExponentialHeightFog` 的 `.w` 是「雾浓度」不是「透射率」** —— 引擎自己的 shader 用它当 lerp 因子往雾色混（`lerp(color, fogColor, fog.w)`），透射率是 `1 - fog.w`。写成 `color.rgb *= fog.w` 会把雾**做反**：晴天（浓度≈0）把粒子乘黑，而 alpha 不变 ⇒ alpha 模式在场景里挖黑洞。正确写法 `color *= 1.0f - fog.w`（整个精灵一起缩放）。见 `docs/issues/blending-modes.md` §3.4。
+7. **alpha 混合只能把场景压向贴图，不能提亮** —— 合成结果永远落在 `dst` 与 `src` 之间。贴图颜色比背景暗时，粒子区域必然更暗，半透明边缘读作「发黑」。这不是缺陷，换 blend mode 不解决；要么给 alpha 粒子用亮度不低于背景的颜色，要么改 `Additive`。见 `docs/issues/blending-modes.md` §3.1。
+8. **`Premultiplied` 与 `Alpha` 对直 alpha 贴图逐像素等价** —— premultiplied 变体的 PS 输出 `src·src.a` 配 `ONE/INV_SRC_ALPHA`，代回公式与 `SRC_ALPHA/INV_SRC_ALPHA` 是同一个表达式。别再宣传「premultiplied 无 halo」。
+9. **`CopySubresourceRegion` 不能把 `Texture2D` 写进 `Texture2DArray` 的指定切片** —— 实测它只写 slice 0，其余切片留空。往数组切片里写数据只能用 `UpdateSubresource` + `D3D11CalcSubresource(mip, slice, mipLevels)`（本机 SDK 是 **3 参数**）。另：压缩 2DArray 的 staging 读回，切片步长是 `DepthPitch` 而不是 `rowPitch × blocksY`——用后者会读错并误判「写入错位」。探针：`%TEMP%\gpuparticles_array_probe\`。
+10. **`Buffer.h` 的 `StructuredBuffer::Update` 无条件 `Map(D3D11_MAP_WRITE_DISCARD)`** —— D3D11 只允许这样打开**为 CPU 写入而建**的缓冲（`D3D11_USAGE_DYNAMIC` + `D3D11_CPU_ACCESS_WRITE`）。对 `D3D11_USAGE_DEFAULT` 缓冲 Map 返回 `E_INVALIDARG`，`DX::ThrowIfFailed` 抛 `com_exception`，而 `Draw()` 里没有 catch ⇒ 异常逃逸 ⇒ `std::terminate` ⇒ **进存档即闪退**（2026-10-23 实机踩中）。**凡是每帧由 CPU 写的结构化缓冲，一律建成 `DYNAMIC + CPU_ACCESS_WRITE`**，并且上传语句自己包 try/catch，失败降级成「不画」而不是崩游戏。见 `docs/issues/texture-array.md` §2。
+11. **本项目 vcpkg 的 DirectXTex `Resize` 与 `GenerateMipMaps` 都返回 `E_NOTIMPL`** —— 实测（`directxtex` 是静态链接，探针与游戏跑同一份代码）。用它做贴图归一化的结果是**整条 mip 链生成失败 ⇒ 所有精灵贴图全丢**。贴图的重采样与 mip 链因此**自写**（`GPUParticles.cpp` 匿名命名空间的 `ResampleImage` / `BuildMipChain`：缩小用面积平均、放大用双线性、sRGB 图在线性光里滤波）。别再假设 DirectXTex 的卷积入口可用。见 `docs/issues/texture-array.md` §3。
+12. **对可能为空的容器取首元素** —— `raw.front()` 在空 `std::vector` 上是未定义行为 → 访问违例 → 闪退。凡是要读「第一张贴图 / 第一个发射器」的地方，先判空并走明确的兜底分支。见 `docs/issues/texture-array.md` §4。
+13. **像素着色器写 UAV ⇒ 整个 pass 失去 early-Z** —— D3D11 规定「PS 写 UAV 就必须先做深度测试」，所以**每个片元**往 UAV 写一行诊断数据，会让粒子 pass 的 early-Z 拒绝失效，且重叠片元在同一地址上串行。诊断探针**不能放在出货路径上**：拆成独立 shader 变体，按需绑定。见 `docs/issues/performance.md` §20.2。
+14. **每帧 `CopyResource + Map(READ)` = 每帧一次 CPU–GPU 同步** —— 紧跟拷贝的阻塞式 `Map` 要等 GPU 走到队列那一点，CPU/GPU 并行被彻底打掉。引擎 per-frame 缓冲的矩阵改用 CS 已有的 CPU 侧镜像 `globals::game::frameBufferCached`（引擎每次 unmap 时 hook 拷一份，字节相同、代价为零）；镜像为空（全零）时才回退到 staging 回读。见 `docs/issues/performance.md` §20.1。
+15. **「吞输入」的条件必须与「画窗口」的条件一一对应** —— CS 的 `Menu::ShouldSwallowInput()` 认了首次设置，而 `OverlayRenderer::ShouldSkipRendering()` 不认 ⇒ 游戏收不到鼠标键盘、那个对话框却没被画 ⇒ 玩家只看到「鼠标没了」。凡是 `ShouldSwallowInput()` 认了的东西，`ShouldSkipRendering()` 也必须认。见 `docs/issues/menu-input.md`。
+16. **归一化因子不能写死：`ENABLE_LL` 是运行期开关** —— `Common/Color.hlsli:7` 是 `#define ENABLE_LL SharedData::linearLightingSettings.enableLinearLighting`（**运行期 bool，不是编译期 define**）。表面漫反射 = `saturate(NdotL) * lightColor * Color::VanillaNormalization()`（`Common/LightingEval.hlsli:136`），而 `VanillaNormalization() = ENABLE_LL ? 1/π : 1`（`Common/Color.hlsli:341-344`）。粒子没有 BRDF 可抵消那个 π ⇒ **必须乘同一个 `Color::VanillaNormalization()`，不能写死 `1/π`**：线性照明关时辐照度本来就不含 π，再除一次会让粒子比背后表面**暗 π 倍**（把过曝换成发黑）。见 `docs/design/particle-lighting.md` §4.9.2。
+17. **自定义 pass 不绑 CS 的槽位 ⇒ 读到的全是上一个 pass 的残留** —— 粒子 pass 此前只绑 b0/b1/b12，而它读的全部光照输入都在 **b5（SharedData：SH 环境光、太阳色、雾设置）** 与 **b6（FeatureData：`linearLightingSettings`、Skylighting 设置）** 里 ⇒ 1-10-0 的方向光归一化因子取到的是**垃圾值**（不只是"少乘一个 π"，是"乘了一个随机数"）。修法：显式绑 + RAII 守卫还原（`ScopedPixelConstantBufferSlot`，照 `Deferred.cpp:736-737` 的写法）。**凡是自定义 pass 要读 CS 的公共数据块，先确认槽位绑了。**
+18. **CS 着色器里的 `input.WorldPosition` 是相机相对的** —— 本项目的粒子坐标是**绝对**世界坐标（§5 铁律），CS 自己的不是。两边混用必须显式转换（雾：传 `positionWS - cameraWS`；探针：减相机位置）。见 `docs/design/lighting-parameter-audit.md` §6.1。
+
+排查前先读 `docs/issues/` 对应文档（现象 / 根因 / 处置 / 证据齐全），不要重新踩。
+
+## 7. 代码风格
+
+- C++23，RAII，智能指针；头文件用前向声明，`.cpp` 用完整 include。
+- **不给 TODO/FIXME/占位实现**；要完整可跑的代码，含错误处理与资源管理。
+- 领域全名，不用缩写：`screenSpaceAmbientOcclusion` 而非 `ssao`；`UpdateShadowCascades()` 而非 `UpdateSC()`。
+- 一个 feature 类只负责一种图形技术；渲染函数保持聚焦，复杂 GPU 操作拆成独立方法。
+- ImGui：`BeginTable()` / `EndTable()` 必须配对（孤立的 `TableNextColumn()` 会出事）；style 改动用 RAII，别 save/restore 没实际改动的东西。
+- 公开方法加 Doxygen 注释，图形相关函数尤其要。
+- 提交走 conventional commits：`type(scope): description`，标题 ≤50 字符，正文 72 字符换行。类型：`feat` / `fix` / `refactor` / `docs` / `style` / `test` / `chore`。语义化发布靠 type 决定版本位——`refactor` 误标成 `feat` 会平白触发一次 minor bump。
+
+## 8. 文档纪律
+
+`docs/` 四层，各管一件事（见 [`docs/README.md`](./docs/README.md)）：
+
+| 层 | 写作纪律 |
+|---|---|
+| `docs/PLAN.md` | **总纲**，只放稳定结论；细化内容一律链接子文档 |
+| `docs/design/` | 系统**应该**怎么工作；**不写**排错日记（相关故障只留一行链接） |
+| `docs/reference/` | 事实基线（环境 / CS 能力对照 / 部署路径）；**只查不改** |
+| `docs/issues/` | 发生过什么：现象 / 根因 / 处置 / 证据；末尾回链设计文档 |
+
+- 跨文档引用一律用**相对 Markdown 链接**，不写「见 §N」纯文本（旧引用靠 `docs/SECTION_INDEX.md` 兜底）。
+- 新增细化内容进对应子文档，不在 `PLAN.md` 展开。
+- 文档默认中文。
+
+## 9. 测试与验收
+
+无自动化测试框架。验证链 = **编译零诊断 + shader 校验通过 + 人工实机（用户执行）**。
+
+- 改 C++ → `tools\cs-build-task.bat`（看 `TASK_BUILD_EXIT=`）
+- 改 HLSL → 再跑 `tools\cs-check-shaders.bat`（看 `_shader-check.log` 的 `*_EXIT=`）
+- 交付前 → `tools\cs-prepare-shaders.bat`，确认 shader 真的进了 `build\ALL\aio\Shaders\GPUParticles\`
+- 实机部分交给用户：给出验证步骤与**期望看到的具体现象/日志行**，不代跑
+
+安全相关：`.ini` 配置与用户输入必须校验（畸形配置会崩游戏）；shader 参数与 buffer 尺寸要校验（防 GPU 驱动崩溃）；文件路径要防目录穿越；`resourceType` 数值要设合理上限。
+
+## 10. 上游协作
+
+- 本仓库 branch：`master`。
+- **上游 CS 的 PR 默认进 `dev`**，`main` 只由发布流程更新，**永不把 feature 分支直接 PR 进 `main`**。
+- 不 force-push / rebase `main` 或 `dev`；不手工打 `v*` tag（语义化发布拥有它们）；不在发布流程外改 `CMakeLists.txt` 的 `VERSION`。
+- 完整发布流程见上游 wiki 与 `CommunityShaders/.claude/CLAUDE.md` 的 Release Branch Model 一节。

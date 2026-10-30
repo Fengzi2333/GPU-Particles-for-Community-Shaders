@@ -10,7 +10,7 @@
 > 与其它文档的关系与回链：
 >
 > - 目标形态（模块划分 / 混合模式 / INI 接口）见 [tech-design.md](./tech-design.md)（`PLAN §5` 分册版）；
-> - 当前发射器字段现状（`EmitterData` 208 B、`SpawnRate` 未生效）见 [tech-design.md §5.2.1](./tech-design.md)；
+> - 当前发射器字段现状（`EmitterData` **288 B**、`SpawnRate` **已生效**）见 [tech-design.md §5.2.1](./tech-design.md)；
 > - 「死列表 / 槽位回收」的原始设想见 [tech-design.md §5.3](./tech-design.md)；
 > - 视锥剔除（本轮**仍保持注释状态**）见 [culling-indirect.md](./culling-indirect.md)（`PLAN §20`）；
 > - 每帧 `Reset()` 重建资源的性能教训见 [性能归因 §19](../issues/performance.md)，本文的所有新增 buffer **只允许在 `SetupResources()` / 容量变化时创建一次**。
@@ -21,14 +21,14 @@
 
 | 编号 | 主题 | 决策 | 状态 |
 |---|---|---|---|
-| **D1** | 发射模型 | 余数累加器 + 三种模式（Time / Distance / Burst）+ 子帧插值 + `MaxSpawnPerFrame` 上限 | ✅ 已实现（2026-10-08）：余数累加器 + Time / Distance / Burst 三模式 + `MaxSpawnPerFrame`（只夹速率，不夹爆发）；实机验收待做 |
-| **D2** | 粒子内存池 | 全局池（`ParticleCapacity`）+ 每发射器配额（`MaxParticles`）+ 预检 / 分配 / 回收 | ✅ 已实现：池 + freelist + 每发射器 `slotBase` / `quota`（§10 Step 3）；实机验收待做 |
+| **D1** | 发射模型 | 余数累加器 + 三种模式（Time / Distance / Burst）+ 子帧插值 + `MaxSpawnPerFrame` 上限 | ✅ 已实现（2026-10-08）：余数累加器 + Time / Distance / Burst 三模式 + `MaxSpawnPerFrame`（只夹速率，不夹爆发）；**实机已验收 5/5**（[发射池 §15.2](../issues/emission-pool.md#152-门禁实测)）—— 但那 5 条验的是**面板可观测性**（读数 / `STARVED` / `Trigger`），**小数速率**（`SpawnRate = 0.5` 真能每秒 0.5 个）与 **`SpawnRateDistance`** 两条细口径**仍未单独验过** |
+| **D2** | 粒子内存池 | 全局池（`ParticleCapacity`）+ 每发射器配额（`MaxParticles`）+ 预检 / 分配 / 回收 | ✅ 已实现：池 + freelist + 每发射器 `slotBase` / `quota`（§10 Step 3）；**实机已验收**（`STARVED` 显红 = 池耗尽路径确实工作，见 §15.2 ②） |
 | **D4** | 插值空间 | **世界空间**。`EmitterData.position` 改存世界坐标，新增 `prevPosition`；子帧插值在**世界空间**完成，粒子 `position` 全程保持世界坐标，只在**消费端**（`RenderVS` / `CullCS`）减当前相机位置（取自 `PerFrameData::cameraPosAdjust`，见 §4.6；早先的实现写的是 `FrameBuffer::CameraPosAdjust`） | ✅ 已实现 |
 | **D5** | 多发射器 | 前缀和槽位区间（硬分区）+ 每发射器 freelist + **每发射器独立 dispatch / draw**；保留单 `emitter` CB 架构（**不引入** emitter 表；`EmitterData::emitterIndex` 只做 freelist 分段寻址，不做查表） | ✅ 已实现：`Draw()` 逐发射器 Emit → Simulate → Draw；索引公式见 [发射池 §13.6](../issues/emission-pool.md#136-定案施加修法-d2026-10-07)（修法 D） |
 | **D6** | 爆发 | 随 D5 一起做：`[Burst] Count / Interval / Cycles`；默认把一次爆发的 `Count` 个粒子**沿本帧路径均匀铺开**（点扩散延后）。**`Cycles` 只管自动时间轴的排程**（`-1` 无限 / `0` 不自动发 / `N` 发 N 次），与手动触发是两条互不干涉的入口（§7.4） | ✅ 已实现（2026-10-08）：`UpdateBurst()` + `[Burst]` INI；面板自测入口改为「每发射器一行 + Trigger 按钮」，原 `Debug Burst Source` 方案作废 |
 | **D7** | 超配 | **先到先得（FCFS）硬截断**，按 INI 装载顺序；池耗尽 → `logger::warn` + 丢弃/截断后续发射器 | ✅ 已实现（2026-10-08）：FCFS 截断 + 逐发射器告警 + **池耗尽汇总告警**（§10 Step 3） |
 | **D8** | 触发输入 | 爆发有两个入口：**自动挡** = INI 的 `Cycles` 时间排程；**手动挡** = 外部强制触发信号。信号打在**已有**发射源上（按名 / 按下标 / 全体），**不新建**发射源；运行期按事件新建发射源属于**实例化**特性，单独一轮，届时直接复用同一套信号 API（§7.4 / [发射池 §14](../issues/emission-pool.md#14-爆发触发模型与ini-不许骗人本轮范围与已核实事实2026-10-08)） | ✅ 已实现（2026-10-08） |
-| **D3** | 贴图数组 | 每发射器贴图（纹理数组 / 图集） | ⏸️ **延后**，本文不涉及 |
+| **D3** | 每发射器贴图 | 纹理注册表：每个 emitter 自己的 DDS / SRV，按路径去重；不做纹理数组（逐 emitter draw 不需要） | ✅ **已实现（2026-10-18）**，见 [发射形状与每发射器贴图](./emitter-shapes.md) |
 
 **一句话概括本轮目标**：把「死亡即重生（恒满槽）」的占位实现，换成「按 `SpawnRate` 精确发射 + 多发射器共享一个全局池 + 世界空间子帧插值」的真实发射子系统。
 
@@ -602,8 +602,10 @@ for each emitter i:
 - `RenderVS` 同样用 `SV_InstanceID + slotBase`（或直接把 `slotBase` 放进 `EmitterData` 供 VS 读取 —— VS 本来就绑了 `EmitterCB@b0`）；
 - **每发射器独立 dispatch / draw** = D5 锁定的方案（**不**引入 emitter 表 + `emitterIndex` 间接寻址）。
 
-> **纹理（D3）仍是单张**：现在 `particleTexture` 只加载 `emitters.front()` 的贴图，`textureIndex` 恒为 0/`kNoTexture`。
-> 多发射器时，**非首个发射器暂时共用首发射器的贴图或退化为程序化贴图** —— 这是已知限制，D3（纹理数组）单独一轮解决。
+> **纹理（D3，2026-10-18 已落地）**：`LoadEmitterTextures()` 遍历**全部** emitter，每个都按自己的
+> `[Emitter] Texture` 解析进共享注册表（同一路径只加载一次），`textureIndex` 是真实索引；
+> `Draw()` 在每轮 draw 前绑该 emitter 的 SRV，不再有「只加载 front」或「非首发射器退化」的限制。
+> 详见 [发射形状与每发射器贴图 §1](./emitter-shapes.md)。
 
 > ⚠️ **落地订正（[发射池 §32.5](../issues/emission-pool.md)）**：`DrawInstanced` 的第四个参数（`StartInstanceLocation`）
 > **不会**抬升 `SV_InstanceID` ⇒ 最终写法是 `DrawInstanced(4, quota, 0, 0)` + `slotIndex = emitter.slotBase + instanceID`。
@@ -795,7 +797,12 @@ Cycles              = -1
    `spawnCount` 派发、并在 shader 内用 `t_j` 插值，所以**本步 shader 一行未改**，只是把
    `spawnCount` 的算法补齐。
 
-**验收**：`SpawnRate = 0.5` 能真的每秒发 0.5 个；`SpawnRateDistance` 生效；爆发按 Interval 触发。**实机待验**。
+**验收**：`SpawnRate = 0.5` 能真的每秒发 0.5 个；`SpawnRateDistance` 生效；爆发按 Interval 触发。
+
+> **实机状态（2026-10-22 核对）**：爆发路径（面板 `Trigger` / `Trigger All Burst Sources`）**已实机通过**
+> （[发射池 §15.2](../issues/emission-pool.md#152-门禁实测) ③）；
+> **小数速率**（`SpawnRate = 0.5` 真的每秒 0.5 个）与 **`SpawnRateDistance`**（按位移发射）两条
+> **仍未单独验过** —— 那次 5/5 验的是面板可观测性，不是这两条细口径。
 
 > **实机自测入口（当时顺带加的调试开关，**已被 Step A 取代**）**：设置面板新增 `Debug` 分组。
 > 勾上 `Debug Burst Source` 会往发射器列表**末尾**追加一个手写定义 `debug_burst`
@@ -824,8 +831,8 @@ Cycles              = -1
    任何被截断的发射器写一条 `logger::warn`；
 4. `ComputeTotalSlots()` 改为 **Σ`maxParticles` 再夹 `ParticleCapacity`**（== Σ`quota` == `min(Σrequested, capacity)`；用请求量以便 `Draw()` 能感知容量双向变化，见 [发射池 §12.5](../issues/emission-pool.md)），不再是 `front().maxParticles`；
 5. `CreateParticleBuffer()` 把 freelist 修正为**局部索引**（见下方陷阱）；
-6. `BuildEmitterData()` 的 `textureIndex` 按发射器给：仅首发射器绑定 `particleTexture`（index 0），
-   其余退化为 `kNoTexture`（程序化贴图，D3 延后）；
+6. `BuildEmitterData()` 的 `textureIndex` 按发射器给：**每个 emitter 自己的注册表索引**（D3 已于 2026-10-18
+   落地，不再有「仅首发射器」的限制，见 [发射形状与每发射器贴图](./emitter-shapes.md)）；
 7. `Draw()` 把 `emitters.front()` 换成 **for 循环遍历每个发射器**：每轮取 `definition`，
    `ComputeSpawnCount(..., definition.quota)` → `BuildEmitterData(..., emitterIndex, definition.slotBase, spawnCount)`
    → 更新 CB → `Emit`(dispatch `spawnCount`) → `Simulate`(dispatch `definition.quota`) → `Draw`；
@@ -879,13 +886,13 @@ Cycles              = -1
 | 传送 / 瞬移时是否强制 `prev = cur` | 阈值判断 / 不做 | 初版**不做**（FollowPlayer 连续移动，瞬移极少） |
 | `t_j` 是否加抖动 | `(j+0.5)/count` / 加随机 | 初版 `(j+0.5)/count`，留作调参 |
 | `deadCountStaging`（调试读回） | 做 / 不做 | **不做**（避免引入读回停顿）；后期为面板计数读数补了 staging（[发射池 §23.3](../issues/camera-space-saga.md)） |
-| 邻接发射器贴图（D3） | 共用首张 / 程序化 | 非首发射器**退化为程序化贴图**（最不意外） |
+| 邻接发射器贴图（D3） | 共用首张 / 程序化 | **已改为每个 emitter 独立贴图**（2026-10-18，见 [发射形状与每发射器贴图](./emitter-shapes.md)） |
 | 是否重新启用 CullCS | 本轮启用 / 延后 | **延后**单独一轮（见 §1.5） |
 
 ### 11.3 已知限制（写进公开文档）
 
 - 本轮**不引入** emitter 表 / `emitterIndex` 间接寻址（D5 决策）；
-- 每发射器贴图为单张，多发射器共用或降级为程序化贴图（D3 延后）；
+- 每发射器贴图已落地（D3，2026-10-18）：每个 emitter 独立 DDS / SRV，按路径去重；
 - 池耗尽时**后到的发射器会被饿死**（FCFS 的刻意取舍）；
 - `MaxParticles` 是**存活上限**（ceiling），不是"要保持填满的槽数"：饱和时稳态发射率 = `quota / 平均寿命`
   （由 `LifeMin` / `LifeMax` 决定），多余的新生请求在 `EmitCS` 抢不到空槽（freelist pop 失败）时**直接丢弃**，

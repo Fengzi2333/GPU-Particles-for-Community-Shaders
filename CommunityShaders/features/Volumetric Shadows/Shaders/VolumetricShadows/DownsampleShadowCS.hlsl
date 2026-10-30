@@ -42,10 +42,27 @@ static const uint CASCADE = 0;
 	if (totalReduction >= 16)
 		groupReductions = 3;
 
-	// Gather from shadow cascades and mix with ESRAM shadow
+	// Gather from shadow cascades and mix with ESRAM shadow.
+	//
+	// The ESRAM shadow map is an OPTIONAL input: the engine does not always
+	// have one, and an unbound view reads as zero. A zero depth is the
+	// CLOSEST depth there is, so min() would pick it and the merged result
+	// would say "everything is fully occluded" - one missing input would
+	// destroy the whole shadow map.
+	//
+	// The availability is read from the RESOURCE, which is the house way of
+	// asking whether an optional input is there (Lighting.hlsl does the same
+	// for the skin wetness map): a view that is not bound reports no size at
+	// all. This is about the INPUT, not about its value - a legal depth of
+	// zero in a bound ESRAM map is still a depth and is still merged.
 	float4 depths = InputTexture.GatherRed(LinearSampler, float3(uv, CASCADE));
-	float4 esramDepths = ESRAMShadow.GatherRed(LinearSampler, float3(uv, CASCADE));
-	depths = min(depths, esramDepths);
+
+	uint esramWidth, esramHeight, esramSlices;
+	ESRAMShadow.GetDimensions(esramWidth, esramHeight, esramSlices);
+	if (esramWidth > 0u && esramHeight > 0u) {
+		float4 esramDepths = ESRAMShadow.GatherRed(LinearSampler, float3(uv, CASCADE));
+		depths = min(depths, esramDepths);
+	}
 
 	float2 vsmDepth = 0;
 	for (uint i = 0; i < 4; i++)

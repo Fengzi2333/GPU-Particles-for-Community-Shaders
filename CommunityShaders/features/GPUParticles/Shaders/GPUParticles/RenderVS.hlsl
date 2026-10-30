@@ -1,15 +1,36 @@
-#include "Common/FrameBuffer.hlsli"
+// No FrameBuffer.hlsli here on purpose: this pass projects with the matrices uploaded into its
+// own per frame block, so it reads no part of the engine's shared register(b12) block
+// (docs/issues/camera-space-saga.md section 39.11).
 #include "GPUParticles/GPUParticles.hlsli"
 
 StructuredBuffer<ParticleData> particles : register(t0);
 
-#ifdef GPUPARTICLES_VISIBLE_LIST
-// Compacted survivor list built by CullCS.hlsl. When it is available
-// SV_InstanceID is an index into this list rather than a slot in the particle
-// buffer, which is what keeps dead and off screen slots out of the vertex
-// shader. The C++ side compiles this same file without the define for the
-// fallback path that draws the whole slot range.
-StructuredBuffer<uint> GPUParticles_VisibleList : register(t1);
+#if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_VISIBLE_LIST)
+// The list of slots this draw reads, indexed by SV_InstanceID. The entries are global
+// pool slots.
+//
+// Two producers, one shape, so the draw differs only in which buffer is bound here:
+//   GPUPARTICLES_SORTED_LIST   the depth sorted list the sort passes build
+//                               (docs/design/depth-sorting.md), used by the alpha and
+//                               premultiplied emitters, which need the sprites in back
+//                               to front order.
+//   GPUPARTICLES_VISIBLE_LIST  the compacted survivor list CullCS.hlsl builds. That
+//                               path is disabled (docs/design/culling-indirect.md
+//                               section 20.16) and is kept for a possible restore.
+//
+// The C++ side compiles this file with the define that matches the pass it runs, so
+// the list buffer itself is always bound at t1.
+StructuredBuffer<uint> GPUParticles_ParticleList : register(t1);
+#endif
+
+#if defined(GPUPARTICLES_SORTED_LIST)
+// The per emitter data of every emitter that takes part in the grouped draw.
+//
+// The grouped draw renders several emitters at once, so there is no per emitter
+// constant buffer to read: the particle knows which emitter it belongs to, and the
+// emitter's curves are looked up here. The per emitter path (the additive one, and
+// the disabled cull path) keeps using the constant buffer below.
+StructuredBuffer<EmitterRenderData> emitterRenderData : register(t2);
 #endif
 
 cbuffer EmitterCB : register(b0)
@@ -30,8 +51,10 @@ cbuffer EmitterCB : register(b0)
 // decides it, this block cannot tell the difference, and Off/eye is the shipping path.
 //
 // GPUParticles_Flags is that block's spare dword. bit 0 is the soft particle UV probe
-// (RenderPS.hlsl reads it), bits 1-4 are the projection probe this file switches on;
-// the two compute shaders declare the word but read neither.
+// (RenderPS.hlsl reads it), bits 1-4 are the projection probe this file switches on, and bit 5
+// selects the engine's single pre-multiplied view-projection over the cameraView / cameraProj
+// pair; the two compute shaders declare the word but read none of it.
+#define GPUPARTICLES_FLAG_TERRAIN_VIEWPROJ (1u << 5)
 cbuffer PerFrameCB : register(b1)
 {
 	float2 GPUParticles_DeltaTimeAndTime;
@@ -41,6 +64,19 @@ cbuffer PerFrameCB : register(b1)
 	// Position the projection probe injects, uploaded by GPUParticles::Draw() after the
 	// simulation ran. Zero while the probe is off, which is every shipping frame.
 	float4 GPUParticles_DebugParticlePos;
+	// The matrices this draw projects with, copied verbatim out of the engine's per frame buffer by
+	// GPUParticles::Draw() at draw time - not from a snapshot, and nothing derived from them
+	// (docs/issues/camera-space-saga.md section 39.11). GPUParticles.h:PerFrameData mirrors this
+	// block and asserts these offsets, so a field inserted here without mirroring it fails to
+	// compile there.
+	row_major float4x4 GPUParticles_CameraView;    // world to view rotation; input is camera relative
+	row_major float4x4 GPUParticles_CameraProj;    // view to clip, in the engine's convention
+	// The engine's own pre-multiplied view-projection. When GPUPARTICLES_FLAG_TERRAIN_VIEWPROJ is
+	// set in GPUParticles_Flags this one matrix replaces the two above, which is what the terrain
+	// geometry draw uses; the diagnostic prints both so the two expressions can be compared.
+	row_major float4x4 GPUParticles_CameraViewProj;
+	// Inverse of GPUParticles_CameraView, consumed only by the "inverse view first" probe.
+	row_major float4x4 GPUParticles_CameraViewInverse;
 };
 
 // Which expression this draw projects with; see GPUParticles::DebugProjectionMode and
@@ -61,6 +97,11 @@ static const uint GPUPARTICLES_PROJECTION_INVERSE_VIEW_FIRST = 7u;
 static const uint GPUPARTICLES_PROJECTION_NO_BILLBOARD = 8u;
 static const uint GPUPARTICLES_PROJECTION_WORLD_BILLBOARD = 9u;
 static const uint GPUPARTICLES_PROJECTION_EMITTER_CENTRE = 10u;
+// Probe 11: swap the lateral rows/columns of the view matrix. The measured pixel and depth of a
+// single fragment showed the z row is exact while the lateral direction is rotated by a frame
+// dependent angle, which a row/column packing disagreement between the CPU writer and this shader
+// produces exactly. Doing it here keeps the unswapped path available in the same frame.
+static const uint GPUPARTICLES_PROJECTION_TRANSPOSE_LATERAL = 11u;
 
 struct VSOutput
 {
@@ -72,6 +113,21 @@ struct VSOutput
 	float2 screenUV : TEXCOORD1;
 	float3 positionWS : TEXCOORD2;
 	float3 cameraWS : TEXCOORD3;
+	// View space position, for the clip probe in RenderPS.hlsl only. It is the screenUV trick with the
+	// rotation removed: the value the pixel shader writes into the probe is then exactly what THIS
+	// shader computed, so the CPU comparison needs no inversion and no assumption about how the engine
+	// linearises depth - which is where the earlier rounds kept going wrong.
+	float3 viewPos : TEXCOORD4;
+	// Which emitter this particle belongs to. The pixel shader needs it to look the
+	// sprite's texture slice and the soft particle distances up: the grouped draw has
+	// no per emitter constant buffer to read them from. An integer interpolator is
+	// never interpolated, and all four vertices of a quad carry the same value.
+	nointerpolation uint emitterIndex : TEXCOORD5;
+	// The particle's own world position: the centre of the billboard, read out of the
+	// per particle buffer. Every vertex of the quad carries the same value, so it
+	// arrives at the pixel shader unchanged. The pixel shader needs it because the
+	// shadow and the sky's visibility are taken at the particle's centre.
+	float3 particleCenterWS : TEXCOORD6;
 };
 
 // Expands one camera facing quad per particle instance.
@@ -83,21 +139,41 @@ struct VSOutput
 // start value, so SV_InstanceID is relative to that emitter. This shader lifts it
 // into the pool by adding the emitter's slotBase; the emitter block is
 // re-published before each draw, so slotBase always matches the emitter being
-// rendered. With GPUPARTICLES_VISIBLE_LIST the lifted slot indexes the compacted
-// list CullCS.hlsl produced instead of the raw particle buffer.
+// rendered.
+//
+// With GPUPARTICLES_SORTED_LIST the depth sorted list of this emitter is indexed by
+// SV_InstanceID instead, and with GPUPARTICLES_VISIBLE_LIST the compacted list that
+// CullCS.hlsl built. Both hold global slots already (the sort writes the pool slot
+// it read, CullCS.hlsl writes emitter.slotBase + localSlot), so the lift above must
+// NOT be applied a second time - doing so made the culled draw read the wrong
+// particles.
 VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 {
+#if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_VISIBLE_LIST)
+	uint slotIndex = GPUParticles_ParticleList[instanceID];
+#else
 	uint slotIndex = emitter.slotBase + instanceID;
-#ifdef GPUPARTICLES_VISIBLE_LIST
-	slotIndex = GPUParticles_VisibleList[slotIndex];
 #endif
 
 	ParticleData particle = particles[slotIndex];
 
 	float t = saturate(particle.life / max(particle.maxLife, 1e-5));
+#if defined(GPUPARTICLES_SORTED_LIST)
+	// The grouped draw has no per emitter constant buffer: the emitter's curves and
+	// its origin come out of the render data, indexed by the particle's emitter.
+	EmitterRenderData renderData = emitterRenderData[particle.emitterIndex];
+	float size = GPUParticles_SampleCurve4(renderData.sizeKeys, t).x * particle.size;
+	float4 color = GPUParticles_SampleCurve4(renderData.colorKeys, t);
+	color.rgb *= particle.color;
+	const float3 emitterPosition = renderData.position.xyz;
+	const uint particleEmitterIndex = particle.emitterIndex;
+#else
 	float size = GPUParticles_SampleCurve4(emitter.sizeKeys, t).x * particle.size;
 	float4 color = GPUParticles_SampleCurve4(emitter.colorKeys, t);
 	color.rgb *= particle.color;
+	const float3 emitterPosition = emitter.position;
+	const uint particleEmitterIndex = emitter.emitterIndex;
+#endif
 
 	// A slot that has never been simulated reports maxLife == 0; collapse it to a
 	// degenerate quad rather than drawing a full size billboard at the origin.
@@ -111,17 +187,16 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 		(vertexID & 1u) ? 1.0 : -1.0,
 		(vertexID & 2u) ? 1.0 : -1.0);
 
-	// Expanding in view space keeps the quad facing the camera. WorldToView uses
-	// the shared CameraView matrix Community Shaders uploads into register(b12),
-	// so no matrix of our own has to be passed in, and it consumes a camera
-	// relative position: particle.position is absolute world space, so the camera
-	// position comes off first. That position is ours (register(b1),
-	// GPUParticles_CameraPosAdjust, uploaded from the renderer's shadow state eye
-	// position) rather than FrameBuffer::CameraPosAdjust: neither the engine's per
-	// frame buffer (register(b12), not guaranteed refreshed for the vertex stage) nor
-	// the frameBufferCached snapshot (can lag behind the last per frame upload)
-	// reliably holds the active camera's position, which was what made the source
-	// follow the camera in third person and TFC.
+	// Expanding in view space keeps the quad facing the camera. The view and projection matrices
+	// arrive in our own per frame block (register(b1)) rather than being read out of the shared
+	// FrameBuffer block (register(b12)): the terrain depth pass is bound a different layout at
+	// that register, so a draw whose matrices come from there can end up rotated relative to the
+	// terrain (docs/issues/camera-space-saga.md sections 39.4 / 39.9). Both consume a camera
+	// relative position: particle.position is absolute world space, so the camera position comes
+	// off first. That position is ours too (GPUParticles_CameraPosAdjust, uploaded from the
+	// renderer's shadow state eye position) rather than FrameBuffer::CameraPosAdjust, because
+	// neither the engine's per frame buffer nor the frameBufferCached snapshot reliably holds the
+	// active camera's position when this pass runs.
 	//
 	// The probes below are that same expression with the parts that could be wrong made
 	// individually selectable from the panel (GPUParticles::DebugProjectionMode,
@@ -138,7 +213,7 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 		// re-published absolute world position EmitCS.hlsl spawns from and the panel shows
 		// as "World source". The question becomes "does this known world point project to
 		// where it is", which needs no assumption about the simulation at all.
-		worldPosition = emitter.position;
+		worldPosition = emitterPosition;
 	}
 
 	// Probe 9 expands the quad along the world axes instead of the view axes. That has to
@@ -163,32 +238,84 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	// (before the shipping WorldToView rather than after it) so the comparison is the same
 	// expression with one step inserted.
 	if (projectionProbe == GPUPARTICLES_PROJECTION_INVERSE_VIEW_FIRST)
-		cameraRelative = FrameBuffer::ViewToWorld(cameraRelative);
+		cameraRelative = mul(GPUParticles_CameraViewInverse, float4(cameraRelative, 1.0)).xyz;
 
-	float3 viewPosition = FrameBuffer::WorldToView(cameraRelative);
+	float3 viewPosition = mul(GPUParticles_CameraView, float4(cameraRelative, 1.0)).xyz;
 	// Probes 5 and 6 make the rotation the term under test: dropped entirely, or applied a
 	// second time. Neither is a correction - a matrix that carries a translation is not
 	// undone by applying it twice - they are the two ways one rotation can be wrong.
 	if (projectionProbe == GPUPARTICLES_PROJECTION_NO_VIEW) {
 		viewPosition = cameraRelative;
 	} else if (projectionProbe == GPUPARTICLES_PROJECTION_VIEW_TWICE) {
-		viewPosition = FrameBuffer::WorldToView(viewPosition);
+		viewPosition = mul(GPUParticles_CameraView, float4(viewPosition, 1.0)).xyz;
+	} else if (projectionProbe == GPUPARTICLES_PROJECTION_TRANSPOSE_LATERAL) {
+		// Probe: transpose only the 2x2 block that spans rows 0/1 and columns 0/1, leaving row 2 and
+		// column 2 (the part the measured depth has already proved correct) untouched. This is the
+		// one permutation that turns "depth right, lateral direction rolled" into "either right or
+		// rolled the other way", so it settles the row/column question in a single reading.
+		const float3 cr = cameraRelative;
+		const float m00 = GPUParticles_CameraView._11;
+		const float m01 = GPUParticles_CameraView._12;
+		const float m10 = GPUParticles_CameraView._21;
+		const float m11 = GPUParticles_CameraView._22;
+		const float m02 = GPUParticles_CameraView._13;
+		const float m12 = GPUParticles_CameraView._23;
+		const float m20 = GPUParticles_CameraView._31;
+		const float m21 = GPUParticles_CameraView._32;
+		const float3 v = mul(GPUParticles_CameraView, float4(cr, 1.0)).xyz;
+
+		// v.x = m00.x + m01.y + m02.z ; the transposed entry replaces m01 with m10, and m02 with m20.
+		const float xTransposed = m00 * cr.x + m10 * cr.y + m20 * cr.z;
+		// v.y = m10.x + m11.y + m12.z ; the transposed entry replaces m10 with m01, and m12 with m21.
+		const float yTransposed = m01 * cr.x + m11 * cr.y + m21 * cr.z;
+		viewPosition = float3(xTransposed, yTransposed, v.z);
 	}
+
+	// Centre clip position, before the billboard expansion: every vertex of the quad carries the
+	// same value, so the pixel shader can publish the quad's exact centre with no ambiguity about
+	// which corner a fragment belongs to. screenUV carries it to the pixel shader below.
+	const float4 centreClip = mul((GPUParticles_Flags & GPUPARTICLES_FLAG_TERRAIN_VIEWPROJ) != 0u
+	                                  ? GPUParticles_CameraViewProj
+	                                  : GPUParticles_CameraProj,
+		float4((GPUParticles_Flags & GPUPARTICLES_FLAG_TERRAIN_VIEWPROJ) != 0u
+		           ? worldPosition - GPUParticles_CameraPosAdjust.xyz
+		           : viewPosition,
+			1.0));
 
 	// The sprite extent. No billboard keeps the quad and shrinks it to a dot per particle
 	// instead of collapsing it, because a zero sized triangle rasterises nothing at all -
 	// and "nothing at all" would be indistinguishable from "the cloud is broken", which is
 	// the state being investigated. World axis billboard's offset has already been applied
 	// to the world position above.
+	//
+	// The offset is kept: the quad is expanded in VIEW space, so the world space offset
+	// of a corner - and with it the pixel's own world position - is this offset turned
+	// back into world space.
+	float2 viewOffset = float2(0.0f, 0.0f);
 	if (projectionProbe == GPUPARTICLES_PROJECTION_NO_BILLBOARD)
-		viewPosition.xy += corner * 0.25;
+		viewOffset = corner * 0.25;
 	else if (projectionProbe != GPUPARTICLES_PROJECTION_WORLD_BILLBOARD)
-		viewPosition.xy += corner * size * 0.5;
+		viewOffset = corner * size * 0.5;
+	viewPosition.xy += viewOffset;
 
 	VSOutput output;
-	output.positionCS = mul(FrameBuffer::CameraProj, float4(viewPosition, 1.0));
+	// Two ways to reach clip space from here, and the panel's Matrix Source probe picks between
+	// them (docs/issues/camera-space-saga.md section 39.11). The default multiplies the view and
+	// projection matrices separately, which is what every shader in the tree does. The terrain
+	// variant uses the engine's own pre-multiplied view-projection instead - the matrix the terrain
+	// geometry draw projects through - and needs no view space position at all, so the view space
+	// probes above do not apply to it.
+	const bool terrainViewProj = (GPUParticles_Flags & GPUPARTICLES_FLAG_TERRAIN_VIEWPROJ) != 0u;
+	if (terrainViewProj) {
+		output.positionCS = mul(GPUParticles_CameraViewProj, float4(worldPosition - GPUParticles_CameraPosAdjust.xyz, 1.0));
+	} else {
+		output.positionCS = mul(GPUParticles_CameraProj, float4(viewPosition, 1.0));
+	}
 	output.uv = corner * 0.5 + 0.5;
 	output.color = color;
+	// The pixel shader looks the emitter's sprite and its soft particle distances up
+	// by this index, so it has to travel with the particle.
+	output.emitterIndex = particleEmitterIndex;
 
 	// The screen UV is resolved here rather than in the pixel shader, so the per pixel cost is a
 	// texture read. It is the alternative the panel's Soft Particle UV probe selects; the
@@ -197,8 +324,31 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	// depth. Deriving it here went wrong once: the negated view space Z assumed the wrong view
 	// space handedness, the fade came out saturated on every pixel, and nothing about the sprite
 	// said so (docs/particle-emission-pool.md section 17).
-	output.screenUV = FrameBuffer::ViewToUV(viewPosition);
-	output.positionWS = worldPosition;
+	output.screenUV = (centreClip.xy / centreClip.w) * float2(0.5, -0.5) + 0.5;  // quad CENTRE, not a corner
+	// The pixel's own world position: the particle's centre plus the corner's offset in
+	// world space. The quad is expanded in view space, because it has to face the
+	// camera, so the world space offset is the view space offset turned back with the
+	// inverse of the view rotation - the same matrix the deferred composite uses to
+	// turn a view space normal into a world space one
+	// (package/Shaders/DeferredCompositeCS.hlsl).
+	//
+	// The pixel shader needs a per pixel position for the FOG, which is evaluated
+	// along the path from the camera to the pixel. The lighting does not use it: it
+	// is gathered at the particle's centre, so it does not change with the camera.
+	// The terrain variant draws the quad with the engine's own matrix and does not
+	// expand it at all, so there is no offset to carry over.
+	const float3 worldOffset = terrainViewProj
+		? float3(0.0f, 0.0f, 0.0f)
+		: mul(GPUParticles_CameraViewInverse, float4(viewOffset, 0.0, 0.0)).xyz;
+	output.positionWS = worldPosition + worldOffset;
+	// The particle's own position, the centre of the billboard: the point the shadow
+	// and the sky's visibility are taken at. It is absolute world space, like every
+	// other position the particle path carries (docs/particle-emission-pool.md).
+	output.particleCenterWS = particle.position;
 	output.cameraWS = GPUParticles_CameraPosAdjust.xyz;
+	// The clip probe payload: exactly the view space position this shader computed, unprojected and
+	// uninterpolated in meaning (it is a per vertex value, so the pixel shader receives the
+	// perspective corrected interpolation of the four quad corners, i.e. the sprite's own position).
+	output.viewPos = viewPosition;
 	return output;
 }

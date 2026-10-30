@@ -410,3 +410,53 @@ Emitter INI 的任何键、`RenderPS` 的软 UV 双路径探针、`kNoTexture` �
 3. 切 `Mode = No View rotation`：云应当**停止随相机摆动**（大概率落到屏外，这不是问题，看它是否还「贴住相机」）；
 4. 切 `Mode = No billboard (dots)`：点阵的位置 vs 原来那团的可见质量中心 —— 两者不重合 ⇒ sprite 张角参与了定位；
 5. 每一步只改**一项**，其余保持不动，并记录「相对地形/相对世界锚点」的位移，而不是屏幕位置。
+---
+
+## 附：两个诊断探针的「输入身份」与「样本归属」（1-13-4）
+
+### 现象
+
+- 固定世界锚点面板在**没有阴影输入**时仍可能显示一个「有效的近零阴影」；
+- Utility draw 探针换锚点后，**旧锚点的 pending 样本**可能以当前锚点的名义显示出来。
+
+### 根因
+
+**① 锚点提交不检查输入可用性**
+锚点探针在粒子 pass 里提交，读的是 t18 —— 粒子读的那张图。但提交前**没有**问「这张图在不在」：
+t18 为空时阴影图读作零 moments，而 Chebyshev 界把零 moments 读成**完全被遮挡**。
+回读只检查「有限 + 锚点标记」，于是「近零阴影」被发布成 valid。
+
+**② Utility 探针直接读成员纹理**
+Utility 探针读 `volumetricShadows.shadowCopySRV`（成员），而锚点探针继承粒子 pass 当时的 t18
+（`sharedShadowMapSlot.Saved()`）。`VolumetricShadows.cpp` 在没有方向光时**发布空 t18 但保留旧 shadowCopySRV**
+⇒ 两个探针**不保证**是同一个资源。
+
+**③ 样本没有归属**
+Utility 探针的样本不记世界坐标、也不记锚点 revision ⇒ 换点后旧样本仍以当前点的名义显示。
+而且**只问一次不够**：pending 样本被拒绝是对的，但**已完成**的样本也属于某个 revision ——
+锚点换掉之后、下一次回读回来之前，面板一直显示着旧锚点的读数。
+
+### 处置
+
+- 锚点探针提交前求 `EvaluateShadowAvailability`：**不可用就不提交**，面板显示 N/A / unavailable；
+  回读**迟到**且输入已消失时，旧的有效读数**不得**覆盖当前的缺失状态（`haveValues` 由「当时可用」与「现在可用」共同决定）。
+- 判定**只写一处**：`CommunityShaders/src/Features/GPUParticlesShadowAnchorDecision.h` 的
+  `GPUParticlesShadowAnchor::DecideShadowAnchor()`。提交闸门与回读**两处都调它**，
+  所以「能不能提交」与「能不能显示」不可能互相矛盾；**输入缺失不是 GPU 故障**，输入回来就再跑。
+- 锚点面板记录**输入的身份**：view 指针、mip 范围、生产者 generation —— 不再用「成员纹理存在」冒充「生产可用」。
+- Utility 探针的样本带**采集时的世界坐标**与**锚点 revision**；锚点被重新放置 / 绑定 / 跳回节点 / 清除时 revision 递增，
+  **跟随节点移动不递增**（还是同一个点）；**旧 revision 的 pending 样本丢弃**；面板显示**实际采样世界点**。
+- 归属放进生产状态 `GPUParticlesUtilityProbe::SampleState`：回读时 `AcceptReadback()` 决定收不收，
+  **每次画面板时** `CanDisplay()` 再问一次「它还属于当前锚点吗」；面板同时显示锚点的 enabled / captured / revision。
+
+### 证据
+
+- `run_utility_probe_sample_probe.ps1`（直接 include 生产自己的 `GPUParticlesUtilityProbe.h`）：
+  采集 A → 换到 B → A 的 pending **不被接受**（`accepted = false`），且仍带着它**采集时**的世界坐标；
+  **完成 A → 换到 B → 新采集回来之前**，已完成样本**不再显示**；B 的新样本正常显示 ⇒ **PASS**。
+  红：去掉渲染时的归属校验 ⇒ `FAIL: the completed sample of the old anchor is still shown after the anchor was replaced`。
+- `run_shadow_anchor_decision_probe.ps1`（新增，直接 include 生产判定头文件）：
+  输入缺失 ⇒ 不提交、不显示、**不算 GPU 故障**；输入回来 ⇒ 可以再测；生产在两处都调用该判定 ⇒ **PASS**。
+  红：把判定改回旧行为 ⇒ **4 项 FAIL**（含 `a completed measurement was shown although the shadow input is missing now`）。
+
+合同见 [`../design/lighting-parameter-audit.md`](../design/lighting-parameter-audit.md) §18.4 / §18.5。

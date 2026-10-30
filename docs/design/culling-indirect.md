@@ -2,14 +2,20 @@
 
 > 📚 [文档中心](../README.md) > design/ > 本文
 >
-> 死槽不进 VS、视锥外粒子不进 VS、instance count 由 GPU 自己发布（CPU 不读回）。
+> ⚠️ **当前状态（2026-10-18 实机结论）：本功能已实现、但整块停用** —— 引擎 / CS 自身的可见性剔除
+> + 硬件深度测试已经覆盖可见性，自建剔除收益为 0，且开启时 `Upscaling::EncodeTexture` 计时出现
+> 未解释的累积。**代码整块保留注释**，设置项 `FrustumCulling` 保留但默认 `false` 且不再读取。
+> 结论与恢复方法见 **§20.16**；下文 §20.1–§20.15 是当时的**实施记录**，其中的「开关」「默认值」
+> 等描述是历史快照，不代表现状。
+>
+> 原稿描述：死槽不进 VS、视锥外粒子不进 VS、instance count 由 GPU 自己发布（CPU 不读回）。
 > 原出处：`PLAN.md` §20（本次整理**原样搬移**，含四次崩溃复盘 §20.11–§20.14）。
 > 相关设计：[技术方案 §5.8 剔除](./tech-design.md) · [外观功能](./appearance-features.md) · [MVP 蓝图](./mvp-blueprint.md)
 > 相关排查：[性能归因](../issues/performance.md)
 
 ---
 
-## 20. 任务：视锥剔除（§5.8）+ `DrawInstancedIndirect` —— 已实现（2026-09-30）
+## 20. 任务：视锥剔除（§5.8）+ `DrawInstancedIndirect` —— 已实现（2026-09-30），**2026-10-18 实机后再次停用**
 
 > 本条落地的是 **[§5.8](./tech-design.md)** 的 Culling CS，并顺带解掉 **[§17.5](../issues/performance.md) 的第 3、4 条**（死槽不进 VS / 视锥剔除）。
 > 设计方案不变，**实现细节以本节为准**；§17.5 那张优化清单在本节之后按 **§20.7** 生效。
@@ -20,8 +26,8 @@
 | 项 | 内容 |
 |---|---|
 | **做** | ① 死槽（未模拟 / 已过期）不进 VS；② 视锥外粒子不进 VS；③ instance count **由 GPU 自己发布**（`DrawInstancedIndirect`），CPU 全程不读回、不知道有多少粒子存活 |
-| **不做**（明确边界） | 多 emitter 的 per-emitter slot 区间；排序；Hi-Z / occlusion culling；把可见数量 readback 给 CPU（本设计刻意不需要） |
-| **开关** | `Settings::FrustumCulling`（默认 `true`），GUI 首页可关 ⇒ 关掉即回到 §16 的「全量 `DrawInstanced`」，这就是实机 A/B 的对照手段 |
+| **不做**（明确边界） | 多 emitter 的 per-emitter slot 区间（2026-10-18 曾补齐，但整块剔除随后再次停用，见 §20.16）；排序；Hi-Z / occlusion culling；把可见数量 readback 给 CPU（本设计刻意不需要；**例外**：设置面板的 `Visible after cull` 读数会在面板打开时回读一次，见 §20.15） |
+| **开关** | `Settings::FrustumCulling`（**历史**：默认 `true`，GUI 首页可关 ⇒ 关掉即回到 §16 的「全量 `DrawInstanced`」，这就是实机 A/B 的对照手段）→ **现状**：默认 `false`、GUI 开关与读数行均已注释、代码不再读取，见 §20.16 |
 
 ### 20.2 改动清单
 
@@ -293,3 +299,60 @@ visibleDesc.ByteWidth = static_cast<UINT>(sizeof(uint32_t) * kMaxParticles);
 **彻底避开**：hidden counter（`ClearUnorderedAccessViewUint` 复位行为文档无记载）和 `DRAWINDIRECT_ARGS` 的组合坑。
 
 **验证（00:05）**：fxc `EXIT=0`；task/aio/增量包全绿；DLL `00:05:13 / 21,332,480 B`。实机待回报。
+
+### 20.15 恢复启用与按发射器剔除（2026-10-18）
+
+**背景**：2026-10-01 曾以「引擎已剪裁屏幕外粒子、CullCS 重复劳动」为由把整块剔除注释停用
+（见 [issues/camera-space-saga.md §24](../issues/camera-space-saga.md)）。2026-10-18 定位到「粒子相对地形漂移」
+的真正根因是粒子 pass 自设全屏视口（[§40](../issues/camera-space-saga.md)），剔除本身没有被证伪；
+现恢复启用，并补齐停用期间新增的两件事（多发射器、自包含矩阵）。
+
+| 项 | 恢复 / 改动 |
+|---|---|
+| 视口 | `Draw()` 用 `RSGetViewports` 继承引擎当前视口；CullCS 不依赖视口，视口修复只影响绘制侧 |
+| 多发射器 | 停用期间 `Draw()` 已改成逐发射器循环，所以剔除也改成**每发射器一次**：`ClearUnorderedAccessViewUint` → `Dispatch(ceil(quota/64))` → `CopySubresourceRegion` 拷 instance count，全部在该发射器 draw 之前 |
+| CullCS | 线程 id 是**局部 slot**：读写粒子缓冲与可见列表都用 `emitter.slotBase + localSlot`；列表写**全局 slot** |
+| RenderVS | culled 变体改为 `slotIndex = VisibleList[instanceID]`。原写法先 `slotBase + instanceID` 再查表，会让列表被二次偏移（恢复时必须改） |
+| b12 | CullCS 不再读 `register(b12)`：相机位置与矩阵全部来自 b0 / b1，Pass 不再绑 b12 |
+| 矩阵选择 | 平面矩阵跟随 `GPUPARTICLES_FLAG_TERRAIN_VIEWPROJ`，与 VS 用同一表达式（否则探针模式下会误剔） |
+| 面板 | 恢复 `Frustum Culling` 开关；新增 `Visible after cull` 读数（各发射器之和，仅面板打开 / 诊断帧回读） |
+
+**验证（2026-10-18）**：`tools\cs-check-shaders.bat` 8/8 `EXIT=0`（含 `RENDER_VS_CULLED_EXIT` / `CULL_CS_EXIT`）；
+C++ 增量构建见本轮 `TASK_BUILD_EXIT`。实机待验：开 / 关观感一致、背对粒子柱无粒子、`Visible after cull`
+随观察方向变化、fps A/B（回填 §20.10）。
+
+> ⚠️ **本节在实机后被 §20.16 推翻**：开启剔除没有收益，且出现未解释的 profiler 现象，已再次停用。
+
+### 20.16 再次停用：本项目不需要额外剔除（2026-10-18 实机）
+
+**现象（用户实机，开启 `Frustum Culling` 后）**：
+
+1. 无论开关，背后 / 屏幕外的粒子都已经不再被绘制 —— 引擎 / CS 自己的可见性剔除与硬件深度测试已经接管了可见性，
+   粒子 pass 看到的「看不见的槽位」本来就不产生可见贡献；
+2. overlay 里 `Upscaling::EncodeTexture` 的耗时**像是累积的**（不是单帧读数），关闭 `Frustum Culling` 后不再出现。
+   具体机制未确认。最可能的解释：逐发射器的 cull 是一个**额外的 compute pass**，GPU 时间戳边界随之移动，
+   剔除的 GPU 时间被记到紧随其后的 upscaling pass 上，于是看起来像 `EncodeTexture` 在累积；
+   另一种可能是 profiler 的 pass 计时与逐发射器 `BeginPass/EndPass` 或间接绘制交互。
+   两种都未证实，但**不打算为了一项没有收益的优化去排查它**。
+
+**结论**：本项目**不需要自建视锥剔除**。引擎 / CS 的剔除 + 硬件深度测试已经覆盖；`CullCS` 只增加
+两份运行时 shader 编译、三份缓冲和一次逐发射器 dispatch，收益为 0。
+
+**处置（2026-10-18）**：
+
+| 位置 | 处理 |
+|---|---|
+| `CreateShaders()` | 不编译 culled VS 变体与 `CullCS.hlsl`；两行保留注释 |
+| `SetupResources()` / 容量重建 | 不创建 `visibleListBuffer` / `indirectArgsBuffer` / `countBuffer` / `countStagingBuffer` |
+| `Draw()` | 恒走全量 `DrawInstanced(4, quota, 0, 0)`；逐发射器剔除 pass 用 `#if 0` 整块保留（含拍平后的计数拷贝与回读） |
+| 渲染段 | 恒绑全量 VS；culled VS + 可见列表 SRV 绑定保留注释 |
+| 面板 | `Frustum Culling` 开关与 `Visible after cull` 行注释 |
+| `Settings::FrustumCulling` | 字段保留以维持旧设置文件往返，**默认改为 `false`**，代码不再读取 |
+
+**恢复方法**：反向操作上表；`Draw()` 里删除 `#if 0 / #endif`、重新加回 `cullParticles` 门控，
+并确认 `CullCS.hlsl` / `RenderVS.hlsl` 的可见列表变体已随数据包更新。
+
+**验证（2026-10-18）**：C++ 增量构建 `TASK_BUILD_EXIT=0`、零诊断。运行时只编译 5 个着色器
+（`RenderVS` / `RenderPS` / `RenderPS` premultiplied 变体 / `SimulateCS` / `EmitCS`），不再编译 culled VS 变体与
+`CullCS.hlsl`；`tools\cs-check-shaders.bat` 仍会检查这两个文件，因为它们作为恢复用的源码保留在数据包里。
+日志不会再出现 `Culling: ...` 字样。

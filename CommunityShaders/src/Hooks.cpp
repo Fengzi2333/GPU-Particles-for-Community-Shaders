@@ -14,6 +14,7 @@
 #include "Util.h"
 
 #include "Features/Effects11.h"
+#include "Features/GPUParticlesUtilityProbe.h"
 #include "Features/HDRDisplay.h"
 #include "Features/InteriorSun.h"
 #include "Features/LightLimitFix.h"
@@ -485,12 +486,55 @@ struct ID3D11Device_CreatePixelShader
 	{
 		HRESULT hr = func(This, pShaderBytecode, BytecodeLength, pClassLinkage, ppPixelShader);
 
-		if (SUCCEEDED(hr))
-			RegisterShaderBytecode(ppPixelShader ? *ppPixelShader : nullptr, pShaderBytecode, BytecodeLength);
+		if (SUCCEEDED(hr)) {
+			GPUParticlesUtilityProbe::RegisterPixelShader(ppPixelShader ? *ppPixelShader : nullptr, pShaderBytecode, BytecodeLength);
+			if (globals::shaderCache->IsDump())
+				RegisterShaderBytecode(ppPixelShader ? *ppPixelShader : nullptr, pShaderBytecode, BytecodeLength);
+		}
 
 		return hr;
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+struct UtilityProbeDraw
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, UINT count, UINT start)
+	{
+		GPUParticlesUtilityProbe::BeforeDraw(context);
+		func(context, count, start);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct UtilityProbeDrawIndexed
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, UINT count, UINT start, INT base)
+	{
+		GPUParticlesUtilityProbe::BeforeDraw(context);
+		func(context, count, start, base);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+struct UtilityProbeDrawInstanced
+{
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, UINT e) { GPUParticlesUtilityProbe::BeforeDraw(c); func(c,a,b,d,e); }
+ static inline REL::Relocation<decltype(thunk)> func;
+};
+struct UtilityProbeDrawIndexedInstanced
+{
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, INT e, UINT f) { GPUParticlesUtilityProbe::BeforeDraw(c); func(c,a,b,d,e,f); }
+ static inline REL::Relocation<decltype(thunk)> func;
+};
+struct UtilityProbeDrawAuto
+{
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c) { GPUParticlesUtilityProbe::BeforeDraw(c); func(c); }
+ static inline REL::Relocation<decltype(thunk)> func;
+};
+template<int Tag> struct UtilityProbeDrawIndirect
+{
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT offset) { GPUParticlesUtilityProbe::BeforeDraw(c); func(c,b,offset); }
+ static inline REL::Relocation<decltype(thunk)> func;
 };
 
 struct ID3D11Device_CreateSamplerState
@@ -591,8 +635,15 @@ namespace Hooks
 			auto shaderCache = globals::shaderCache;
 			if (shaderCache->IsDump()) {
 				stl::detour_vfunc<12, ID3D11Device_CreateVertexShader>(globals::d3d::device);
-				stl::detour_vfunc<15, ID3D11Device_CreatePixelShader>(globals::d3d::device);
 			}
+			stl::detour_vfunc<15, ID3D11Device_CreatePixelShader>(globals::d3d::device);
+			stl::detour_vfunc<12, UtilityProbeDrawIndexed>(globals::d3d::context);
+			stl::detour_vfunc<13, UtilityProbeDraw>(globals::d3d::context);
+			stl::detour_vfunc<20, UtilityProbeDrawIndexedInstanced>(globals::d3d::context);
+			stl::detour_vfunc<21, UtilityProbeDrawInstanced>(globals::d3d::context);
+			stl::detour_vfunc<38, UtilityProbeDrawAuto>(globals::d3d::context);
+			stl::detour_vfunc<39, UtilityProbeDrawIndirect<39>>(globals::d3d::context);
+			stl::detour_vfunc<40, UtilityProbeDrawIndirect<40>>(globals::d3d::context);
 
 			stl::detour_vfunc<23, ID3D11Device_CreateSamplerState>(globals::d3d::device);
 

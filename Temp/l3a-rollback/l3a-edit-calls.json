@@ -1,0 +1,1112 @@
+﻿[
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  105,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\ParticleLighting.hlsli",
+        "Old":  "#include \"Common/Spherical Harmonics/SphericalHarmonics.hlsli\"\n\n#if defined(SKYLIGHTING)",
+        "New":  "#include \"Common/Spherical Harmonics/SphericalHarmonics.hlsli\"\n\n#if defined(IBL)\n// The image based lighting helper.\n//\n// ShadowSampling.hlsli already pulls it in when the IBL feature\u0027s define is set,\n// but the dependency is written out here as well: with that define the particle\u0027s\n// ambient IS the IBL\u0027s own output, and a reader has to be able to see that without\n// following the include chain.\n//\n// The helper reads the environment\u0027s and the sky\u0027s spherical harmonics out of the\n// pixel shader\u0027s slots 76 and 77 - the very textures the IBL feature published\n// this frame and the very ones the deferred composite reads - so the particle and\n// the opaque surface behind it are lit by the same data.\n//\n// The register choice is the helper\u0027s own: it is the non-deferred variant that\n// declares t76 and t77, and the deferred composite asks for the other one (t14 and\n// t15) explicitly. The maths is the same in both.\n#include \"IBL/IBL.hlsli\"\n#endif\n\n#if defined(SKYLIGHTING)",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  109,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\ParticleLighting.hlsli",
+        "Old":  "static const float3 GPUParticles_UpNormal = float3(0.0f, 0.0f, 1.0f);",
+        "New":  "static const float3 GPUParticles_UpNormal = float3(0.0f, 0.0f, 1.0f);\n\n// The direction the IBL helper is asked about.\n//\n// The upstream deferred composite asks it about the NEGATIVE of the surface\u0027s\n// normal (DeferredCompositeCS.hlsl:143: GetDiffuseIBL(vanillaDALC, -normalWS)), and\n// the engine\u0027s own particles ask it about (0, 0, -1) for the same reason\n// (package/Shaders/Particle.hlsl:345). The probe\u0027s visibility, on the other hand, is\n// evaluated with the POSITIVE normal (Skylighting::EvaluateDiffuse(sh, normalWS)), so\n// the two directions are NOT the same and must not be mixed up.\n//\n// The particle has no normal of its own - it uses the world\u0027s up - so the ray the IBL\n// is asked about is the world\u0027s down. It is a CONSTANT: nothing about it depends on\n// where the camera is, so the particle\u0027s brightness does not change when the player\n// looks up or down.\nstatic const float3 GPUParticles_IblRayDirection = float3(0.0f, 0.0f, -1.0f);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  111,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\ParticleLighting.hlsli",
+        "Old":  "\t// The sky\u0027s visibility at the particle\u0027s own position: 1 means the sky is fully\n\t// visible there, and the ambient is not reduced at all.\n\tfloat probeVisibility;\n};",
+        "New":  "\t// The sky\u0027s visibility at the particle\u0027s own position: 1 means the sky is fully\n\t// visible there, and the ambient is not reduced at all.\n\tfloat probeVisibility;\n\t// Whether the ambient above ALREADY carries that visibility.\n\t//\n\t// The SH ambient path does not: the visibility is applied to the ambient in the\n\t// lighting factor, which is where it has always been applied.\n\t//\n\t// The IBL path does: the IBL helper applies the visibility itself, to the\n\t// components its DALC mode says it applies to (the sky in every mode, and the\n\t// vanilla ambient as well in mode 3), so applying the whole visibility to the\n\t// ambient again would darken the particle twice. The flag says which of the two\n\t// happened, so the factor knows what to do with it.\n\tfloat ambientVisibilityApplied;\n};",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  113,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\ParticleLighting.hlsli",
+        "Old":  "float3 GPUParticles_LightingFactor(ParticleLightingTerms a_terms)\n{\n\tconst float3 directional = a_terms.directional * GPUParticles_ShadowFactor(a_terms);\n\treturn a_terms.ambient * a_terms.probeVisibility\n\t\t+ directional\n\t\t+ a_terms.indirect * GPUParticles_SsgiIndirectWeight;\n}",
+        "New":  "// The visibility the ambient is scaled by.\n//\n// The SH ambient path: the sky\u0027s visibility at the particle\u0027s own position.\n//\n// The IBL path: one. The IBL helper applies the visibility itself, to the components\n// its DALC mode applies it to, so applying the whole visibility to the ambient again\n// would darken the particle twice - once for the sky and once for the ambient.\nfloat GPUParticles_AmbientVisibility(ParticleLightingTerms a_terms)\n{\n\treturn lerp(a_terms.probeVisibility, 1.0f, saturate(a_terms.ambientVisibilityApplied));\n}\n\nfloat3 GPUParticles_LightingFactor(ParticleLightingTerms a_terms)\n{\n\tconst float3 directional = a_terms.directional * GPUParticles_ShadowFactor(a_terms);\n\treturn a_terms.ambient * GPUParticles_AmbientVisibility(a_terms)\n\t\t+ directional\n\t\t+ a_terms.indirect * GPUParticles_SsgiIndirectWeight;\n}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  117,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\ParticleLighting.hlsli",
+        "Old":  "\tterms.ambient = Color::Ambient(max(0.0f, SharedData::GetAmbient(GPUParticles_UpNormal)));",
+        "New":  "\t// The VANILLA ambient - the DALC - on its own. It is the ambient the particle\n\t// gets when the image based lighting is not there, and it is the IBL\u0027s own\n\t// starting point in the DALC modes that take it (2 and 3). Which of the two the\n\t// ambient ends up being is decided below, once the sky\u0027s visibility is known.\n\tconst float3 vanillaDALC = Color::Ambient(max(0.0f, SharedData::GetAmbient(GPUParticles_UpNormal)));",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  119,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\ParticleLighting.hlsli",
+        "Old":  "\tterms.probeVisibility = 1.0f;",
+        "New":  "\tterms.probeVisibility = 1.0f;\n\t// The visibility is applied to the ambient in the lighting factor, unless the\n\t// ambient already carries it - which is what the IBL path does.\n\tterms.ambientVisibilityApplied = 0.0f;",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  121,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\ParticleLighting.hlsli",
+        "Old":  "\t\tconst sh2 probeSH = Skylighting::Sample(positionRelativeToCamera, GPUParticles_UpNormal);\n\t\tterms.probeVisibility = Skylighting::EvaluateDiffuse(probeSH, GPUParticles_UpNormal);\n\t}\n#endif",
+        "New":  "\t\tconst sh2 probeSH = Skylighting::Sample(positionRelativeToCamera, GPUParticles_UpNormal);\n\t\tterms.probeVisibility = Skylighting::EvaluateDiffuse(probeSH, GPUParticles_UpNormal);\n\t}\n#endif\n\n\t// The ambient the particle is lit by.\n\t//\n\t// With the IBL feature\u0027s define in, the image based lighting REPLACES the\n\t// ambient: it does not join it. The opaque surface behind the particle is lit by\n\t// the IBL alone while it is on (DeferredCompositeCS.hlsl:133-150), so a particle\n\t// that ADDED the vanilla ambient to the IBL\u0027s would be brighter than the wall it\n\t// stands in front of.\n\t//\n\t// The helper is asked about the world\u0027s DOWN (GPUParticles_IblRayDirection), and\n\t// the sky\u0027s visibility is the one the skylighting feature computed at the\n\t// particle\u0027s own position with the world\u0027s UP. The two directions are\n\t// deliberately different - the deferred composite asks the same way (the IBL\n\t// gets -normalWS, the probe gets +normalWS).\n\t//\n\t// The helper applies the visibility ITSELF, to the components its DALC mode\n\t// applies it to, so the ambient it returns must not be scaled by the visibility\n\t// a second time (ambientVisibilityApplied).\n\t//\n\t// The IBL is used only when the CPU says its resources are there\n\t// (a_iblAvailable) and the scene says the feature is on\n\t// (SharedData::iblSettings.EnableIBL - the same switch the deferred composite\n\t// reads). Anything else falls back to the vanilla ambient.\n#if defined(IBL)\n\tif (a_iblAvailable \u003e 0.0f \u0026\u0026 SharedData::iblSettings.EnableIBL != 0u) {\n#if defined(SKYLIGHTING)\n\t\tterms.ambient = ImageBasedLighting::GetDiffuseIBLOccluded(vanillaDALC, GPUParticles_IblRayDirection, terms.probeVisibility);\n#else\n\t\tterms.ambient = ImageBasedLighting::GetDiffuseIBL(vanillaDALC, GPUParticles_IblRayDirection);\n#endif\n\t\tterms.ambientVisibilityApplied = 1.0f;\n\t} else\n#endif\n\t{\n\t\tterms.ambient = vanillaDALC;\n\t}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  123,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\ParticleLighting.hlsli",
+        "Old":  "ParticleLightingTerms GPUParticles_GatherLightingTerms(\n\tfloat3 a_particleCenterWS,\n\tfloat3 a_cameraWS,\n\tfloat2 a_pixelCoord,\n\tfloat a_shadowStrength)",
+        "New":  "ParticleLightingTerms GPUParticles_GatherLightingTerms(\n\tfloat3 a_particleCenterWS,\n\tfloat3 a_cameraWS,\n\tfloat2 a_pixelCoord,\n\tfloat a_shadowStrength,\n\tfloat a_iblAvailable)",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  127,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\ParticleLighting.hlsli",
+        "Old":  "\t// engine\u0027s particles.\n\t// The VANILLA ambient - the DALC - on its own. It is the ambient the particle",
+        "New":  "\t// engine\u0027s particles.\n\t//\n\t// The VANILLA ambient - the DALC - on its own. It is the ambient the particle",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  129,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\ParticleLighting.hlsli",
+        "Old":  "// The shadow map wants a CAMERA RELATIVE position: VolumetricShadows::GetVSMShadow2D\n// adds the camera position back itself before it projects into the cascade. The\n// particle\u0027s own position is absolute world space, so the conversion is explicit here -\n// without it the shadow lands somewhere else entirely.\nParticleLightingTerms GPUParticles_GatherLightingTerms(",
+        "New":  "// The shadow map wants a CAMERA RELATIVE position: VolumetricShadows::GetVSMShadow2D\n// adds the camera position back itself before it projects into the cascade. The\n// particle\u0027s own position is absolute world space, so the conversion is explicit here -\n// without it the shadow lands somewhere else entirely.\n//\n// a_iblAvailable says whether the image based lighting\u0027s resources are there this\n// frame. It is the CPU\u0027s answer, not the shader\u0027s: the feature may be loaded and\n// switched on while one of the two spherical harmonics it reads is missing, and a\n// missing one has to fall back to the vanilla ambient rather than read as black. Zero\n// means \"not there\", and the ambient is the vanilla one.\nParticleLightingTerms GPUParticles_GatherLightingTerms(",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  131,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\ParticleLighting.hlsli",
+        "Old":  "//   * the SH ambient (SharedData::GetAmbient), taken with the world\u0027s up.\n//   * the directional shadow (ShadowSampling::GetLightingShadow), taken at the\n//     particle\u0027s own position.\n//\n// The one term that could not be evaluated at the particle\u0027s own position - the screen\n// space indirect light, which is borrowed from the BACKGROUND pixel - is switched off.\n// It is the light that reached the surface behind the sprite, not the sprite\u0027s own\n// light, and it made the sprite change brightness with the camera (the sky behind it\n// is bright, the ground behind it is dark). It comes back when T5 replaces its source\n// with a gather centred on the particle (docs/design/particle-lighting.md section 4.5).\n//\n// Every term degrades on its own. The SSGI terms are only compiled in when the SSGI\n// feature is loaded, the probe visibility only when the skylighting feature is, and\n// the shadow only when the volumetric shadow feature is loaded AND the shadow map is\n// actually bound. A missing term leaves every other term alone.\n//\n// The IBL environment light and the clustered point lights are the two terms that are\n// NOT here yet: they need the IBL and the LightLimitFix features, and they are the\n// third stage of docs/design/particle-lighting.md.",
+        "New":  "//   * the SH ambient (SharedData::GetAmbient), taken with the world\u0027s up - or, with\n//     the IBL feature\u0027s define in, the image based lighting\u0027s own ambient, which\n//     REPLACES the SH one instead of joining it.\n//   * the directional shadow (ShadowSampling::GetLightingShadow), taken at the\n//     particle\u0027s own position.\n//\n// The one term that could not be evaluated at the particle\u0027s own position - the screen\n// space indirect light, which is borrowed from the BACKGROUND pixel - is switched off.\n// It is the light that reached the surface behind the sprite, not the sprite\u0027s own\n// light, and it made the sprite change brightness with the camera (the sky behind it\n// is bright, the ground behind it is dark). It comes back when T5 replaces its source\n// with a gather centred on the particle (docs/design/particle-lighting.md section 4.5).\n//\n// Every term degrades on its own. The SSGI terms are only compiled in when the SSGI\n// feature is loaded, the probe visibility only when the skylighting feature is, the\n// shadow only when the volumetric shadow feature is loaded AND the shadow map is\n// actually bound, and the image based lighting only when the IBL feature is loaded\n// AND its resources are there this frame. A missing term leaves every other term\n// alone.\n//\n// The clustered point lights are the term that is NOT here yet: they need the\n// LightLimitFix feature, and they are the rest of the third stage of\n// docs/design/particle-lighting.md.",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  133,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\RenderPS.hlsl",
+        "Old":  "// The mode: what the diagnostic shows. Three bits.\nstatic const uint GPUPARTICLES_SHADOWDIAG_MODE_SHIFT = 25u;\nstatic const uint GPUPARTICLES_SHADOWDIAG_MODE_MASK = 0x7u;",
+        "New":  "// The mode: what the diagnostic shows. Three bits.\nstatic const uint GPUPARTICLES_SHADOWDIAG_MODE_SHIFT = 25u;\nstatic const uint GPUPARTICLES_SHADOWDIAG_MODE_MASK = 0x7u;\n\n// Whether the image based lighting\u0027s resources are there this frame.\n//\n// The CPU decides it: the IBL feature can be loaded and switched on while one of\n// the two spherical harmonics it reads is missing, and a missing one has to fall\n// back to the vanilla ambient rather than read as black. It travels in the per\n// frame block\u0027s spare dword like the other switches, in the bit above the shadow\n// diagnostic\u0027s three.\nstatic const uint GPUPARTICLES_FLAG_IBL_AVAILABLE = 1u \u003c\u003c 28;",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  135,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\RenderPS.hlsl",
+        "Old":  "\tconst EmitterRenderData renderData = emitterRenderData[input.emitterIndex];\n\tconst uint flags = GPUParticles_Flags;",
+        "New":  "\tconst EmitterRenderData renderData = emitterRenderData[input.emitterIndex];\n\tconst uint flags = GPUParticles_Flags;\n\n\t// Whether the image based lighting can be used this frame. The CPU\u0027s answer: the\n\t// feature may be loaded and switched on while one of the two spherical harmonics\n\t// it reads is missing, and the ambient then falls back to the vanilla one.\n\tconst float iblAvailable = (flags \u0026 GPUPARTICLES_FLAG_IBL_AVAILABLE) != 0u ? 1.0f : 0.0f;",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  137,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\RenderPS.hlsl",
+        "Old":  "\t\tconst ParticleLightingTerms lightingTerms = GPUParticles_GatherLightingTerms(\n\t\t\tinput.particleCenterWS,\n\t\t\tinput.cameraWS,\n\t\t\tinput.positionCS.xy,\n\t\t\trenderData.lightParams.y);",
+        "New":  "\t\tconst ParticleLightingTerms lightingTerms = GPUParticles_GatherLightingTerms(\n\t\t\tinput.particleCenterWS,\n\t\t\tinput.cameraWS,\n\t\t\tinput.positionCS.xy,\n\t\t\trenderData.lightParams.y,\n\t\t\tiblAvailable);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  139,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\features\\GPUParticles\\Shaders\\GPUParticles\\RenderPS.hlsl",
+        "Old":  "\t\t\tconst ParticleLightingTerms lightingTerms = GPUParticles_GatherLightingTerms(\n\t\t\t\tinput.particleCenterWS,\n\t\t\t\tinput.cameraWS,\n\t\t\t\tinput.positionCS.xy,\n\t\t\t\trenderData.lightParams.y);",
+        "New":  "\t\t\tconst ParticleLightingTerms lightingTerms = GPUParticles_GatherLightingTerms(\n\t\t\t\tinput.particleCenterWS,\n\t\t\t\tinput.cameraWS,\n\t\t\t\tinput.positionCS.xy,\n\t\t\t\trenderData.lightParams.y,\n\t\t\t\tiblAvailable);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  147,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "#include \"Deferred.h\"\n#include \"Effects11/D3D11StateBackup.h\"\n#include \"GPUParticlesSpritePrep.h\"\n#include \"GPUParticlesShadowAnchorDecision.h\"\n#include \"GPUParticlesUtilityProbe.h\"\n#include \"GPUParticlesStateBackup.h\"\n#include \"HDRDisplay.h\"\n#include \"ScreenSpaceGI.h\"",
+        "New":  "#include \"Deferred.h\"\n#include \"Effects11/D3D11StateBackup.h\"\n#include \"GPUParticlesSpritePrep.h\"\n#include \"GPUParticlesShadowAnchorDecision.h\"\n#include \"GPUParticlesUtilityProbe.h\"\n#include \"GPUParticlesStateBackup.h\"\n#include \"HDRDisplay.h\"\n#include \"IBL.h\"\n#include \"ScreenSpaceGI.h\"",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  149,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\tconstexpr UINT kSkylightingProbeShaderSlot = 50;",
+        "New":  "\tconstexpr UINT kSkylightingProbeShaderSlot = 50;\n\n\t/**\n\t * @brief The pixel shader slots the image based lighting\u0027s SH live in.\n\t * @details The IBL feature publishes the environment\u0027s and the sky\u0027s spherical\n\t * harmonics in these two slots for the pixel stage (features/IBL/Shaders/IBL/\n\t * IBL.hlsli), and the deferred composite reads the very same two textures - in\n\t * its own slots, because the composite is a compute shader. The particle reads\n\t * them where the IBL helper declares them, so the particle and the opaque\n\t * surface behind it are lit by the same data.\n\t */\n\tconstexpr UINT kIblEnvironmentShaderSlot = 76;\n\tconstexpr UINT kIblSkyShaderSlot = 77;",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  151,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\t/**\n\t * @brief The shadow input\u0027s state in the terms the shared decision speaks.\n\t * @details The shared decision (GPUParticlesShadowAnchorDecision.h) does not\n\t * know about the three reasons the shadow can be missing - it only needs to\n\t * know whether it is there. This is the one place that translation happens.\n\t */\n\tGPUParticlesShadowAnchor::ShadowAnchorInput ShadowAnchorInputOf(GPUParticles::ShadowAvailability a_availability)\n\t{\n\t\treturn a_availability == GPUParticles::ShadowAvailability::Available\n\t\t\t? GPUParticlesShadowAnchor::ShadowAnchorInput::Available\n\t\t\t: GPUParticlesShadowAnchor::ShadowAnchorInput::Unavailable;\n\t}",
+        "New":  "\t/**\n\t * @brief The shadow input\u0027s state in the terms the shared decision speaks.\n\t * @details The shared decision (GPUParticlesShadowAnchorDecision.h) does not\n\t * know about the three reasons the shadow can be missing - it only needs to\n\t * know whether it is there. This is the one place that translation happens.\n\t */\n\tGPUParticlesShadowAnchor::ShadowAnchorInput ShadowAnchorInputOf(GPUParticles::ShadowAvailability a_availability)\n\t{\n\t\treturn a_availability == GPUParticles::ShadowAvailability::Available\n\t\t\t? GPUParticlesShadowAnchor::ShadowAnchorInput::Available\n\t\t\t: GPUParticlesShadowAnchor::ShadowAnchorInput::Unavailable;\n\t}\n\n\t/**\n\t * @brief Whether the image based lighting\u0027s environment light can be used this frame.\n\t * @details The IBL REPLACES the particle\u0027s ambient, so the question is whether the\n\t * whole term is there - and the answer is not the same for every DALC mode.\n\t *\n\t * The sky\u0027s spherical harmonics are read in every mode. The environment\u0027s are only\n\t * read by the modes that take the environment\u0027s own colour (0 and 1); the modes\n\t * that take the vanilla ambient instead (2 and 3) never read them, so a missing\n\t * environment must not take the whole term down with it.\n\t *\n\t * The switch is the feature\u0027s own, read out of the per frame data the shared data\n\t * block is built from - so it already carries the scene\u0027s suppressions (the\n\t * interior, the world map, the loading screen) and the ENB\u0027s override. The shader\n\t * asks the same switch a second time, out of the shared data block itself, so the\n\t * particle and the opaque surfaces behind it agree on it.\n\t *\n\t * Whether a resource is valid is never decided by its brightness: a legitimately\n\t * black environment is a valid environment, and a missing one is missing because\n\t * its view is not there - not because it reads as zero.\n\t */\n\tbool IblEnvironmentAvailable()\n\t{\n\t\tauto\u0026 ibl = globals::features::ibl;\n\t\tif (!ibl.loaded)\n\t\t\treturn false;\n\n\t\tconst IBL::PerFrame data = ibl.GetCommonBufferData();\n\t\tif (data.EnableIBL == 0)\n\t\t\treturn false;\n\n\t\tif (!ibl.skyIBLTexture || !ibl.skyIBLTexture-\u003esrv)\n\t\t\treturn false;\n\t\tif (data.DALCMode \u003c 2 \u0026\u0026 (!ibl.envIBLTexture || !ibl.envIBLTexture-\u003esrv))\n\t\t\treturn false;\n\n\t\treturn true;\n\t}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  153,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\tif (globals::features::skylighting.loaded \u0026\u0026 globals::features::skylighting.texProbeArray)\n\t\tlightingDefines.push_back({ \"SKYLIGHTING\", nullptr });",
+        "New":  "\tif (globals::features::skylighting.loaded \u0026\u0026 globals::features::skylighting.texProbeArray)\n\t\tlightingDefines.push_back({ \"SKYLIGHTING\", nullptr });\n\t// The image based lighting. With this define the particle\u0027s ambient is the IBL\u0027s\n\t// own output instead of the SH ambient, and it REPLACES it rather than joining\n\t// it - the opaque surfaces behind the particle are lit by the IBL alone while it\n\t// is on. The IBL feature is loaded before this one (it is earlier in the feature\n\t// list), so its state is final by the time the shaders are compiled.\n\tif (globals::features::ibl.loaded)\n\t\tlightingDefines.push_back({ \"IBL\", nullptr });",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  157,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\tPerFrameData perFrame{};",
+        "New":  "\t// The image based lighting\u0027s environment light: whether it can be used this\n\t// frame. The answer decides whether the particle\u0027s ambient is the IBL\u0027s own or\n\t// the vanilla SH ambient, and it travels to the shader in the per frame block\u0027s\n\t// spare dword (see kPerFrameFlagIblAvailable).\n\t//\n\t// It is asked here, before the per frame block is uploaded, because that is where\n\t// the flag has to be packed; the draw below asks the same question again when it\n\t// binds the two SH textures, and the two answers are the same function\u0027s.\n\tconst bool iblAvailable = IblEnvironmentAvailable();\n\n\tPerFrameData perFrame{};",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  161,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\tif (settings.UseTextureColor) {\n\t\tperFrame.padding0 |= kPerFrameFlagUseTextureColor;\n\t}",
+        "New":  "\tif (settings.UseTextureColor) {\n\t\tperFrame.padding0 |= kPerFrameFlagUseTextureColor;\n\t}\n\t// Bit 28: the image based lighting\u0027s environment light is there this frame, so the\n\t// particle\u0027s ambient is the IBL\u0027s own output and not the vanilla SH ambient. The\n\t// flag is the CPU\u0027s answer about the resources; the shader asks the feature\u0027s own\n\t// switch a second time, out of the shared data block.\n\tif (iblAvailable) {\n\t\tperFrame.padding0 |= kPerFrameFlagIblAvailable;\n\t}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  165,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\t\tID3D11ShaderResourceView* directionalShadowLightsView =\n\t\t\tglobals::deferred \u0026\u0026 globals::deferred-\u003edirectionalShadowLights ? globals::deferred-\u003edirectionalShadowLights-\u003esrv.get() : nullptr;\n\t\tcontext-\u003ePSSetShaderResources(kDirectionalShadowLightsShaderSlot, 1, \u0026directionalShadowLightsView);\n",
+        "New":  "\t\tID3D11ShaderResourceView* directionalShadowLightsView =\n\t\t\tglobals::deferred \u0026\u0026 globals::deferred-\u003edirectionalShadowLights ? globals::deferred-\u003edirectionalShadowLights-\u003esrv.get() : nullptr;\n\t\tcontext-\u003ePSSetShaderResources(kDirectionalShadowLightsShaderSlot, 1, \u0026directionalShadowLightsView);\n\n\t\t// The image based lighting\u0027s two spherical harmonics: the environment\u0027s and the\n\t\t// sky\u0027s. They are the very textures the deferred composite reads, so the\n\t\t// particle and the opaque surface behind it are lit by the same data - and\n\t\t// they are bound EXPLICITLY, not left over from whatever pass ran before this\n\t\t// one.\n\t\t//\n\t\t// The slots are past the shared backup\u0027s sixteen, so the guards save the\n\t\t// engine\u0027s own bindings and put them back when the pass is done.\n\t\t//\n\t\t// A null view is the documented way of saying \"this input is not there\", and\n\t\t// the shader\u0027s degradation path handles it: without the IBL the ambient is the\n\t\t// vanilla SH ambient again.\n\t\tScopedPixelResourceSlot iblEnvironmentSlot(context, kIblEnvironmentShaderSlot);\n\t\tScopedPixelResourceSlot iblSkySlot(context, kIblSkyShaderSlot);\n\t\tID3D11ShaderResourceView* iblViews[2] = { nullptr, nullptr };\n\t\tif (iblAvailable) {\n\t\t\tauto\u0026 ibl = globals::features::ibl;\n\t\t\t// The environment\u0027s harmonics are only read by the DALC modes that take\n\t\t\t// the environment\u0027s own colour, so they are not necessarily there - and a\n\t\t\t// missing one must not become a null dereference here.\n\t\t\tif (ibl.envIBLTexture)\n\t\t\t\tiblViews[0] = ibl.envIBLTexture-\u003esrv.get();\n\t\t\tif (ibl.skyIBLTexture)\n\t\t\t\tiblViews[1] = ibl.skyIBLTexture-\u003esrv.get();\n\t\t}\n\t\tcontext-\u003ePSSetShaderResources(kIblEnvironmentShaderSlot, 2, iblViews);\n",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  167,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.h",
+        "Old":  "\tstatic constexpr uint32_t kPerFrameFlagShadowDiagModeShift = 25u;\n\t/** @brief Number of bits the shadow diagnostic mode occupies. */\n\tstatic constexpr uint32_t kPerFrameFlagShadowDiagModeMask = 0x7u;",
+        "New":  "\tstatic constexpr uint32_t kPerFrameFlagShadowDiagModeShift = 25u;\n\t/** @brief Number of bits the shadow diagnostic mode occupies. */\n\tstatic constexpr uint32_t kPerFrameFlagShadowDiagModeMask = 0x7u;\n\t/**\n\t * @brief The image based lighting\u0027s environment light is there this frame.\n\t * @details Bit 28 of PerFrameData::padding0, above the shadow diagnostic\u0027s three\n\t * bits. The flag is the CPU\u0027s answer about the RESOURCES: the IBL feature can be\n\t * loaded and switched on while one of the two spherical harmonics it reads is\n\t * missing, and a missing one has to fall back to the vanilla SH ambient rather\n\t * than read as black. The shader asks the feature\u0027s own switch a second time,\n\t * out of the shared data block, so the particle and the opaque surfaces behind it\n\t * agree on it. The dword is shared with the other shaders, so a few more bits in\n\t * it change nothing in the GPU layout: no field is added and no buffer grows.\n\t */\n\tstatic constexpr uint32_t kPerFrameFlagIblAvailable = 1u \u003c\u003c 28;",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  171,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\t\tconst char* shadowState = globals::features::volumetricShadows.loaded\n\t\t\t? T(TKEY(\"lighting_available\"), \"available\")\n\t\t\t: T(TKEY(\"lighting_missing\"), \"not loaded\");\n\t\tconst std::string lightingState = I18n::GetSingleton()-\u003eFormat(\n\t\t\tTKEY(\"lighting_state\"),\n\t\t\t{ { \"skylighting\", skyVisibilityState }, { \"shadow\", shadowState } },\n\t\t\t\"Scene lighting - sky visibility: {skylighting} | directional shadow: {shadow}\");",
+        "New":  "\t\tconst char* shadowState = globals::features::volumetricShadows.loaded\n\t\t\t? T(TKEY(\"lighting_available\"), \"available\")\n\t\t\t: T(TKEY(\"lighting_missing\"), \"not loaded\");\n\t\t// The image based lighting has three states, not two: it can be loaded and\n\t\t// switched off, and it can be switched on and still have nothing to read.\n\t\tconst char* iblState = T(TKEY(\"lighting_missing\"), \"not loaded\");\n\t\tif (globals::features::ibl.loaded)\n\t\t\tiblState = IblEnvironmentAvailable()\n\t\t\t\t? T(TKEY(\"lighting_available\"), \"available\")\n\t\t\t\t: T(TKEY(\"lighting_off\"), \"off\");\n\t\tconst std::string lightingState = I18n::GetSingleton()-\u003eFormat(\n\t\t\tTKEY(\"lighting_state\"),\n\t\t\t{ { \"skylighting\", skyVisibilityState }, { \"ibl\", iblState }, { \"shadow\", shadowState } },\n\t\t\t\"Scene lighting - sky visibility: {skylighting} | environment light: {ibl} | directional shadow: {shadow}\");",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  173,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\t\t\t\t\"The terms are the ones Community Shaders gives its own opaque surfaces: the ambient light of the sky, reduced by the sky\u0027s visibility at the particle\u0027s own position (the Skylighting feature), the directional light and its shadow. A term whose feature is not loaded is left out, and the rest of the lighting is unaffected.\\n\\n\"",
+        "New":  "\t\t\t\t\"The terms are the ones Community Shaders gives its own opaque surfaces: the ambient light of the sky, reduced by the sky\u0027s visibility at the particle\u0027s own position (the Skylighting feature), the image based lighting\u0027s environment light when that feature is switched on (it REPLACES the ambient, exactly as it does for the surface behind the particle - it is not added to it), the directional light and its shadow. A term whose feature is not loaded is left out, and the rest of the lighting is unaffected.\\n\\n\"",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  180,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\t// The image based lighting. With this define the particle\u0027s ambient is the IBL\u0027s\n\t// own output instead of the SH ambient, and it REPLACES it rather than joining\n\t// it - the opaque surfaces behind the particle are lit by the IBL alone while it\n\t// is on. The IBL feature is loaded before this one (it is earlier in the feature\n\t// list), so its state is final by the time the shaders are compiled.\n\tif (globals::features::ibl.loaded)\n\t\tlightingDefines.push_back({ \"IBL\", nullptr });",
+        "New":  "\t// The image based lighting. With this define the particle\u0027s ambient is the IBL\u0027s\n\t// own output instead of the SH ambient, and it REPLACES it rather than joining\n\t// it - the opaque surfaces behind the particle are lit by the IBL alone while it\n\t// is on. The IBL feature is loaded before this one (it is earlier in the feature\n\t// list), so its state is final by the time the shaders are compiled.\n\t//\n\t// The DYNAMIC CUBEMAPS feature is part of the condition because it is part of\n\t// the IBL\u0027s: every shader that reads the IBL drops it again when the dynamic\n\t// cubemaps are not there (package/Shaders/DeferredCompositeCS.hlsl:80-87 and\n\t// the same rule in Lighting.hlsl, Particle.hlsl, RunGrass.hlsl, DistantTree.hlsl\n\t// and Effect.hlsl), so the opaque surfaces behind the particle have no IBL\n\t// either in that case. A particle that kept it would be lit differently from the\n\t// wall it stands in front of.\n\t//\n\t// The DYNAMIC_CUBEMAPS define itself is NOT added: the particle\u0027s fog include\n\t// would then pull the dynamic cubemaps header in and change the fog.\n\tif (globals::features::ibl.loaded \u0026\u0026 globals::features::dynamicCubemaps.loaded)\n\t\tlightingDefines.push_back({ \"IBL\", nullptr });",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  182,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\tbool IblEnvironmentAvailable()\n\t{\n\t\tauto\u0026 ibl = globals::features::ibl;\n\t\tif (!ibl.loaded)\n\t\t\treturn false;\n\n\t\tconst IBL::PerFrame data = ibl.GetCommonBufferData();\n\t\tif (data.EnableIBL == 0)\n\t\t\treturn false;\n\n\t\tif (!ibl.skyIBLTexture || !ibl.skyIBLTexture-\u003esrv)\n\t\t\treturn false;\n\t\tif (data.DALCMode \u003c 2 \u0026\u0026 (!ibl.envIBLTexture || !ibl.envIBLTexture-\u003esrv))\n\t\t\treturn false;\n\n\t\treturn true;\n\t}",
+        "New":  "\tbool IblEnvironmentAvailable()\n\t{\n\t\tauto\u0026 ibl = globals::features::ibl;\n\t\tif (!ibl.loaded)\n\t\t\treturn false;\n\n\t\t// The dynamic cubemaps are part of the IBL: every shader that reads the IBL\n\t\t// drops it again when they are not there, so the opaque surfaces behind the\n\t\t// particle have no IBL either and the particle must not have one.\n\t\tif (!globals::features::dynamicCubemaps.loaded)\n\t\t\treturn false;\n\n\t\tconst IBL::PerFrame data = ibl.GetCommonBufferData();\n\t\tif (data.EnableIBL == 0)\n\t\t\treturn false;\n\n\t\tif (!ibl.skyIBLTexture || !ibl.skyIBLTexture-\u003esrv)\n\t\t\treturn false;\n\t\tif (data.DALCMode \u003c 2 \u0026\u0026 (!ibl.envIBLTexture || !ibl.envIBLTexture-\u003esrv))\n\t\t\treturn false;\n\n\t\treturn true;\n\t}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  184,
+        "Tool":  "edit",
+        "FilePath":  "tools\\cs-check-shaders.bat",
+        "Old":  "rem The last variant is the one the game compiles when the SSGI, the volumetric\nrem shadow and the skylighting features are ALL loaded: the screen space indirect\nrem light, the shadow map and the probe visibility are only compiled in with their\nrem feature\u0027s define, so this is the only check that covers that code at all. It\nrem carries the premultiplied and the clip probe defines as well, because those two\nrem do not touch the lighting.\n\"%FXC%\" /nologo /T ps_5_0 /E main /D PSHADER /D SSGI=1 /D VOLUMETRIC_SHADOWS=1 /D SKYLIGHTING=1 /D GPUPARTICLES_PREMULTIPLIED=1 /D GPUPARTICLES_CLIP_PROBE=1 /I \"features\\GPUParticles\\Shaders\" /I \"build\\ALL\\aio\\Shaders\" /Fo \"%TEMP%\\gp_check_ps_premult_probe.bin\" \"features\\GPUParticles\\Shaders\\GPUParticles\\RenderPS.hlsl\" \u003e\u003e \"%LOG%\" 2\u003e\u00261\necho RENDER_PS_PREMULTIPLIED_PROBE_EXIT=%ERRORLEVEL% \u003e\u003e \"%LOG%\"",
+        "New":  "rem The last variant is the one the game compiles when the SSGI, the volumetric\nrem shadow and the skylighting features are ALL loaded: the screen space indirect\nrem light, the shadow map and the probe visibility are only compiled in with their\nrem feature\u0027s define, so this is the only check that covers that code at all. It\nrem carries the premultiplied and the clip probe defines as well, because those two\nrem do not touch the lighting.\n\"%FXC%\" /nologo /T ps_5_0 /E main /D PSHADER /D SSGI=1 /D VOLUMETRIC_SHADOWS=1 /D SKYLIGHTING=1 /D GPUPARTICLES_PREMULTIPLIED=1 /D GPUPARTICLES_CLIP_PROBE=1 /I \"features\\GPUParticles\\Shaders\" /I \"build\\ALL\\aio\\Shaders\" /Fo \"%TEMP%\\gp_check_ps_premult_probe.bin\" \"features\\GPUParticles\\Shaders\\GPUParticles\\RenderPS.hlsl\" \u003e\u003e \"%LOG%\" 2\u003e\u00261\necho RENDER_PS_PREMULTIPLIED_PROBE_EXIT=%ERRORLEVEL% \u003e\u003e \"%LOG%\"\n\nrem The image based lighting variants.\nrem\nrem With the IBL define the particle\u0027s ambient is the IBL\u0027s own output instead of the\nrem SH ambient, and it REPLACES it rather than joining it. The helper it calls lives in\nrem another feature\u0027s folder (features\\IBL\\Shaders\\IBL\\IBL.hlsli), so that folder is on\nrem the include path here - the working copy, not the packaged one, so a typo in the\nrem source of truth is caught before it is packaged.\nrem\nrem The variant WITHOUT the skylighting define is the one that matters for the DALC\nrem modes: without the probe there is no visibility to hand to the helper, so the\nrem helper\u0027s plain entry point is used - exactly as the deferred composite does it.\n\"%FXC%\" /nologo /T ps_5_0 /E main /D PSHADER /D IBL=1 /I \"features\\GPUParticles\\Shaders\" /I \"features\\IBL\\Shaders\" /I \"build\\ALL\\aio\\Shaders\" /Fo \"%TEMP%\\gp_check_ps_ibl.bin\" \"features\\GPUParticles\\Shaders\\GPUParticles\\RenderPS.hlsl\" \u003e\u003e \"%LOG%\" 2\u003e\u00261\necho RENDER_PS_IBL_EXIT=%ERRORLEVEL% \u003e\u003e \"%LOG%\"\n\nrem The same with the skylighting define: the helper\u0027s occluded entry point, with the\nrem probe\u0027s visibility as the factor it applies per DALC mode.\n\"%FXC%\" /nologo /T ps_5_0 /E main /D PSHADER /D IBL=1 /D SKYLIGHTING=1 /I \"features\\GPUParticles\\Shaders\" /I \"features\\IBL\\Shaders\" /I \"build\\ALL\\aio\\Shaders\" /Fo \"%TEMP%\\gp_check_ps_ibl_skylighting.bin\" \"features\\GPUParticles\\Shaders\\GPUParticles\\RenderPS.hlsl\" \u003e\u003e \"%LOG%\" 2\u003e\u00261\necho RENDER_PS_IBL_SKYLIGHTING_EXIT=%ERRORLEVEL% \u003e\u003e \"%LOG%\"\n\nrem And the one the game compiles when EVERY feature the lighting knows about is\nrem loaded: the screen space indirect light, the shadow map, the probe\u0027s visibility and\nrem the image based lighting, with the premultiplied and the clip probe defines on top.\n\"%FXC%\" /nologo /T ps_5_0 /E main /D PSHADER /D SSGI=1 /D VOLUMETRIC_SHADOWS=1 /D SKYLIGHTING=1 /D IBL=1 /D GPUPARTICLES_PREMULTIPLIED=1 /D GPUPARTICLES_CLIP_PROBE=1 /I \"features\\GPUParticles\\Shaders\" /I \"features\\IBL\\Shaders\" /I \"build\\ALL\\aio\\Shaders\" /Fo \"%TEMP%\\gp_check_ps_all.bin\" \"features\\GPUParticles\\Shaders\\GPUParticles\\RenderPS.hlsl\" \u003e\u003e \"%LOG%\" 2\u003e\u00261\necho RENDER_PS_ALL_EXIT=%ERRORLEVEL% \u003e\u003e \"%LOG%\"",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  194,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "#include \"Deferred.h\"\n#include \"Effects11/D3D11StateBackup.h\"",
+        "New":  "#include \"Deferred.h\"\n#include \"DynamicCubemaps.h\"\n#include \"Effects11/D3D11StateBackup.h\"",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  219,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.hlsl",
+        "Old":  "\t// The linear lighting\u0027s own switch, as the shader reads it. It is a RUNTIME\n\t// switch (Common/Color.hlsli:7) and it decides whether the directional light is\n\t// normalised the way the opaque surfaces normalise it, so the host needs the\n\t// value the shader really has and not the one it meant to write.\n\tfloat4 enableLinearLighting;\n};",
+        "New":  "\t// The linear lighting\u0027s own switch, as the shader reads it. It is a RUNTIME\n\t// switch (Common/Color.hlsli:7) and it decides whether the directional light is\n\t// normalised the way the opaque surfaces normalise it, so the host needs the\n\t// value the shader really has and not the one it meant to write.\n\tfloat4 enableLinearLighting;\n\t// The ambient the gather produces when the IBL\u0027s resources are NOT there: the\n\t// vanilla SH ambient, with the sky\u0027s visibility applied to it by the lighting\n\t// factor. It is the path the IBL degrades to, and the two have to be the same\n\t// answer whenever the IBL is not in use.\n\tfloat4 gatheredAmbientNoIbl;\n\t// The IBL\u0027s own settings, as the shader reads them: the feature\u0027s switch and its\n\t// DALC mode. The host finds out where they live inside the feature data block\n\t// instead of guessing it, the same way the linear lighting settings are found.\n\tfloat4 iblSettings;   // x = EnableIBL, y = DALCMode\n\t// Whether the gathered ambient already carries the sky\u0027s visibility. The IBL\n\t// path does (its helper applies it per DALC mode), the SH path does not (the\n\t// lighting factor applies it).\n\tfloat4 ambientVisibilityApplied;\n};",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  221,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.hlsl",
+        "Old":  "\t// The PRODUCTION lighting terms and the PRODUCTION factor.\n\tParticleLightingTerms terms;\n\tterms.ambient = c.ambient.xyz;\n\tterms.directional = c.directional.xyz;\n\tterms.shadow = c.shadow.x;\n\tterms.shadowStrength = c.shadow.y;\n\tterms.indirect = c.indirect.xyz;\n\tterms.probeVisibility = c.visibility.x;\n\tconst float3 lightingFactor = GPUParticles_LightingFactor(terms);",
+        "New":  "\t// The PRODUCTION lighting terms and the PRODUCTION factor.\n\tParticleLightingTerms terms;\n\tterms.ambient = c.ambient.xyz;\n\tterms.directional = c.directional.xyz;\n\tterms.shadow = c.shadow.x;\n\tterms.shadowStrength = c.shadow.y;\n\tterms.indirect = c.indirect.xyz;\n\tterms.probeVisibility = c.visibility.x;\n\t// The ambient does NOT carry the sky\u0027s visibility here: this is the SH path,\n\t// and the lighting factor is what applies it. The IBL path is the one that\n\t// carries it, and it says so in the term it fills in.\n\tterms.ambientVisibilityApplied = 0.0f;\n\tconst float3 lightingFactor = GPUParticles_LightingFactor(terms);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  223,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.hlsl",
+        "Old":  "\tconst ParticleLightingTerms gathered = GPUParticles_GatherLightingTerms(\n\t\tkProbeCenter,\n\t\tkProbeCamera,\n\t\tkProbePixel,\n\t\t0.0f);",
+        "New":  "\tconst ParticleLightingTerms gathered = GPUParticles_GatherLightingTerms(\n\t\tkProbeCenter,\n\t\tkProbeCamera,\n\t\tkProbePixel,\n\t\t0.0f,\n\t\t1.0f);\n\n\t// The same gather with the IBL\u0027s resources declared MISSING. That is the\n\t// fallback the IBL path degrades to, and it is the vanilla SH ambient with the\n\t// sky\u0027s visibility applied by the lighting factor.\n\tconst ParticleLightingTerms gatheredNoIbl = GPUParticles_GatherLightingTerms(\n\t\tkProbeCenter,\n\t\tkProbeCamera,\n\t\tkProbePixel,\n\t\t0.0f,\n\t\t0.0f);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  225,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.hlsl",
+        "Old":  "\tconst ParticleLightingTerms otherPixel = GPUParticles_GatherLightingTerms(\n\t\tkProbeCenter,\n\t\tkProbeCamera,\n\t\tkOtherPixel,\n\t\t0.0f);",
+        "New":  "\tconst ParticleLightingTerms otherPixel = GPUParticles_GatherLightingTerms(\n\t\tkProbeCenter,\n\t\tkProbeCamera,\n\t\tkOtherPixel,\n\t\t0.0f,\n\t\t1.0f);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  227,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.hlsl",
+        "Old":  "\tconst ParticleLightingTerms otherCamera = GPUParticles_GatherLightingTerms(\n\t\tkProbeCenter,\n\t\tkOtherCamera,\n\t\tkProbePixel,\n\t\t0.0f);",
+        "New":  "\tconst ParticleLightingTerms otherCamera = GPUParticles_GatherLightingTerms(\n\t\tkProbeCenter,\n\t\tkOtherCamera,\n\t\tkProbePixel,\n\t\t0.0f,\n\t\t1.0f);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  229,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.hlsl",
+        "Old":  "\tconst ParticleLightingTerms outside = GPUParticles_GatherLightingTerms(\n\t\tkOutsideCenter,\n\t\tkProbeCamera,\n\t\tkProbePixel,\n\t\t0.0f);",
+        "New":  "\tconst ParticleLightingTerms outside = GPUParticles_GatherLightingTerms(\n\t\tkOutsideCenter,\n\t\tkProbeCamera,\n\t\tkProbePixel,\n\t\t0.0f,\n\t\t1.0f);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  231,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.hlsl",
+        "Old":  "\to.enableLinearLighting = float4(SharedData::linearLightingSettings.enableLinearLighting != 0u ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);",
+        "New":  "\to.enableLinearLighting = float4(SharedData::linearLightingSettings.enableLinearLighting != 0u ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);\n\t// The fallback: the ambient with the IBL\u0027s resources declared missing.\n\to.gatheredAmbientNoIbl = float4(gatheredNoIbl.ambient.x, gatheredNoIbl.ambient.y, gatheredNoIbl.ambient.z, 0.0f);\n\t// Whether the gathered ambient already carries the sky\u0027s visibility. The IBL\n\t// path does, the SH path does not, and the lighting factor has to know.\n\to.ambientVisibilityApplied = float4(gathered.ambientVisibilityApplied, gatheredNoIbl.ambientVisibilityApplied, 0.0f, 0.0f);\n\t// The IBL\u0027s own settings, as the shader reads them. The host finds out where\n\t// they live inside the feature data block instead of guessing it.\n\to.iblSettings = float4(\n\t\tasfloat(SharedData::iblSettings.EnableIBL),\n\t\tasfloat(SharedData::iblSettings.DALCMode),\n\t\t0.0f,\n\t\t0.0f);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  233,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t// The linear lighting\u0027s own switch, as the shader reads it. It decides whether\n\t// the directional light is normalised by 1 / PI or not at all, so the host has\n\t// to take the value the shader really has and not the one it meant to write.\n\tVec4 enableLinearLighting;\n};",
+        "New":  "\t// The linear lighting\u0027s own switch, as the shader reads it. It decides whether\n\t// the directional light is normalised by 1 / PI or not at all, so the host has\n\t// to take the value the shader really has and not the one it meant to write.\n\tVec4 enableLinearLighting;\n\t// The ambient the gather produces when the IBL\u0027s resources are declared missing:\n\t// the vanilla SH ambient, the path the IBL degrades to.\n\tVec4 gatheredAmbientNoIbl;\n\t// The IBL\u0027s own settings as the shader reads them: the feature\u0027s switch and its\n\t// DALC mode. The host finds out where they live inside the feature data block\n\t// instead of guessing it.\n\tVec4 iblSettings;\n\t// Whether the gathered ambient already carries the sky\u0027s visibility (the IBL\n\t// path does, the SH path does not).\n\tVec4 ambientVisibilityApplied;\n};",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  235,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "static_assert(sizeof(Case) == 160, \"the case table must be 160 bytes on both sides\");\nstatic_assert(sizeof(Output) == 448, \"the output table must be 448 bytes on both sides\");",
+        "New":  "static_assert(sizeof(Case) == 160, \"the case table must be 160 bytes on both sides\");\nstatic_assert(sizeof(Output) == 496, \"the output table must be 496 bytes on both sides\");",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  237,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "// The layouts below have to match the probe shader\u0027s byte for byte. The float4 members\n// are 16 byte aligned on both sides, so the structures are 160 and 448 bytes each.",
+        "New":  "// The layouts below have to match the probe shader\u0027s byte for byte. The float4 members\n// are 16 byte aligned on both sides, so the structures are 160 and 496 bytes each.",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  239,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "// ---------------------------------------------------------------------------\n// The case table. The expectation is written out by hand for every case.\n// ---------------------------------------------------------------------------\n",
+        "New":  "// ---------------------------------------------------------------------------\n// The case table. The expectation is written out by hand for every case.\n// ---------------------------------------------------------------------------",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  247,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "// How far two numbers may differ. The lighting is a handful of multiplies and one\n// lerp, so the two sides agree to the last bit on any sane hardware - but the\n// tolerance keeps a rounding difference from failing the run.\nstatic bool Close(float a_actual, float a_expected)\n",
+        "New":  "// How far two numbers may differ. The lighting is a handful of multiplies and one\n// lerp, so the two sides agree to the last bit on any sane hardware - but the\n// tolerance keeps a rounding difference from failing the run.\nstatic bool Close(float a_actual, float a_expected)",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  249,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "// How far two numbers may differ. The lighting is a handful of multiplies and one\n// lerp, so the two sides agree to the last bit on any sane hardware - but the\n// tolerance keeps a rounding difference from failing the run.\nstatic bool Close(float a_actual, float a_expected)",
+        "New":  "// ---------------------------------------------------------------------------\n// The image based lighting\u0027s own ambient.\n//\n// The helper the production code calls is the IBL feature\u0027s own\n// (features/IBL/Shaders/IBL/IBL.hlsli). What it computes is written out here from\n// the formula, never calling the shader\u0027s helper:\n//\n//   GetEnvIBL(rayDir) = SHHallucinateZH3Irradiance(sh, rayDir) / PI, per channel\n//   GetSkyIBL(rayDir) = the same out of the sky\u0027s harmonics\n//   GetIBLRatio()     = the DALC\u0027s brightness against the environment\u0027s own, taken\n//                       at the direction zero: per channel in mode 1, by luminance\n//                       in mode 0, and mixed with one by the DALC amount\n//   GetEnvIBLColor(d) = Saturation(GetEnvIBL(d), EnvIBLSaturation) * EnvIBLScale * ratio\n//   GetSkyIBLColor(d) = zero indoors, Saturation(GetSkyIBL(d), SkyIBLSaturation) * SkyIBLScale\n//   GetDiffuseIBLOccluded(dalc, d, visibility):\n//       mode 3: dalc * DALCAmount * visibility + sky(d) * visibility\n//       mode 2: dalc * DALCAmount              + sky(d) * visibility\n//       mode 0: env(d)                         + sky(d) * visibility\n//       mode 1: env(d)                         + sky(d) * visibility\n//\n// The saturation is modelled too, but the run has it at one - so the saturation is\n// the identity there and the step itself is not what is under test.\n// ---------------------------------------------------------------------------\n\n// The colour out of three SH vectors, at one direction. The helper divides by PI:\n// the SH carry an irradiance, and the helper wants a radiance.\nstatic Vec4 OracleIblIrradiance(const Vec4\u0026 a_shR, const Vec4\u0026 a_shG, const Vec4\u0026 a_shB,\n\tfloat a_dirX, float a_dirY, float a_dirZ)\n{\n\tconst float kPi = 3.14159265358979323846f;\n\tVec4 result;\n\tresult.x = OracleSHHallucinateZH3Irradiance(a_shR, a_dirX, a_dirY, a_dirZ) / kPi;\n\tresult.y = OracleSHHallucinateZH3Irradiance(a_shG, a_dirX, a_dirY, a_dirZ) / kPi;\n\tresult.z = OracleSHHallucinateZH3Irradiance(a_shB, a_dirX, a_dirY, a_dirZ) / kPi;\n\tresult.w = 0.0f;\n\treturn result;\n}\n\n// The saturation the helper applies: the grey is the luminance, every channel is\n// mixed towards it and clamped at zero.\nstatic Vec4 OracleSaturation(const Vec4\u0026 a_color, float a_saturation)\n{\n\tconst float grey = a_color.x * 0.2125f + a_color.y * 0.7154f + a_color.z * 0.0721f;\n\tconst float channels[3] = { a_color.x, a_color.y, a_color.z };\n\tVec4 result;\n\tfor (int i = 0; i \u003c 3; ++i) {\n\t\tconst float mixed = grey + (channels[i] - grey) * a_saturation;\n\t\tconst float channel = i == 0 ? result.x : (i == 1 ? result.y : result.z);\n\t\t(void)channel;\n\t}\n\tfloat out[3];\n\tfor (int i = 0; i \u003c 3; ++i)\n\t\tout[i] = std::max(grey + (channels[i] - grey) * a_saturation, 0.0f);\n\tresult.x = out[0];\n\tresult.y = out[1];\n\tresult.z = out[2];\n\tresult.w = 0.0f;\n\treturn result;\n}\n\n// The ratio between the DALC and the environment\u0027s own colour.\nstatic Vec4 OracleIblRatio(const Vec4\u0026 a_dalc0, const Vec4\u0026 a_env0, unsigned a_mode, float a_dalcAmount)\n{\n\tVec4 ratio;\n\tif (a_mode == 1) {\n\t\t// Per channel: the ratio of the two colours.\n\t\tratio.x = a_dalc0.x / std::max(a_env0.x, 0.001f);\n\t\tratio.y = a_dalc0.y / std::max(a_env0.y, 0.001f);\n\t\tratio.z = a_dalc0.z / std::max(a_env0.z, 0.001f);\n\t} else {\n\t\t// By luminance: one number for the three channels.\n\t\tconst float dalcLum = a_dalc0.x * 0.2125f + a_dalc0.y * 0.7154f + a_dalc0.z * 0.0721f;\n\t\tconst float envLum = a_env0.x * 0.2125f + a_env0.y * 0.7154f + a_env0.z * 0.0721f;\n\t\tconst float value = (envLum \u003e 0.001f) ? (dalcLum / envLum) : 1.0f;\n\t\tratio.x = value;\n\t\tratio.y = value;\n\t\tratio.z = value;\n\t}\n\tratio.w = 0.0f;\n\n\t// Mixed with one by the DALC amount.\n\tVec4 result;\n\tresult.x = 1.0f + (ratio.x - 1.0f) * a_dalcAmount;\n\tresult.y = 1.0f + (ratio.y - 1.0f) * a_dalcAmount;\n\tresult.z = 1.0f + (ratio.z - 1.0f) * a_dalcAmount;\n\tresult.w = 0.0f;\n\treturn result;\n}\n\n// The whole diffuse ambient, the way the helper computes it.\n//\n//   a_dalc        the vanilla DALC the production code hands over: corrected by\n//                 Color::Ambient and clamped at zero\n//   a_dalc0       the DALC at the direction zero: corrected, but NOT clamped (the\n//                 ratio is taken out of this one, and the helper does not clamp it)\n//   a_visibility  the sky\u0027s visibility at the particle\u0027s own position\nstatic Vec4 OracleIblAmbient(\n\tconst Vec4\u0026 a_dalc,\n\tconst Vec4\u0026 a_dalc0,\n\tconst Vec4\u0026 a_envShR, const Vec4\u0026 a_envShG, const Vec4\u0026 a_envShB,\n\tconst Vec4\u0026 a_skyShR, const Vec4\u0026 a_skyShG, const Vec4\u0026 a_skyShB,\n\tunsigned a_mode,\n\tfloat a_dalcAmount, float a_envScale, float a_skyScale,\n\tfloat a_envSaturation, float a_skySaturation,\n\tbool a_inInterior,\n\tfloat a_rayX, float a_rayY, float a_rayZ,\n\tfloat a_visibility)\n{\n\t// The environment\u0027s own colour, at the ray and at the direction zero (the ratio\n\t// is taken at the zero direction).\n\tconst Vec4 envAtRay = OracleIblIrradiance(a_envShR, a_envShG, a_envShB, a_rayX, a_rayY, a_rayZ);\n\tconst Vec4 envAtZero = OracleIblIrradiance(a_envShR, a_envShG, a_envShB, 0.0f, 0.0f, 0.0f);\n\tconst Vec4 ratio = OracleIblRatio(a_dalc0, envAtZero, a_mode, a_dalcAmount);\n\n\t// The environment\u0027s colour: saturated, scaled and divided by the ratio.\n\tconst Vec4 envSaturated = OracleSaturation(envAtRay, a_envSaturation);\n\tconst Vec4 env = {\n\t\tenvSaturated.x * a_envScale * ratio.x,\n\t\tenvSaturated.y * a_envScale * ratio.y,\n\t\tenvSaturated.z * a_envScale * ratio.z,\n\t\t0.0f };\n\n\t// The sky\u0027s own colour. Zero indoors - that is the helper\u0027s own rule.\n\tVec4 sky{ 0.0f, 0.0f, 0.0f, 0.0f };\n\tif (!a_inInterior) {\n\t\tconst Vec4 skySaturated = OracleSaturation(\n\t\t\tOracleIblIrradiance(a_skyShR, a_skyShG, a_skyShB, a_rayX, a_rayY, a_rayZ),\n\t\t\ta_skySaturation);\n\t\tsky.x = skySaturated.x * a_skyScale;\n\t\tsky.y = skySaturated.y * a_skyScale;\n\t\tsky.z = skySaturated.z * a_skyScale;\n\t}\n\n\t// The modes. The visibility is applied by the helper itself, to the components\n\t// its mode says it applies to - and only once.\n\tVec4 result;\n\tif (a_mode == 3) {\n\t\tresult.x = a_dalc.x * a_dalcAmount * a_visibility + sky.x * a_visibility;\n\t\tresult.y = a_dalc.y * a_dalcAmount * a_visibility + sky.y * a_visibility;\n\t\tresult.z = a_dalc.z * a_dalcAmount * a_visibility + sky.z * a_visibility;\n\t} else if (a_mode == 2) {\n\t\tresult.x = a_dalc.x * a_dalcAmount + sky.x * a_visibility;\n\t\tresult.y = a_dalc.y * a_dalcAmount + sky.y * a_visibility;\n\t\tresult.z = a_dalc.z * a_dalcAmount + sky.z * a_visibility;\n\t} else {\n\t\tresult.x = env.x + sky.x * a_visibility;\n\t\tresult.y = env.y + sky.y * a_visibility;\n\t\tresult.z = env.z + sky.z * a_visibility;\n\t}\n\tresult.w = 0.0f;\n\treturn result;\n}\n\n// How far two numbers may differ. The lighting is a handful of multiplies and one\n// lerp, so the two sides agree to the last bit on any sane hardware - but the\n// tolerance keeps a rounding difference from failing the run.\nstatic bool Close(float a_actual, float a_expected)",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  251,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\tconst float grey = a_color.x * 0.2125f + a_color.y * 0.7154f + a_color.z * 0.0721f;\n\tconst float channels[3] = { a_color.x, a_color.y, a_color.z };\n\tVec4 result;\n\tfor (int i = 0; i \u003c 3; ++i) {\n\t\tconst float mixed = grey + (channels[i] - grey) * a_saturation;\n\t\tconst float channel = i == 0 ? result.x : (i == 1 ? result.y : result.z);\n\t\t(void)channel;\n\t}\n\tfloat out[3];\n\tfor (int i = 0; i \u003c 3; ++i)\n\t\tout[i] = std::max(grey + (channels[i] - grey) * a_saturation, 0.0f);\n\tresult.x = out[0];\n\tresult.y = out[1];\n\tresult.z = out[2];\n\tresult.w = 0.0f;\n\treturn result;\n}",
+        "New":  "\tconst float grey = a_color.x * 0.2125f + a_color.y * 0.7154f + a_color.z * 0.0721f;\n\tconst float channels[3] = { a_color.x, a_color.y, a_color.z };\n\tfloat out[3];\n\tfor (int i = 0; i \u003c 3; ++i)\n\t\tout[i] = std::max(grey + (channels[i] - grey) * a_saturation, 0.0f);\n\tVec4 result;\n\tresult.x = out[0];\n\tresult.y = out[1];\n\tresult.z = out[2];\n\tresult.w = 0.0f;\n\treturn result;\n}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  253,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\tconst bool withSsgi = (variant == \"ssgi\") || (variant == \"skylighting\");\n\tconst bool withSkylighting = (variant == \"skylighting\");",
+        "New":  "\tconst bool withSsgi = (variant == \"ssgi\") || (variant == \"skylighting\");\n\tconst bool withSkylighting = (variant == \"skylighting\") || (variant == \"ibl\");\n\t// The image based lighting variant: the particle\u0027s ambient is the IBL\u0027s own\n\t// output instead of the SH ambient. It carries the skylighting define as well,\n\t// because the visibility is what the IBL\u0027s occluded entry point applies.\n\tconst bool withIbl = (variant == \"ibl\");",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  255,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t// One dispatch and one read back. The texture bindings are a parameter, because",
+        "New":  "\t// The image based lighting\u0027s two spherical harmonics: the environment\u0027s and the\n\t// sky\u0027s.\n\t//\n\t// Each is three sh2 vectors in a row - the red one, the green one and the blue\n\t// one - in a texture of three by one, which is what the helper loads.\n\t//\n\t// The values are NOT symmetric: the colour at the world\u0027s down (the direction\n\t// the helper is asked about) has to differ from the colour at the world\u0027s up\n\t// (the direction the probe\u0027s visibility is taken with), or a helper that asked\n\t// about the wrong direction would not be caught.\n\tconst Vec4 kEnvShR = { 0.40f, 0.10f, -0.05f, 0.20f };\n\tconst Vec4 kEnvShG = { 0.30f, 0.08f, 0.04f, -0.10f };\n\tconst Vec4 kEnvShB = { 0.20f, -0.06f, 0.02f, 0.15f };\n\tconst Vec4 kSkyShR = { 0.50f, 0.12f, 0.06f, -0.18f };\n\tconst Vec4 kSkyShG = { 0.35f, -0.09f, 0.03f, 0.11f };\n\tconst Vec4 kSkyShB = { 0.25f, 0.07f, -0.04f, 0.09f };\n\tID3D11Texture2D* envIblTexture = nullptr;\n\tID3D11Texture2D* skyIblTexture = nullptr;\n\tID3D11ShaderResourceView* envIblSRV = nullptr;\n\tID3D11ShaderResourceView* skyIblSRV = nullptr;\n\t{\n\t\tD3D11_TEXTURE2D_DESC texDesc{};\n\t\ttexDesc.Width = 3;\n\t\ttexDesc.Height = 1;\n\t\ttexDesc.MipLevels = 1;\n\t\ttexDesc.ArraySize = 1;\n\t\ttexDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;\n\t\tSetSingleSample(texDesc);\n\t\ttexDesc.Usage = D3D11_USAGE_IMMUTABLE;\n\t\ttexDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;\n\n\t\tconst Vec4 envSh[3] = { kEnvShR, kEnvShG, kEnvShB };\n\t\tconst Vec4 skySh[3] = { kSkyShR, kSkyShG, kSkyShB };\n\t\tfloat envPixels[12];\n\t\tfloat skyPixels[12];\n\t\tfor (int i = 0; i \u003c 3; ++i) {\n\t\t\tstd::memcpy(\u0026envPixels[i * 4], \u0026envSh[i], sizeof(float) * 4);\n\t\t\tstd::memcpy(\u0026skyPixels[i * 4], \u0026skySh[i], sizeof(float) * 4);\n\t\t}\n\n\t\tD3D11_SUBRESOURCE_DATA envData{};\n\t\tenvData.pSysMem = envPixels;\n\t\tenvData.SysMemPitch = 3 * 4 * sizeof(float);\n\t\tD3D11_SUBRESOURCE_DATA skyData{};\n\t\tskyData.pSysMem = skyPixels;\n\t\tskyData.SysMemPitch = 3 * 4 * sizeof(float);\n\n\t\thr = device-\u003eCreateTexture2D(\u0026texDesc, \u0026envData, \u0026envIblTexture);\n\t\tif (FAILED(hr) || !envIblTexture) {\n\t\t\tstd::printf(\"CreateTexture2D(envIbl) failed: 0x%08lx\\n\", hr);\n\t\t\treturn 1;\n\t\t}\n\t\thr = device-\u003eCreateTexture2D(\u0026texDesc, \u0026skyData, \u0026skyIblTexture);\n\t\tif (FAILED(hr) || !skyIblTexture) {\n\t\t\tstd::printf(\"CreateTexture2D(skyIbl) failed: 0x%08lx\\n\", hr);\n\t\t\treturn 1;\n\t\t}\n\t\thr = device-\u003eCreateShaderResourceView(envIblTexture, nullptr, \u0026envIblSRV);\n\t\tif (FAILED(hr) || !envIblSRV) {\n\t\t\tstd::printf(\"CreateSRV(envIbl) failed: 0x%08lx\\n\", hr);\n\t\t\treturn 1;\n\t\t}\n\t\thr = device-\u003eCreateShaderResourceView(skyIblTexture, nullptr, \u0026skyIblSRV);\n\t\tif (FAILED(hr) || !skyIblSRV) {\n\t\t\tstd::printf(\"CreateSRV(skyIbl) failed: 0x%08lx\\n\", hr);\n\t\t\treturn 1;\n\t\t}\n\t}\n\n\t// One dispatch and one read back. The texture bindings are a parameter, because",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  257,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tcontext-\u003eCSSetShaderResources(10, 3, a_ssgi);",
+        "New":  "\t\tcontext-\u003eCSSetShaderResources(10, 3, a_ssgi);\n\t\t// The IBL\u0027s two spherical harmonics. The helper declares them in t76 and t77\n\t\t// for a pixel shader, and a compute shader only has thirty two resource\n\t\t// slots, so the IBL_DEFERRED variant of the helper is the one the probe\n\t\t// compiles: the same maths, the deferred composite\u0027s own slots.\n\t\tID3D11ShaderResourceView* iblViews[2] = { envIblSRV, skyIblSRV };\n\t\tcontext-\u003eCSSetShaderResources(14, 2, iblViews);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  259,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tcontext-\u003eCSSetShaderResources(10, 3, nullViews);",
+        "New":  "\t\tcontext-\u003eCSSetShaderResources(10, 3, nullViews);\n\t\tcontext-\u003eCSSetShaderResources(14, 2, nullViews);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  261,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tskylightingBaseWord = arrayOriginWord - 24;\n\t\tstd::printf(\"the skylighting settings: the structure starts at word %u, the array origin at word %u\\n\", skylightingBaseWord, arrayOriginWord);\n\t}",
+        "New":  "\t\tskylightingBaseWord = arrayOriginWord - 24;\n\t\tstd::printf(\"the skylighting settings: the structure starts at word %u, the array origin at word %u\\n\", skylightingBaseWord, arrayOriginWord);\n\n\t\t// The IBL\u0027s settings are found the same way. The feature\u0027s switch and its\n\t\t// DALC mode are nine words apart in the structure (EnableIBL,\n\t\t// PreserveFogLuminance, UseStaticIBL, DALCAmount, EnvIBLScale, SkyIBLScale,\n\t\t// EnvIBLSaturation, SkyIBLSaturation, FogAmount, DALCMode), and that distance\n\t\t// CONFIRMS the discovery the same way the other two do.\n\t\tconst float reportedIblEnable = discovery[0].iblSettings.x;\n\t\tconst float reportedIblMode = discovery[0].iblSettings.y;\n\t\tif (!(reportedIblEnable \u003e= 0.0f \u0026\u0026 reportedIblEnable \u003c static_cast\u003cfloat\u003e(kBlockByteCount / sizeof(float)))\n\t\t\t|| !(reportedIblMode \u003e= 0.0f \u0026\u0026 reportedIblMode \u003c static_cast\u003cfloat\u003e(kBlockByteCount / sizeof(float)))) {\n\t\t\tstd::printf(\"the discovery failed: the IBL\u0027s settings read as (%.6f %.6f), which are not word indices\\n\", reportedIblEnable, reportedIblMode);\n\t\t\treturn 1;\n\t\t}\n\t\tconst UINT iblEnableWord = static_cast\u003cUINT\u003e(reportedIblEnable);\n\t\tconst UINT iblModeWord = static_cast\u003cUINT\u003e(reportedIblMode);\n\t\tif (iblModeWord != iblEnableWord + 9) {\n\t\t\tstd::printf(\"the discovery failed: the IBL\u0027s switch is at word %u and its DALC mode at word %u, but the settings structure puts them nine words apart\\n\",\n\t\t\t\tiblEnableWord, iblModeWord);\n\t\t\treturn 1;\n\t\t}\n\t\tiblBaseWord = iblEnableWord;\n\t\tstd::printf(\"the IBL\u0027s settings: the structure starts at word %u, the switch at word %u\\n\", iblBaseWord, iblEnableWord);\n\t}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  263,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\tUINT settingsBaseWord = 0;\n\tUINT skylightingBaseWord = 0;",
+        "New":  "\tUINT settingsBaseWord = 0;\n\tUINT skylightingBaseWord = 0;\n\tUINT iblBaseWord = 0;",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  265,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tputUInt(featureBytes, (skylightingBaseWord + 24) * sizeof(float), 129u);\n\t\tputUInt(featureBytes, (skylightingBaseWord + 25) * sizeof(float), 129u);\n\t\tputUInt(featureBytes, (skylightingBaseWord + 26) * sizeof(float), 65u);",
+        "New":  "\t\tputUInt(featureBytes, (skylightingBaseWord + 24) * sizeof(float), 129u);\n\t\tputUInt(featureBytes, (skylightingBaseWord + 25) * sizeof(float), 129u);\n\t\tputUInt(featureBytes, (skylightingBaseWord + 26) * sizeof(float), 65u);\n\t\t// The IBL\u0027s own settings: the feature switched on, the DALC amount at half\n\t\t// (so the vanilla ambient is visibly scaled and not the same as itself), the\n\t\t// scales at one and the saturations at one (the saturation is the identity\n\t\t// then, and the step itself is not what is under test).\n\t\t//\n\t\t// The DALC mode is the feature\u0027s default, \"DALC + Sky\". The other three modes\n\t\t// are run further down, one after the other.\n\t\tputUInt(featureBytes, (iblBaseWord + 0) * sizeof(float), 1u);    // EnableIBL\n\t\tputFloat(featureBytes, (iblBaseWord + 3) * sizeof(float), 0.5f);  // DALCAmount\n\t\tputFloat(featureBytes, (iblBaseWord + 4) * sizeof(float), 1.0f);  // EnvIBLScale\n\t\tputFloat(featureBytes, (iblBaseWord + 5) * sizeof(float), 1.0f);  // SkyIBLScale\n\t\tputFloat(featureBytes, (iblBaseWord + 6) * sizeof(float), 1.0f);  // EnvIBLSaturation\n\t\tputFloat(featureBytes, (iblBaseWord + 7) * sizeof(float), 1.0f);  // SkyIBLSaturation\n\t\tputUInt(featureBytes, (iblBaseWord + 9) * sizeof(float), 2u);    // DALCMode",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  267,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tconst Vec4 correctedAmbient = OracleAmbient(clampedAmbient, true, 2.0f, 0.5f);",
+        "New":  "\t\tconst Vec4 correctedAmbient = OracleAmbient(clampedAmbient, true, 2.0f, 0.5f);\n\n\t\t// The IBL\u0027s own ambient, when the IBL is the one that lights the particle.\n\t\t//\n\t\t// The oracle computes it from the formula (see OracleIblAmbient), out of the\n\t\t// very harmonics the host bound into the two textures. The ray is the world\u0027s\n\t\t// DOWN - the direction the helper is asked about - and the visibility is the\n\t\t// probe\u0027s own.\n\t\t//\n\t\t// The DALC the helper is given is the one the production code hands over:\n\t\t// corrected and clamped at zero. The ratio, on the other hand, is taken out of\n\t\t// the DALC at the direction ZERO, which the helper does NOT clamp - so the\n\t\t// oracle keeps the two apart.\n\t\tconst Vec4 dalc0Corrected = OracleAmbient(\n\t\t\tOracleUnproject(kAmbientShR, kAmbientShG, kAmbientShB, Vec4{ 0.0f, 0.0f, 0.0f, 0.0f }),\n\t\t\ttrue, 2.0f, 0.5f);\n\t\tconst Vec4 expectedIblAmbient = OracleIblAmbient(\n\t\t\tcorrectedAmbient, dalc0Corrected,\n\t\t\tkEnvShR, kEnvShG, kEnvShB,\n\t\t\tkSkyShR, kSkyShG, kSkyShB,\n\t\t\t2u, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, false,\n\t\t\t0.0f, 0.0f, -1.0f, expectedVisibility);\n\n\t\t// The ambient the gather is expected to produce, and the ambient as the\n\t\t// lighting factor sees it. The SH path scales the ambient by the sky\u0027s\n\t\t// visibility in the factor; the IBL path does not, because its helper applied\n\t\t// the visibility itself, to the components its DALC mode applies it to.\n\t\tconst Vec4 expectedGatheredAmbient = withIbl ? expectedIblAmbient : correctedAmbient;\n\t\tconst Vec4 ambientInFactor = withIbl\n\t\t\t? expectedIblAmbient\n\t\t\t: Vec4{ correctedAmbient.x * expectedVisibility,\n\t\t\t\tcorrectedAmbient.y * expectedVisibility,\n\t\t\t\tcorrectedAmbient.z * expectedVisibility,\n\t\t\t\t0.0f };",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  269,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tconst bool rawAmbientOk = Close(rawAmbient, with.rawAmbient);\n\t\tconst bool ambientOk = Close(correctedAmbient, with.gatheredAmbient);",
+        "New":  "\t\tconst bool rawAmbientOk = Close(rawAmbient, with.rawAmbient);\n\t\tconst bool ambientOk = Close(expectedGatheredAmbient, with.gatheredAmbient);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  271,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tconst Vec4 expectedFactorBound = {\n\t\t\tcorrectedAmbient.x * expectedVisibility + expectedDirectional.x,\n\t\t\tcorrectedAmbient.y * expectedVisibility + expectedDirectional.y,\n\t\t\tcorrectedAmbient.z * expectedVisibility + expectedDirectional.z,\n\t\t\t0.0f };",
+        "New":  "\t\tconst Vec4 expectedFactorBound = {\n\t\t\tambientInFactor.x + expectedDirectional.x,\n\t\t\tambientInFactor.y + expectedDirectional.y,\n\t\t\tambientInFactor.z + expectedDirectional.z,\n\t\t\t0.0f };",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  273,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tstd::printf(\"gathered ambient          : expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\",\n\t\t\tcorrectedAmbient.x, correctedAmbient.y, correctedAmbient.z,\n\t\t\twith.gatheredAmbient.x, with.gatheredAmbient.y, with.gatheredAmbient.z,\n\t\t\tambientOk ? \"ok\" : \"MISMATCH\");",
+        "New":  "\t\tstd::printf(\"gathered ambient          : expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\",\n\t\t\texpectedGatheredAmbient.x, expectedGatheredAmbient.y, expectedGatheredAmbient.z,\n\t\t\twith.gatheredAmbient.x, with.gatheredAmbient.y, with.gatheredAmbient.z,\n\t\t\tambientOk ? \"ok\" : \"MISMATCH\");",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  275,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tconst Output\u0026 with = mainRun[0];\n\t\tconst bool cameraOk = SameValue(with.gatheredAmbient, with.otherCameraAmbient)\n\t\t\t\u0026\u0026 SameValue(with.gatheredDirectional, with.otherCameraDirectional)\n\t\t\t\u0026\u0026 SameValue(with.gatheredShadow, with.otherCameraShadow)\n\t\t\t\u0026\u0026 Close(with.gatheredVisibility.x, with.otherCameraVisibility.x);",
+        "New":  "\t\tconst Output\u0026 with = mainRun[0];\n\t\t// With the IBL in the picture the ambient follows the visibility, and the\n\t\t// visibility is allowed to move by a rounding - so the ambient is compared\n\t\t// with the tolerance there, and bit for bit otherwise.\n\t\tconst bool cameraAmbientOk = withIbl\n\t\t\t? Close(with.gatheredAmbient, with.otherCameraAmbient)\n\t\t\t: SameValue(with.gatheredAmbient, with.otherCameraAmbient);\n\t\tconst bool cameraOk = cameraAmbientOk\n\t\t\t\u0026\u0026 SameValue(with.gatheredDirectional, with.otherCameraDirectional)\n\t\t\t\u0026\u0026 SameValue(with.gatheredShadow, with.otherCameraShadow)\n\t\t\t\u0026\u0026 Close(with.gatheredVisibility.x, with.otherCameraVisibility.x);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  277,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tconst Vec4 ambientOff = OracleUnproject(kAmbientShR, kAmbientShG, kAmbientShB, Vec4{ 0.0f, 0.0f, 1.0f, 0.0f });\n\t\tVec4 clampedAmbientOff = ambientOff;\n\t\tclampedAmbientOff.x = std::max(0.0f, clampedAmbientOff.x);\n\t\tclampedAmbientOff.y = std::max(0.0f, clampedAmbientOff.y);\n\t\tclampedAmbientOff.z = std::max(0.0f, clampedAmbientOff.z);\n\t\tconst bool ambientOffOk = Close(clampedAmbientOff, off.gatheredAmbient);",
+        "New":  "\t\tconst Vec4 ambientOff = OracleUnproject(kAmbientShR, kAmbientShG, kAmbientShB, Vec4{ 0.0f, 0.0f, 1.0f, 0.0f });\n\t\tVec4 clampedAmbientOff = ambientOff;\n\t\tclampedAmbientOff.x = std::max(0.0f, clampedAmbientOff.x);\n\t\tclampedAmbientOff.y = std::max(0.0f, clampedAmbientOff.y);\n\t\tclampedAmbientOff.z = std::max(0.0f, clampedAmbientOff.z);\n\t\t// With the linear lighting off the ambient is not corrected, so the IBL\u0027s own\n\t\t// ambient is computed out of the uncorrected DALC as well.\n\t\tconst Vec4 dalc0Off = OracleUnproject(kAmbientShR, kAmbientShG, kAmbientShB, Vec4{ 0.0f, 0.0f, 0.0f, 0.0f });\n\t\tconst Vec4 expectedIblAmbientOff = OracleIblAmbient(\n\t\t\tclampedAmbientOff, dalc0Off,\n\t\t\tkEnvShR, kEnvShG, kEnvShB,\n\t\t\tkSkyShR, kSkyShG, kSkyShB,\n\t\t\t2u, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, false,\n\t\t\t0.0f, 0.0f, -1.0f, expectedVisibility);\n\t\tconst Vec4 expectedGatheredAmbientOff = withIbl ? expectedIblAmbientOff : clampedAmbientOff;\n\t\tconst Vec4 ambientInFactorOff = withIbl\n\t\t\t? expectedIblAmbientOff\n\t\t\t: Vec4{ clampedAmbientOff.x * expectedVisibility,\n\t\t\t\tclampedAmbientOff.y * expectedVisibility,\n\t\t\t\tclampedAmbientOff.z * expectedVisibility,\n\t\t\t\t0.0f };\n\t\tconst bool ambientOffOk = Close(expectedGatheredAmbientOff, off.gatheredAmbient);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  279,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tconst Vec4 expectedFactorOff = {\n\t\t\tclampedAmbientOff.x * expectedVisibility + off.rawDirectional.x,\n\t\t\tclampedAmbientOff.y * expectedVisibility + off.rawDirectional.y,\n\t\t\tclampedAmbientOff.z * expectedVisibility + off.rawDirectional.z,\n\t\t\t0.0f };",
+        "New":  "\t\tconst Vec4 expectedFactorOff = {\n\t\t\tambientInFactorOff.x + off.rawDirectional.x,\n\t\t\tambientInFactorOff.y + off.rawDirectional.y,\n\t\t\tambientInFactorOff.z + off.rawDirectional.z,\n\t\t\t0.0f };",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  281,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tstd::printf(\"the ambient is not corrected: expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\",\n\t\t\tclampedAmbientOff.x, clampedAmbientOff.y, clampedAmbientOff.z,\n\t\t\toff.gatheredAmbient.x, off.gatheredAmbient.y, off.gatheredAmbient.z,\n\t\t\tambientOffOk ? \"ok\" : \"MISMATCH\");",
+        "New":  "\t\tstd::printf(\"the ambient is not corrected: expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\",\n\t\t\texpectedGatheredAmbientOff.x, expectedGatheredAmbientOff.y, expectedGatheredAmbientOff.z,\n\t\t\toff.gatheredAmbient.x, off.gatheredAmbient.y, off.gatheredAmbient.z,\n\t\t\tambientOffOk ? \"ok\" : \"MISMATCH\");",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  283,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\tstd::printf(\"\\n%s\\n\", allOk ? \"PROBE: every case matches the expectation and the oracle\" : \"PROBE: MISMATCH - see the rows above\");",
+        "New":  "\t// ---------------------------------------------------------------------------\n\t// The image based lighting.\n\t//\n\t// The four DALC modes, one after the other, each with the oracle\u0027s own answer.\n\t// What the block checks:\n\t//   * the ambient IS the IBL\u0027s own output - the vanilla ambient is REPLACED by\n\t//     it, not added to it;\n\t//   * the sky\u0027s visibility is applied ONCE: the helper applies it to the\n\t//     components its mode applies it to, and the lighting factor does not apply\n\t//     it a second time;\n\t//   * the helper is asked about the world\u0027s DOWN while the probe\u0027s visibility is\n\t//     taken with the world\u0027s UP - the harmonics are not symmetric, so a swapped\n\t//     direction does not fit the expectation;\n\t//   * the fallback: with the resources declared missing, the ambient is the\n\t//     vanilla one again, exactly as it was before the IBL;\n\t//   * the feature\u0027s own switch: with the IBL switched off, the ambient is the\n\t//     vanilla one as well, even though the resources are there.\n\t// ---------------------------------------------------------------------------\n\tif (withIbl) {\n\t\tstd::printf(\"\\nimage based lighting\\n\");\n\n\t\tconst unsigned modes[4] = { 0u, 1u, 2u, 3u };\n\t\tfor (unsigned mode : modes) {\n\t\t\t// Only the DALC mode changes: everything else stays exactly as it is, or\n\t\t\t// this would be a different scene and the runs would not be comparable.\n\t\t\tstd::vector\u003cuint8_t\u003e modeBytes = featureBytes;\n\t\t\tputUInt(modeBytes, (iblBaseWord + 9) * sizeof(float), mode);\n\t\t\tif (!writeBlock(featureDataBuffer, modeBytes))\n\t\t\t\treturn 1;\n\n\t\t\tstd::vector\u003cOutput\u003e modeRun(count);\n\t\t\tID3D11ShaderResourceView* ssgiViews[3] = { aoSRV, shSRV, coCgSRV };\n\t\t\tif (!dispatchAndRead(vertexAoSRV, ssgiViews, probeSRV, modeRun))\n\t\t\t\treturn 1;\n\n\t\t\tconst Vec4 expectedAmbient = OracleIblAmbient(\n\t\t\t\tcorrectedAmbient, dalc0Corrected,\n\t\t\t\tkEnvShR, kEnvShG, kEnvShB,\n\t\t\t\tkSkyShR, kSkyShG, kSkyShB,\n\t\t\t\tmode, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, false,\n\t\t\t\t0.0f, 0.0f, -1.0f, expectedVisibility);\n\t\t\tconst Vec4 expectedFactor = {\n\t\t\t\texpectedAmbient.x + expectedDirectional.x,\n\t\t\t\texpectedAmbient.y + expectedDirectional.y,\n\t\t\t\texpectedAmbient.z + expectedDirectional.z,\n\t\t\t\t0.0f };\n\n\t\t\tconst Output\u0026 m = modeRun[0];\n\t\t\t// The ambient is the IBL\u0027s own output, and it is NOT the vanilla one:\n\t\t\t// the vanilla ambient is replaced, not joined.\n\t\t\tconst bool ambientModeOk = Close(expectedAmbient, m.gatheredAmbient)\n\t\t\t\t\u0026\u0026 !Close(correctedAmbient, m.gatheredAmbient);\n\t\t\t// The visibility is applied once: the IBL\u0027s ambient carries it (the\n\t\t\t// helper applied it), and the fallback\u0027s does not (the lighting factor\n\t\t\t// applies it there).\n\t\t\tconst bool visibilityOnceOk = Close(1.0f, m.ambientVisibilityApplied.x)\n\t\t\t\t\u0026\u0026 Close(0.0f, m.ambientVisibilityApplied.y);\n\t\t\t// And the factor is the ambient as it is plus the directional light: the\n\t\t\t// visibility is not in it a second time.\n\t\t\tconst bool factorModeOk = Close(expectedFactor.x, m.gatheredFactor.x)\n\t\t\t\t\u0026\u0026 Close(expectedFactor.y, m.gatheredFactor.y)\n\t\t\t\t\u0026\u0026 Close(expectedFactor.z, m.gatheredFactor.z);\n\t\t\t// The fallback: the resources declared missing, the vanilla ambient.\n\t\t\tconst bool fallbackOk = Close(correctedAmbient, m.gatheredAmbientNoIbl);\n\n\t\t\tstd::printf(\"DALC mode %u: the ambient   : expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\", mode,\n\t\t\t\texpectedAmbient.x, expectedAmbient.y, expectedAmbient.z,\n\t\t\t\tm.gatheredAmbient.x, m.gatheredAmbient.y, m.gatheredAmbient.z,\n\t\t\t\tambientModeOk ? \"ok\" : \"MISMATCH\");\n\t\t\tstd::printf(\"DALC mode %u: the visibility : expected (1 0) shader (%.6f %.6f) %s\\n\", mode,\n\t\t\t\tm.ambientVisibilityApplied.x, m.ambientVisibilityApplied.y,\n\t\t\t\tvisibilityOnceOk ? \"ok\" : \"MISMATCH\");\n\t\t\tstd::printf(\"DALC mode %u: the factor     : expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\", mode,\n\t\t\t\texpectedFactor.x, expectedFactor.y, expectedFactor.z,\n\t\t\t\tm.gatheredFactor.x, m.gatheredFactor.y, m.gatheredFactor.z,\n\t\t\t\tfactorModeOk ? \"ok\" : \"MISMATCH\");\n\t\t\tstd::printf(\"DALC mode %u: the fallback   : expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\", mode,\n\t\t\t\tcorrectedAmbient.x, correctedAmbient.y, correctedAmbient.z,\n\t\t\t\tm.gatheredAmbientNoIbl.x, m.gatheredAmbientNoIbl.y, m.gatheredAmbientNoIbl.z,\n\t\t\t\tfallbackOk ? \"ok\" : \"MISMATCH\");\n\n\t\t\tallOk = allOk \u0026\u0026 ambientModeOk \u0026\u0026 visibilityOnceOk \u0026\u0026 factorModeOk \u0026\u0026 fallbackOk;\n\t\t}\n\n\t\t// The feature\u0027s own switch: with the IBL switched off, the ambient is the\n\t\t// vanilla one again, even though the resources are there and the CPU says\n\t\t// they are.\n\t\t{\n\t\t\tstd::vector\u003cuint8_t\u003e offBytes = featureBytes;\n\t\t\tputUInt(offBytes, (iblBaseWord + 0) * sizeof(float), 0u);\n\t\t\tif (!writeBlock(featureDataBuffer, offBytes))\n\t\t\t\treturn 1;\n\n\t\t\tstd::vector\u003cOutput\u003e offRun(count);\n\t\t\tID3D11ShaderResourceView* ssgiViews[3] = { aoSRV, shSRV, coCgSRV };\n\t\t\tif (!dispatchAndRead(vertexAoSRV, ssgiViews, probeSRV, offRun))\n\t\t\t\treturn 1;\n\n\t\t\tconst bool switchOffOk = Close(correctedAmbient, offRun[0].gatheredAmbient)\n\t\t\t\t\u0026\u0026 Close(0.0f, offRun[0].ambientVisibilityApplied.x);\n\t\t\tstd::printf(\"the feature\u0027s switch off  : expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\",\n\t\t\t\tcorrectedAmbient.x, correctedAmbient.y, correctedAmbient.z,\n\t\t\t\toffRun[0].gatheredAmbient.x, offRun[0].gatheredAmbient.y, offRun[0].gatheredAmbient.z,\n\t\t\t\tswitchOffOk ? \"ok\" : \"MISMATCH\");\n\t\t\tallOk = allOk \u0026\u0026 switchOffOk;\n\t\t}\n\n\t\t// The block back to what it was, so a later run is not a different scene.\n\t\tif (!writeBlock(featureDataBuffer, featureBytes))\n\t\t\treturn 1;\n\n\t\t// The three blend modes.\n\t\t//\n\t\t// The shader hands the blend ONE material: a premultiplied colour and the\n\t\t// coverage in the alpha. The three modes differ only in the blend state -\n\t\t// additive adds the colour, the other two composite it over the frame - so\n\t\t// what has to hold for all three is that the lighting moved the COLOUR and\n\t\t// not the coverage.\n\t\t//\n\t\t// The blend states themselves are the C++ side\u0027s business and are not\n\t\t// exercised here. What is checked is that the material the lighting produces\n\t\t// is the one the three states expect: the same coverage in all of them, and\n\t\t// the two composites differ by exactly the background the sprite covers.\n\t\t{\n\t\t\tbool blendOk = true;\n\t\t\tconst Vec4 background{ 0.25f, 0.50f, 0.75f, 1.0f };\n\t\t\tfor (UINT i = 0; i \u003c count; ++i) {\n\t\t\t\tconst Vec4\u0026 lit = mainRun[i].litMaterial;\n\t\t\t\tconst float coverage = lit.w;\n\t\t\t\t// Additive: ONE / ONE.\n\t\t\t\tconst float additive = background.x + lit.x;\n\t\t\t\t// Alpha and premultiplied: ONE / INV_SRC_ALPHA.\n\t\t\t\tconst float over = background.x * (1.0f - coverage) + lit.x;\n\t\t\t\t// The two differ by the background the sprite covers, and the coverage\n\t\t\t\t// is the same before and after the lighting.\n\t\t\t\tif (!Close(additive - over, background.x * coverage)) {\n\t\t\t\t\tstd::printf(\"  blend: case %u does not composite as the three states expect\\n\", i);\n\t\t\t\t\tblendOk = false;\n\t\t\t\t}\n\t\t\t\tif (!SameValue(lit.w, mainRun[i].material.w)) {\n\t\t\t\t\tstd::printf(\"  blend: case %u changed its coverage\\n\", i);\n\t\t\t\t\tblendOk = false;\n\t\t\t\t}\n\t\t\t}\n\t\t\tstd::printf(\"the three blend modes see the same coverage: %s\\n\", blendOk ? \"ok\" : \"MISMATCH\");\n\t\t\tallOk = allOk \u0026\u0026 blendOk;\n\t\t}\n\t}\n\n\tstd::printf(\"\\n%s\\n\", allOk ? \"PROBE: every case matches the expectation and the oracle\" : \"PROBE: MISMATCH - see the rows above\");",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  285,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\tif (withIbl) {\n\t\tstd::printf(\"\\nimage based lighting\\n\");\n\n\t\tconst unsigned modes[4] = { 0u, 1u, 2u, 3u };",
+        "New":  "\tif (withIbl) {\n\t\tstd::printf(\"\\nimage based lighting\\n\");\n\n\t\t// The scene the IBL\u0027s runs are in: the linear lighting ON again (the run\n\t\t// before this one switched it off) and the IBL\u0027s settings as they are.\n\t\tif (!writeBlock(featureDataBuffer, featureBytes))\n\t\t\treturn 1;\n\n\t\t// The vanilla ambient, corrected and clamped, and the DALC at the direction\n\t\t// zero the ratio is taken out of (corrected, but not clamped - the helper does\n\t\t// not clamp that one).\n\t\tconst Vec4 rawAmbientIbl = OracleUnproject(kAmbientShR, kAmbientShG, kAmbientShB, Vec4{ 0.0f, 0.0f, 1.0f, 0.0f });\n\t\tVec4 clampedAmbientIbl = rawAmbientIbl;\n\t\tclampedAmbientIbl.x = std::max(0.0f, clampedAmbientIbl.x);\n\t\tclampedAmbientIbl.y = std::max(0.0f, clampedAmbientIbl.y);\n\t\tclampedAmbientIbl.z = std::max(0.0f, clampedAmbientIbl.z);\n\t\tconst Vec4 correctedAmbientIbl = OracleAmbient(clampedAmbientIbl, true, 2.0f, 0.5f);\n\t\tconst Vec4 dalc0Ibl = OracleAmbient(\n\t\t\tOracleUnproject(kAmbientShR, kAmbientShG, kAmbientShB, Vec4{ 0.0f, 0.0f, 0.0f, 0.0f }),\n\t\t\ttrue, 2.0f, 0.5f);\n\t\t// The directional light, at the normalisation the surfaces apply. The linear\n\t\t// lighting is on in this scene, so that is 1 / PI.\n\t\tconst Vec4 expectedDirectionalIbl = {\n\t\t\tkDirLightColor.x * kInversePi,\n\t\t\tkDirLightColor.y * kInversePi,\n\t\t\tkDirLightColor.z * kInversePi,\n\t\t\t0.0f };\n\n\t\tconst unsigned modes[4] = { 0u, 1u, 2u, 3u };",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  289,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\t\tconst Vec4 expectedAmbient = OracleIblAmbient(\n\t\t\t\tcorrectedAmbient, dalc0Corrected,\n\t\t\t\tkEnvShR, kEnvShG, kEnvShB,\n\t\t\t\tkSkyShR, kSkyShG, kSkyShB,\n\t\t\t\tmode, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, false,\n\t\t\t\t0.0f, 0.0f, -1.0f, expectedVisibility);\n\t\t\tconst Vec4 expectedFactor = {\n\t\t\t\texpectedAmbient.x + expectedDirectional.x,\n\t\t\t\texpectedAmbient.y + expectedDirectional.y,\n\t\t\t\texpectedAmbient.z + expectedDirectional.z,\n\t\t\t\t0.0f };\n\n\t\t\tconst Output\u0026 m = modeRun[0];\n\t\t\t// The ambient is the IBL\u0027s own output, and it is NOT the vanilla one:\n\t\t\t// the vanilla ambient is replaced, not joined.\n\t\t\tconst bool ambientModeOk = Close(expectedAmbient, m.gatheredAmbient)\n\t\t\t\t\u0026\u0026 !Close(correctedAmbient, m.gatheredAmbient);",
+        "New":  "\t\t\tconst Vec4 expectedAmbient = OracleIblAmbient(\n\t\t\t\tcorrectedAmbientIbl, dalc0Ibl,\n\t\t\t\tkEnvShR, kEnvShG, kEnvShB,\n\t\t\t\tkSkyShR, kSkyShG, kSkyShB,\n\t\t\t\tmode, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, false,\n\t\t\t\t0.0f, 0.0f, -1.0f, expectedVisibility);\n\t\t\tconst Vec4 expectedFactor = {\n\t\t\t\texpectedAmbient.x + expectedDirectionalIbl.x,\n\t\t\t\texpectedAmbient.y + expectedDirectionalIbl.y,\n\t\t\t\texpectedAmbient.z + expectedDirectionalIbl.z,\n\t\t\t\t0.0f };\n\n\t\t\tconst Output\u0026 m = modeRun[0];\n\t\t\t// The ambient is the IBL\u0027s own output, and it is NOT the vanilla one:\n\t\t\t// the vanilla ambient is replaced, not joined.\n\t\t\tconst bool ambientModeOk = Close(expectedAmbient, m.gatheredAmbient)\n\t\t\t\t\u0026\u0026 !Close(correctedAmbientIbl, m.gatheredAmbient);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  291,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\t\t// The fallback: the resources declared missing, the vanilla ambient.\n\t\t\tconst bool fallbackOk = Close(correctedAmbient, m.gatheredAmbientNoIbl);",
+        "New":  "\t\t\t// The fallback: the resources declared missing, the vanilla ambient.\n\t\t\tconst bool fallbackOk = Close(correctedAmbientIbl, m.gatheredAmbientNoIbl);",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  293,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\t\tstd::printf(\"DALC mode %u: the fallback   : expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\", mode,\n\t\t\t\tcorrectedAmbient.x, correctedAmbient.y, correctedAmbient.z,\n\t\t\t\tm.gatheredAmbientNoIbl.x, m.gatheredAmbientNoIbl.y, m.gatheredAmbientNoIbl.z,\n\t\t\t\tfallbackOk ? \"ok\" : \"MISMATCH\");",
+        "New":  "\t\t\tstd::printf(\"DALC mode %u: the fallback   : expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\", mode,\n\t\t\t\tcorrectedAmbientIbl.x, correctedAmbientIbl.y, correctedAmbientIbl.z,\n\t\t\t\tm.gatheredAmbientNoIbl.x, m.gatheredAmbientNoIbl.y, m.gatheredAmbientNoIbl.z,\n\t\t\t\tfallbackOk ? \"ok\" : \"MISMATCH\");",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  295,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\t\tconst bool switchOffOk = Close(correctedAmbient, offRun[0].gatheredAmbient)\n\t\t\t\t\u0026\u0026 Close(0.0f, offRun[0].ambientVisibilityApplied.x);\n\t\t\tstd::printf(\"the feature\u0027s switch off  : expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\",\n\t\t\t\tcorrectedAmbient.x, correctedAmbient.y, correctedAmbient.z,\n\t\t\t\toffRun[0].gatheredAmbient.x, offRun[0].gatheredAmbient.y, offRun[0].gatheredAmbient.z,\n\t\t\t\tswitchOffOk ? \"ok\" : \"MISMATCH\");",
+        "New":  "\t\t\tconst bool switchOffOk = Close(correctedAmbientIbl, offRun[0].gatheredAmbient)\n\t\t\t\t\u0026\u0026 Close(0.0f, offRun[0].ambientVisibilityApplied.x);\n\t\t\tstd::printf(\"the feature\u0027s switch off  : expected (%.6f %.6f %.6f) shader (%.6f %.6f %.6f) %s\\n\",\n\t\t\t\tcorrectedAmbientIbl.x, correctedAmbientIbl.y, correctedAmbientIbl.z,\n\t\t\t\toffRun[0].gatheredAmbient.x, offRun[0].gatheredAmbient.y, offRun[0].gatheredAmbient.z,\n\t\t\t\tswitchOffOk ? \"ok\" : \"MISMATCH\");",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  297,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\tprobeSRV-\u003eRelease();\n\tprobeSRVEmpty-\u003eRelease();\n\tprobeTexture-\u003eRelease();\n\tprobeTextureEmpty-\u003eRelease();",
+        "New":  "\tprobeSRV-\u003eRelease();\n\tprobeSRVEmpty-\u003eRelease();\n\tprobeTexture-\u003eRelease();\n\tprobeTextureEmpty-\u003eRelease();\n\tenvIblSRV-\u003eRelease();\n\tskyIblSRV-\u003eRelease();\n\tenvIblTexture-\u003eRelease();\n\tskyIblTexture-\u003eRelease();",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  299,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "\t$defines = @(\u0027/D\u0027, \u0027COMPUTESHADER\u0027)\n\tswitch ($Variant) {\n\t\t\u0027ssgi\u0027 { $defines += @(\u0027/D\u0027, \u0027SSGI\u0027) }\n\t\t\u0027nossgi\u0027 { }\n\t\t\u0027skylighting\u0027 {\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SSGI\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SKYLIGHTING\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SKYLIGHTING_PROBE_REGISTER=t8\u0027)\n\t\t}\n\t\tdefault { throw \"unknown variant: $Variant\" }\n\t}\n\t# fxc writes its warnings to stderr, and PowerShell turns a native command\u0027s stderr\n\t# into an error record, which would abort the script under $ErrorActionPreference =\n\t# \u0027Stop\u0027. The exit code is what says whether the compile worked, so it is checked\n\t# by hand.\n\t$ErrorActionPreference = \u0027Continue\u0027\n\t\u0026 $fxc /nologo /T cs_5_0 /E main @defines /I \"$shaderRoot\" /I (Join-Path $csRoot \u0027build\\ALL\\aio\\Shaders\u0027) /Fo \"$OutputPath\" \"$dir\\lighting_probe.hlsl\"",
+        "New":  "\t$defines = @(\u0027/D\u0027, \u0027COMPUTESHADER\u0027)\n\tswitch ($Variant) {\n\t\t\u0027ssgi\u0027 { $defines += @(\u0027/D\u0027, \u0027SSGI\u0027) }\n\t\t\u0027nossgi\u0027 { }\n\t\t\u0027skylighting\u0027 {\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SSGI\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SKYLIGHTING\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SKYLIGHTING_PROBE_REGISTER=t8\u0027)\n\t\t}\n\t\t\u0027ibl\u0027 {\n\t\t\t# The image based lighting variant: the particle\u0027s ambient is the IBL\u0027s\n\t\t\t# own output instead of the SH ambient. It carries the skylighting define\n\t\t\t# as well, because the sky\u0027s visibility is what the IBL\u0027s occluded entry\n\t\t\t# point applies.\n\t\t\t#\n\t\t\t# IBL_DEFERRED is the helper\u0027s own switch for the deferred composite\u0027s\n\t\t\t# slots (t14 and t15): the helper declares the two spherical harmonics in\n\t\t\t# t76 and t77 for a pixel shader, and a compute shader only has thirty\n\t\t\t# two resource slots. The maths is the same in both - only the registers\n\t\t\t# differ - and the registers are the binding\u0027s business, not the\n\t\t\t# lighting\u0027s.\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SKYLIGHTING\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SKYLIGHTING_PROBE_REGISTER=t8\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027IBL\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027IBL_DEFERRED\u0027)\n\t\t}\n\t\tdefault { throw \"unknown variant: $Variant\" }\n\t}\n\t# The IBL helper lives in another feature\u0027s folder, so that folder is on the\n\t# include path as well - the working copy, so a typo in the source of truth is\n\t# caught before it is packaged.\n\t$iblRoot = Join-Path $csRoot \u0027features\\IBL\\Shaders\u0027\n\t$ErrorActionPreference = \u0027Continue\u0027\n\t\u0026 $fxc /nologo /T cs_5_0 /E main @defines /I \"$shaderRoot\" /I \"$iblRoot\" /I (Join-Path $csRoot \u0027build\\ALL\\aio\\Shaders\u0027) /Fo \"$OutputPath\" \"$dir\\lighting_probe.hlsl\"",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  301,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "\t$iblRoot = Join-Path $csRoot \u0027features\\IBL\\Shaders\u0027\n\t$ErrorActionPreference = \u0027Continue\u0027",
+        "New":  "\t$iblRoot = Join-Path $csRoot \u0027features\\IBL\\Shaders\u0027\n\t# fxc writes its warnings to stderr, and PowerShell turns a native command\u0027s stderr\n\t# into an error record, which would abort the script under $ErrorActionPreference =\n\t# \u0027Stop\u0027. The exit code is what says whether the compile worked, so it is checked\n\t# by hand.\n\t$ErrorActionPreference = \u0027Continue\u0027",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  303,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "Build-ProbeShader -OutputPath (Join-Path $build \u0027lighting_probe.bin\u0027) -Variant \u0027ssgi\u0027\nBuild-ProbeShader -OutputPath (Join-Path $build \u0027lighting_probe_nossgi.bin\u0027) -Variant \u0027nossgi\u0027\nBuild-ProbeShader -OutputPath (Join-Path $build \u0027lighting_probe_skylighting.bin\u0027) -Variant \u0027skylighting\u0027",
+        "New":  "Build-ProbeShader -OutputPath (Join-Path $build \u0027lighting_probe.bin\u0027) -Variant \u0027ssgi\u0027\nBuild-ProbeShader -OutputPath (Join-Path $build \u0027lighting_probe_nossgi.bin\u0027) -Variant \u0027nossgi\u0027\nBuild-ProbeShader -OutputPath (Join-Path $build \u0027lighting_probe_skylighting.bin\u0027) -Variant \u0027skylighting\u0027\nBuild-ProbeShader -OutputPath (Join-Path $build \u0027lighting_probe_ibl.bin\u0027) -Variant \u0027ibl\u0027",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  305,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "Write-Host \u0027=== the probe: the variant with the skylighting define ===\u0027\n\u0026 \"$build\\lighting_probe.exe\" \"$build\\lighting_probe_skylighting.bin\" \u0027skylighting\u0027 $skylightingDigest\n$probeExit = $LASTEXITCODE\nif ($probeExit -ne 0) { throw \"the probe failed ($probeExit)\" }",
+        "New":  "Write-Host \u0027=== the probe: the variant with the skylighting define ===\u0027\n\u0026 \"$build\\lighting_probe.exe\" \"$build\\lighting_probe_skylighting.bin\" \u0027skylighting\u0027 $skylightingDigest\n$probeExit = $LASTEXITCODE\nif ($probeExit -ne 0) { throw \"the probe failed ($probeExit)\" }\n\nWrite-Host \u0027=== the probe: the variant with the image based lighting ===\u0027\n\u0026 \"$build\\lighting_probe.exe\" \"$build\\lighting_probe_ibl.bin\" \u0027ibl\u0027\n$probeExit = $LASTEXITCODE\nif ($probeExit -ne 0) { throw \"the probe failed ($probeExit)\" }",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  307,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "\t\t\tName = \u0027the directional light is not normalised\u0027\n\t\t\tFind = \u0027return Color::VanillaNormalization();\u0027\n\t\t\tReplace = \u0027return 1.0f;\u0027\n\t\t}\n\t)",
+        "New":  "\t\t\tName = \u0027the directional light is not normalised\u0027\n\t\t\tFind = \u0027return Color::VanillaNormalization();\u0027\n\t\t\tReplace = \u0027return 1.0f;\u0027\n\t\t},\n\t\t@{\n\t\t\t# The IBL REPLACES the vanilla ambient: the opaque surface behind the\n\t\t\t# particle is lit by the IBL alone while it is on, so a particle that\n\t\t\t# ADDED the vanilla ambient to it would be brighter than the wall it\n\t\t\t# stands in front of.\n\t\t\tName = \u0027the IBL ambient is added to the vanilla ambient instead of replacing it\u0027\n\t\t\tFind = \u0027\t\tterms.ambient = ImageBasedLighting::GetDiffuseIBLOccluded(vanillaDALC, GPUParticles_IblRayDirection, terms.probeVisibility);\u0027\n\t\t\tReplace = \u0027\t\tterms.ambient = vanillaDALC + ImageBasedLighting::GetDiffuseIBLOccluded(vanillaDALC, GPUParticles_IblRayDirection, terms.probeVisibility);\u0027\n\t\t},\n\t\t@{\n\t\t\t# The sky\u0027s visibility is applied ONCE. The IBL\u0027s helper applies it to\n\t\t\t# the components its DALC mode applies it to, so the lighting factor\n\t\t\t# must not apply it a second time - that would darken the particle\n\t\t\t# twice.\n\t\t\tName = \"the sky\u0027s visibility is applied twice\"\n\t\t\tFind = \u0027\t\tterms.ambientVisibilityApplied = 1.0f;\u0027\n\t\t\tReplace = \u0027\t\tterms.ambientVisibilityApplied = 0.0f;\u0027\n\t\t},\n\t\t@{\n\t\t\t# The helper is asked about the world\u0027s DOWN, while the probe\u0027s\n\t\t\t# visibility is taken with the world\u0027s UP. The harmonics are not\n\t\t\t# symmetric, so a swapped direction does not fit the expectation.\n\t\t\tName = \u0027the IBL is asked about the wrong direction\u0027\n\t\t\tFind = \u0027static const float3 GPUParticles_IblRayDirection = float3(0.0f, 0.0f, -1.0f);\u0027\n\t\t\tReplace = \u0027static const float3 GPUParticles_IblRayDirection = float3(0.0f, 0.0f, 1.0f);\u0027\n\t\t},\n\t\t@{\n\t\t\t# The IBL\u0027s resources may be missing while the feature is loaded and\n\t\t\t# switched on. The CPU says so, and the ambient falls back to the\n\t\t\t# vanilla one.\n\t\t\tName = \u0027the IBL is used even when its resources are missing\u0027\n\t\t\tFind = \u0027\tif (a_iblAvailable \u003e 0.0f \u0026\u0026 SharedData::iblSettings.EnableIBL != 0u) {\u0027\n\t\t\tReplace = \u0027\tif (SharedData::iblSettings.EnableIBL != 0u) {\u0027\n\t\t}\n\t)",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  309,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "\t\t\tforeach ($variant in @(\u0027ssgi\u0027, \u0027nossgi\u0027, \u0027skylighting\u0027)) {",
+        "New":  "\t\t\tforeach ($variant in @(\u0027ssgi\u0027, \u0027nossgi\u0027, \u0027skylighting\u0027, \u0027ibl\u0027)) {",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  311,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "\tWrite-Host \u0027=== the falsifiability phase: seven faults in the production helper ===\u0027",
+        "New":  "\tWrite-Host \u0027=== the falsifiability phase: eleven faults in the production helper ===\u0027",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  313,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "\tWrite-Host \"all seven faults were caught and the production file is back to its baseline SHA256\"",
+        "New":  "\tWrite-Host \"all eleven faults were caught and the production file is back to its baseline SHA256\"",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  333,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "# 1. fxc compiles the probe shader. It includes the PRODUCTION helpers\n#    (features\\GPUParticles\\Shaders\\GPUParticles\\ParticleFade.hlsli and\n#    ParticleLighting.hlsli) with the same include root the game uses, so the code\n#    under test is the code the game runs and not a copy of it.\n#    COMPUTESHADER is what Util::CompileShader adds for a cs_5_0 target, and\n#    Common/Color.hlsli only declares the lighting helpers when it is set.\n#    SSGI compiles the screen space term in, so the degradation path is the real one.\n#    The SKYLIGHTING variant compiles the probe visibility in as well; it names the\n#    probe array\u0027s register itself, because a compute shader has no slot fifty.\n# 2. cl builds the host.\n# 3. The host runs the probe on a WARP device and compares three independent answers:\n#    the hand written expectation, the oracle\u0027s answer and the shader\u0027s answer.\n#    The host also runs the scene a second time with the linear lighting OFF,\n#    because the directional light\u0027s normalisation is a runtime decision and both of\n#    its branches have to be exercised.\n# 4. The digests of the SSGI and the non-SSGI variant are compared byte for byte:\n#    the screen space term is borrowed from the BACKGROUND, so the background cannot\n#    change the particle and the two variants have to answer the same.\n# 5. The falsifiability phase: seven faults are injected into the PRODUCTION helper,\n#    one at a time, and the regression has to fail for each of them. The production\n#    file is restored byte for byte afterwards and its SHA256 is checked against the\n#    one taken before the first injection.",
+        "New":  "# 1. fxc compiles the probe shader. It includes the PRODUCTION helpers\n#    (features\\GPUParticles\\Shaders\\GPUParticles\\ParticleFade.hlsli and\n#    ParticleLighting.hlsli) with the same include root the game uses, so the code\n#    under test is the code the game runs and not a copy of it.\n#    COMPUTESHADER is what Util::CompileShader adds for a cs_5_0 target, and\n#    Common/Color.hlsli only declares the lighting helpers when it is set.\n#    SSGI compiles the screen space term in, so the degradation path is the real one.\n#    The SKYLIGHTING variant compiles the probe visibility in as well; it names the\n#    probe array\u0027s register itself, because a compute shader has no slot fifty.\n#    The IBL variant compiles the image based lighting in as well, with the\n#    skylighting define - the visibility is what the IBL\u0027s occluded entry point\n#    applies - and with IBL_DEFERRED, because the helper declares the two\n#    spherical harmonics in slots a compute shader cannot address.\n# 2. cl builds the host.\n# 3. The host runs the probe on a WARP device and compares three independent answers:\n#    the hand written expectation, the oracle\u0027s answer and the shader\u0027s answer.\n#    The host also runs the scene a second time with the linear lighting OFF,\n#    because the directional light\u0027s normalisation is a runtime decision and both of\n#    its branches have to be exercised.\n# 4. The digests of the SSGI and the non-SSGI variant are compared byte for byte:\n#    the screen space term is borrowed from the BACKGROUND, so the background cannot\n#    change the particle and the two variants have to answer the same.\n# 5. The falsifiability phase: eleven faults are injected into the PRODUCTION helper,\n#    one at a time, and the regression has to fail for each of them. The production\n#    file is restored byte for byte afterwards and its SHA256 is checked against the\n#    one taken before the first injection.",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000000--ctx_10c993ec-f709-4975-b1b9-156dd96d3f86.jsonl",
+        "Line":  351,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\t * The switch is the feature\u0027s own, read out of the per frame data the shared data\n\t * block is built from - so it already carries the scene\u0027s suppressions (the\n\t * interior, the world map, the loading screen) and the ENB\u0027s override. The shader\n\t * asks the same switch a second time, out of the shared data block itself, so the\n\t * particle and the opaque surfaces behind it agree on it.",
+        "New":  "\t * The switch is the feature\u0027s own, read out of the per frame data the feature\n\t * data block is built from - so it already carries the scene\u0027s suppressions (the\n\t * interior, the world map, the loading screen) and the ENB\u0027s override. The shader\n\t * asks the same switch a second time, out of that block itself, so the particle\n\t * and the opaque surfaces behind it agree on it.",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  63,
+        "Tool":  "write",
+        "FilePath":  "Temp\\l3a-review\\rebuild_review_harness.ps1",
+        "Old":  "",
+        "New":  "# Rebuilds the REVIEW\u0027s own harness (the pure DC spherical harmonics case) and\n# runs it against the working copy of the production helpers.\n#\n# The review host is a copy of the lighting probe with the IBL\u0027s spherical\n# harmonics replaced by a pure DC {0.4, 0, 0, 0}. It is the harness that caught\n# the degenerate input, so the fix has to turn IT green - not only the project\u0027s\n# own regression.\n#\n# The probe shader is compiled from the working copy of the production helper,\n# with the same include roots the project\u0027s own regression uses:\n#   - the feature\u0027s own Shaders folder (ParticleLighting.hlsli)\n#   - the IBL feature\u0027s Shaders folder (IBL.hlsli)\n#   - the PACKAGED tree (Common/...), which is what the game compiles against -\n#     so a fix in package\\Shaders has to be packaged (cs-prepare-shaders.bat)\n#     before this harness sees it.\n#\n# Usage:\n#   \u0026 \u0027D:\\Documents\\SSEMod\\NewMod\\Temp\\l3a-review\\rebuild_review_harness.ps1\u0027\n\nparam()\n\n$ErrorActionPreference = \u0027Stop\u0027\n\n$reviewDir = Split-Path -Parent $MyInvocation.MyCommand.Path\n$root = Resolve-Path (Join-Path $reviewDir \u0027..\\..\u0027)\n$csRoot = Join-Path $root \u0027CommunityShaders\u0027\n$shaderRoot = Join-Path $csRoot \u0027features\\GPUParticles\\Shaders\u0027\n$iblRoot = Join-Path $csRoot \u0027features\\IBL\\Shaders\u0027\n$aioShaders = Join-Path $csRoot \u0027build\\ALL\\aio\\Shaders\u0027\n$probeHlsl = Join-Path $root \u0027tools\\gpuparticles-regression\\lighting_probe.hlsl\u0027\n$reviewHost = Join-Path $reviewDir \u0027isotropic.cpp\u0027\n\nWrite-Host \u0027=== paths ===\u0027\nWrite-Host \"review dir : $reviewDir\"\nWrite-Host \"shader root: $shaderRoot\"\nWrite-Host \"ibl root   : $iblRoot\"\nWrite-Host \"aio shaders: $aioShaders\"\n\nforeach ($required in @($probeHlsl, $reviewHost, (Join-Path $csRoot \u0027package\\Shaders\\Common\\Spherical Harmonics\\SphericalHarmonics.hlsli\u0027))) {\n\tif (-not (Test-Path $required)) { throw \"missing: $required\" }\n}\n\n$fxc = \u0027C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64\\fxc.exe\u0027\nif (-not (Test-Path $fxc)) { $fxc = \u0027fxc\u0027 }\n\n$defines = @(\n\t\u0027/D\u0027, \u0027COMPUTESHADER\u0027,\n\t\u0027/D\u0027, \u0027SKYLIGHTING\u0027,\n\t\u0027/D\u0027, \u0027SKYLIGHTING_PROBE_REGISTER=t8\u0027,\n\t\u0027/D\u0027, \u0027IBL\u0027,\n\t\u0027/D\u0027, \u0027IBL_DEFERRED\u0027\n)\n\n$bin = Join-Path $reviewDir \u0027ibl_rebuilt.bin\u0027\nWrite-Host \u0027\u0027\nWrite-Host \u0027=== fxc: the probe shader (the IBL variant) ===\u0027\n$ErrorActionPreference = \u0027Continue\u0027\n\u0026 $fxc /nologo /T cs_5_0 /E main @defines /I \"$shaderRoot\" /I \"$iblRoot\" /I \"$aioShaders\" /Fo \"$bin\" \"$probeHlsl\"\n$fxcExit = $LASTEXITCODE\n$ErrorActionPreference = \u0027Stop\u0027\nif ($fxcExit -ne 0) { throw \"fxc failed ($fxcExit)\" }\n\nWrite-Host \u0027=== cl: the review host ===\u0027\n$vsInstall = \u0027C:\\Program Files\\Microsoft Visual Studio\\18\\Community\u0027\n$devShell = Join-Path $vsInstall \u0027Common7\\Tools\\Microsoft.VisualStudio.DevShell.dll\u0027\nif (-not (Test-Path $devShell)) { throw \"the DevShell module is missing: $devShell\" }\nImport-Module $devShell\nEnter-VsDevShell -VsInstallPath $vsInstall -SkipAutomaticLocation -DevCmdArguments \u0027-arch=x64 -host_arch=x64\u0027 | Out-Null\n\n$exe = Join-Path $reviewDir \u0027isotropic_rebuilt.exe\u0027\nPush-Location $reviewDir\ntry {\n\t\u0026 cl.exe /nologo /EHsc /std:c++17 /O2 \"$reviewHost\" /Fe:\"$exe\" /link d3d11.lib\n\tif ($LASTEXITCODE -ne 0) { throw \"cl failed ($LASTEXITCODE)\" }\n} finally {\n\tPop-Location\n}\n\nWrite-Host \u0027\u0027\nWrite-Host \u0027=== the review harness: the pure DC spherical harmonics ===\u0027\n$log = Join-Path $reviewDir \u0027isotropic_rebuilt.log\u0027\n$ErrorActionPreference = \u0027Continue\u0027\n$output = \u0026 \"$exe\" $bin \u0027ibl\u0027 2\u003e\u00261\n$probeExit = $LASTEXITCODE\n$ErrorActionPreference = \u0027Stop\u0027\n$output | ForEach-Object { Write-Host $_.ToString() }\n($output | ForEach-Object { $_.ToString() }) | Out-File -FilePath $log -Encoding Unicode\nWrite-Host \"log: $log\"\nWrite-Host \"REVIEW_HARNESS_EXIT=$probeExit\"\nexit $probeExit\n",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  71,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\package\\Shaders\\Common\\Spherical Harmonics\\SphericalHarmonics.hlsli",
+        "Old":  "\t// Hallucinate zonal harmonics for diffuse lighting with more contrast\n\t// http://torust.me/ZH3.pdf\n\tfloat SHHallucinateZH3Irradiance(sh2 inSH, float3 direction)\n\t{\n\t\tfloat3 zonalAxis = normalize(float3(inSH.w, inSH.y, inSH.z));\n\t\tfloat ratio = 0.0;\n\t\tratio = abs(dot(float3(-inSH.w, -inSH.y, inSH.z), zonalAxis));\n\t\tratio /= inSH.x;\n\t\tfloat zonalL2Coeff = inSH.x * (0.08f * ratio + 0.6f * ratio * ratio);  // Curve-fit; Section 3.4.3\n\t\tfloat fZ = dot(zonalAxis, direction);\n\t\tfloat zhDir = sqrt(5.0f / (16.0f * Math::PI)) * (3.0f * fZ * fZ - 1.0f);\n\t\t// Convolve inSH with the normalized cosine kernel (multiply the L1 band by the zonal scale 2/3), then dot with\n\t\t// inSH(direction) for linear inSH (Equation 5).\n\t\tfloat result = SphericalHarmonics::FuncProductIntegral(inSH, SphericalHarmonics::EvaluateCosineLobe(direction));\n\t\t// Add irradiance from the ZH3 term. zonalL2Coeff is the ZH3 coefficient for a radiance signal, so we need to\n\t\t// multiply by 1/4 (the L2 zonal scale for a normalized clamped cosine kernel) to evaluate irradiance.\n\t\tresult += 0.25f * zonalL2Coeff * zhDir;\n\t\treturn max(0, result);\n\t}",
+        "New":  "\t// Hallucinate zonal harmonics for diffuse lighting with more contrast\n\t// http://torust.me/ZH3.pdf\n\t//\n\t// A legal SH may carry neither of the two things the zonal term needs: a\n\t// direction (the L1 band) and a DC to measure that direction against.\n\t//\n\t// A pure DC - an isotropic environment - has no direction at all, and\n\t// normalising a zero vector divides by zero: the NaN that comes out of it\n\t// takes the whole irradiance with it, and the DC\u0027s energy is lost with it.\n\t// A zero DC has nothing to divide by, and the same happens.\n\t//\n\t// Neither case has a zonal term. Without them the hallucinated term is\n\t// simply absent, and the cosine convolution still carries the SH\u0027s energy -\n\t// which is the whole point: a legal, degenerate input has to come out finite\n\t// and keep its light.\n\tfloat SHHallucinateZH3Irradiance(sh2 inSH, float3 direction)\n\t{\n\t\t// Convolve inSH with the normalized cosine kernel (multiply the L1 band by the zonal scale 2/3), then dot with\n\t\t// inSH(direction) for linear inSH (Equation 5).\n\t\t// This is the term that carries the DC\u0027s energy, and it is always finite.\n\t\tfloat result = SphericalHarmonics::FuncProductIntegral(inSH, SphericalHarmonics::EvaluateCosineLobe(direction));\n\n\t\t// The zonal axis is the L1 band. Without a band there is no axis to point at.\n\t\tconst float3 l1Band = float3(inSH.w, inSH.y, inSH.z);\n\t\tif (dot(l1Band, l1Band) \u003e 0.0f) {\n\t\t\tconst float3 zonalAxis = normalize(l1Band);\n\t\t\tconst float projection = abs(dot(float3(-inSH.w, -inSH.y, inSH.z), zonalAxis));\n\n\t\t\t// The ratio is the band\u0027s projection against the DC, and the coefficient\u0027s\n\t\t\t// quadratic part is 0.6 * projection * projection / |DC|. That leaves the\n\t\t\t// float range once the DC drops below the point where the formula\u0027s own\n\t\t\t// result stops being a number - a threshold with a scale, not a taste:\n\t\t\t// what is dropped there was never a quantity, it was an overflow.\n\t\t\tconst float dcMagnitude = abs(inSH.x);\n\t\t\tconst float ratio = projection / dcMagnitude;\n\t\t\tconst float ratioSquared = ratio * ratio;\n\t\t\tif (ratioSquared \u003c= 3.402823466e+38f \u0026\u0026 ratioSquared * dcMagnitude \u003c= 3.402823466e+38f) {\n\t\t\t\tfloat signedRatio = projection / inSH.x;\n\t\t\t\tfloat zonalL2Coeff = inSH.x * (0.08f * signedRatio + 0.6f * signedRatio * signedRatio);  // Curve-fit; Section 3.4.3\n\t\t\t\tfloat fZ = dot(zonalAxis, direction);\n\t\t\t\tfloat zhDir = sqrt(5.0f / (16.0f * Math::PI)) * (3.0f * fZ * fZ - 1.0f);\n\t\t\t\t// Add irradiance from the ZH3 term. zonalL2Coeff is the ZH3 coefficient for a radiance signal, so we need to\n\t\t\t\t// multiply by 1/4 (the L2 zonal scale for a normalized clamped cosine kernel) to evaluate irradiance.\n\t\t\t\tresult += 0.25f * zonalL2Coeff * zhDir;\n\t\t\t}\n\t\t}\n\t\treturn max(0, result);\n\t}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  85,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t// The values are NOT symmetric: the colour at the world\u0027s down (the direction\n\t// the helper is asked about) has to differ from the colour at the world\u0027s up\n\t// (the direction the probe\u0027s visibility is taken with), or a helper that asked\n\t// about the wrong direction would not be caught.\n\tconst Vec4 kEnvShR = { 0.40f, 0.10f, -0.05f, 0.20f };\n\tconst Vec4 kEnvShG = { 0.30f, 0.08f, 0.04f, -0.10f };\n\tconst Vec4 kEnvShB = { 0.20f, -0.06f, 0.02f, 0.15f };\n\tconst Vec4 kSkyShR = { 0.50f, 0.12f, 0.06f, -0.18f };\n\tconst Vec4 kSkyShG = { 0.35f, -0.09f, 0.03f, 0.11f };\n\tconst Vec4 kSkyShB = { 0.25f, 0.07f, -0.04f, 0.09f };\n",
+        "New":  "\t// The values are NOT symmetric: the colour at the world\u0027s down (the direction\n\t// the helper is asked about) has to differ from the colour at the world\u0027s up\n\t// (the direction the probe\u0027s visibility is taken with), or a helper that asked\n\t// about the wrong direction would not be caught.\n\tVec4 envShR = { 0.40f, 0.10f, -0.05f, 0.20f };\n\tVec4 envShG = { 0.30f, 0.08f, 0.04f, -0.10f };\n\tVec4 envShB = { 0.20f, -0.06f, 0.02f, 0.15f };\n\tVec4 skyShR = { 0.50f, 0.12f, 0.06f, -0.18f };\n\tVec4 skyShG = { 0.35f, -0.09f, 0.03f, 0.11f };\n\tVec4 skyShB = { 0.25f, 0.07f, -0.04f, 0.09f };\n\n\t// The set of harmonics this run reads. The legal, DEGENERATE sets are the ones\n\t// the shared helper has to survive, and they are chosen on the command line so\n\t// that the very same compiled shader answers every one of them:\n\t//   \"dc\"             a pure DC - an isotropic environment: no L1 band at all,\n\t//                    so there is no zonal axis to normalise\n\t//   \"channel-black\"  one channel is black: it must not touch the other two\n\t//   \"black\"          everything is black: the answer is a finite zero\n\t//   \"near-zero-l1\"   the DC is there and the L1 band is nearly zero\n\t// The expectations are the oracle\u0027s, and the oracle states the degenerate\n\t// rules explicitly - see OracleSHHallucinateZH3Irradiance.\n\tif (shCase == \"dc\") {\n\t\tenvShR = skyShR = { 0.40f, 0.0f, 0.0f, 0.0f };\n\t\tenvShG = skyShG = { 0.40f, 0.0f, 0.0f, 0.0f };\n\t\tenvShB = skyShB = { 0.40f, 0.0f, 0.0f, 0.0f };\n\t} else if (shCase == \"channel-black\") {\n\t\tenvShG = { 0.0f, 0.0f, 0.0f, 0.0f };\n\t\tskyShG = { 0.0f, 0.0f, 0.0f, 0.0f };\n\t} else if (shCase == \"black\") {\n\t\tenvShR = envShG = envShB = { 0.0f, 0.0f, 0.0f, 0.0f };\n\t\tskyShR = skyShG = skyShB = { 0.0f, 0.0f, 0.0f, 0.0f };\n\t} else if (shCase == \"near-zero-l1\") {\n\t\tenvShR = { 0.40f, 1.0e-7f, 0.0f, 0.0f };\n\t\tenvShG = { 0.40f, 0.0f, -1.0e-7f, 0.0f };\n\t\tenvShB = { 0.40f, 0.0f, 0.0f, 2.0e-7f };\n\t\tskyShR = { 0.40f, 0.0f, 1.0e-7f, 0.0f };\n\t\tskyShG = { 0.40f, -1.0e-7f, 0.0f, 0.0f };\n\t\tskyShB = { 0.40f, 0.0f, 0.0f, -2.0e-7f };\n\t} else if (shCase != \"default\") {\n\t\tstd::printf(\"unknown spherical harmonics case: %s\\n\", shCase.c_str());\n\t\treturn 1;\n\t}\n",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  87,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "kEnvShR",
+        "New":  "envShR",
+        "All":  true,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  89,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "kEnvShG",
+        "New":  "envShG",
+        "All":  true,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  91,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "kEnvShB",
+        "New":  "envShB",
+        "All":  true,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  93,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "kSkyShR",
+        "New":  "skyShR",
+        "All":  true,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  95,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "kSkyShG",
+        "New":  "skyShG",
+        "All":  true,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  97,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "kSkyShB",
+        "New":  "skyShB",
+        "All":  true,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  101,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\tconst std::string digestPath = argc \u003e 3 ? argv[3] : std::string();\n\tconst bool withSsgi = (variant == \"ssgi\") || (variant == \"skylighting\");\n\tconst bool withSkylighting = (variant == \"skylighting\") || (variant == \"ibl\");\n\t// The image based lighting variant: the particle\u0027s ambient is the IBL\u0027s own\n\t// output instead of the SH ambient. It carries the skylighting define as well,\n\t// because the visibility is what the IBL\u0027s occluded entry point applies.\n\tconst bool withIbl = (variant == \"ibl\");",
+        "New":  "\tconst std::string digestPath = argc \u003e 3 ? argv[3] : std::string();\n\t// Which set of spherical harmonics the IBL reads. The legal, degenerate sets\n\t// are the ones the shared helper has to survive, and they are chosen on the\n\t// command line - see the selection further down.\n\tconst std::string shCase = argc \u003e 4 ? argv[4] : std::string(\"default\");\n\tconst bool withSsgi = (variant == \"ssgi\") || (variant == \"skylighting\");\n\tconst bool withSkylighting = (variant == \"skylighting\") || (variant == \"ibl\");\n\t// The image based lighting variant: the particle\u0027s ambient is the IBL\u0027s own\n\t// output instead of the SH ambient. It carries the skylighting define as well,\n\t// because the visibility is what the IBL\u0027s occluded entry point applies.\n\t//\n\t// \"iblplain\" is the IBL WITHOUT the skylighting feature: the game compiles the\n\t// particle\u0027s pixel shader that way whenever the skylighting feature is not\n\t// loaded, and the helper\u0027s other entry point is the one that runs there -\n\t// GetDiffuseIBL, which does not apply the visibility itself. It is a real\n\t// execution and not only a compile.\n\tconst bool withIbl = (variant == \"ibl\") || (variant == \"iblplain\");",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  103,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t\tstd::printf(\"variant: %s\\n\", variant.c_str());",
+        "New":  "\t\tstd::printf(\"variant: %s\\n\", variant.c_str());\n\t\tstd::printf(\"harmonics: %s\\n\", shCase.c_str());",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  105,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "static float OracleSHHallucinateZH3Irradiance(const Vec4\u0026 a_sh, float a_dirX, float a_dirY, float a_dirZ)\n{\n\tconst float pi = 3.14159265358979323846f;\n\n\t// The zonal axis: the normalised band vector.\n\tconst float axisLength = std::sqrt(a_sh.w * a_sh.w + a_sh.y * a_sh.y + a_sh.z * a_sh.z);\n\tconst float axisX = axisLength \u003e 0.0f ? a_sh.w / axisLength : 0.0f;\n\tconst float axisY = axisLength \u003e 0.0f ? a_sh.y / axisLength : 0.0f;\n\tconst float axisZ = axisLength \u003e 0.0f ? a_sh.z / axisLength : 0.0f;\n\n\tfloat ratio = std::fabs(-a_sh.w * axisX - a_sh.y * axisY + a_sh.z * axisZ);\n\tratio /= a_sh.x;\n\tconst float zonalL2Coeff = a_sh.x * (0.08f * ratio + 0.6f * ratio * ratio);\n\n\tconst float fZ = axisX * a_dirX + axisY * a_dirY + axisZ * a_dirZ;\n\tconst float zhDir = std::sqrt(5.0f / (16.0f * pi)) * (3.0f * fZ * fZ - 1.0f);\n\n\t// The cosine lobe, convolved with the SH: the product integral is the dot product.\n\tconst float lobeX = 0.8862269254527580137f;\n\tconst float lobeY = -1.0233267079464884985f * a_dirY;\n\tconst float lobeZ = 1.0233267079464884985f * a_dirZ;\n\tconst float lobeW = -1.0233267079464884985f * a_dirX;\n\tfloat result = a_sh.x * lobeX + a_sh.y * lobeY + a_sh.z * lobeZ + a_sh.w * lobeW;\n\tresult += 0.25f * zonalL2Coeff * zhDir;\n\treturn std::max(0.0f, result);\n}",
+        "New":  "static float OracleSHHallucinateZH3Irradiance(const Vec4\u0026 a_sh, float a_dirX, float a_dirY, float a_dirZ)\n{\n\tconst float pi = 3.14159265358979323846f;\n\n\t// The cosine lobe, convolved with the SH: the product integral is the dot\n\t// product. This term is always finite, and it is the one that carries the DC\u0027s\n\t// energy - so a legal but degenerate SH keeps its light here.\n\tconst float lobeX = 0.8862269254527580137f;\n\tconst float lobeY = -1.0233267079464884985f * a_dirY;\n\tconst float lobeZ = 1.0233267079464884985f * a_dirZ;\n\tconst float lobeW = -1.0233267079464884985f * a_dirX;\n\tfloat result = a_sh.x * lobeX + a_sh.y * lobeY + a_sh.z * lobeZ + a_sh.w * lobeW;\n\n\t// The zonal axis: the normalised band vector. A SH without a band has no axis\n\t// at all - normalising a zero vector divides by zero, and the NaN that comes\n\t// out of it takes the whole irradiance with it.\n\tconst float axisLength = std::sqrt(a_sh.w * a_sh.w + a_sh.y * a_sh.y + a_sh.z * a_sh.z);\n\tif (axisLength \u003e 0.0f) {\n\t\tconst float axisX = a_sh.w / axisLength;\n\t\tconst float axisY = a_sh.y / axisLength;\n\t\tconst float axisZ = a_sh.z / axisLength;\n\n\t\t// The ratio is the band\u0027s projection against the DC, and the coefficient\u0027s\n\t\t// quadratic part is 0.6 * projection * projection / |DC|. It leaves the\n\t\t// float range once the DC drops far enough below the projection, and the\n\t\t// zonal term is absent then: what is dropped there was never a quantity,\n\t\t// it was an overflow. The DC\u0027s energy is not dropped - it is in the\n\t\t// convolution above.\n\t\tconst float projection = std::fabs(-a_sh.w * axisX - a_sh.y * axisY + a_sh.z * axisZ);\n\t\tconst double dcMagnitude = std::fabs((double)a_sh.x);\n\t\tconst double ratio = (double)projection / dcMagnitude;\n\t\tconst double ratioSquared = ratio * ratio;\n\t\tconst double kFloatMax = 3.402823466e+38;\n\t\tif (ratioSquared \u003c= kFloatMax \u0026\u0026 ratioSquared * dcMagnitude \u003c= kFloatMax) {\n\t\t\tconst float signedRatio = projection / a_sh.x;\n\t\t\tconst float zonalL2Coeff = a_sh.x * (0.08f * signedRatio + 0.6f * signedRatio * signedRatio);\n\t\t\tconst float fZ = axisX * a_dirX + axisY * a_dirY + axisZ * a_dirZ;\n\t\t\tconst float zhDir = std::sqrt(5.0f / (16.0f * pi)) * (3.0f * fZ * fZ - 1.0f);\n\t\t\tresult += 0.25f * zonalL2Coeff * zhDir;\n\t\t}\n\t}\n\treturn std::max(0.0f, result);\n}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  107,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "\t\t\u0027ibl\u0027 {\n\t\t\t# The image based lighting variant: the particle\u0027s ambient is the IBL\u0027s\n\t\t\t# own output instead of the SH ambient. It carries the skylighting define\n\t\t\t# as well, because the sky\u0027s visibility is what the IBL\u0027s occluded entry\n\t\t\t# point applies.\n\t\t\t#\n\t\t\t# IBL_DEFERRED is the helper\u0027s own switch for the deferred composite\u0027s\n\t\t\t# slots (t14 and t15): the helper declares the two spherical harmonics in\n\t\t\t# t76 and t77 for a pixel shader, and a compute shader only has thirty\n\t\t\t# two resource slots. The maths is the same in both - only the registers\n\t\t\t# differ - and the registers are the binding\u0027s business, not the\n\t\t\t# lighting\u0027s.\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SKYLIGHTING\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SKYLIGHTING_PROBE_REGISTER=t8\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027IBL\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027IBL_DEFERRED\u0027)\n\t\t}",
+        "New":  "\t\t\u0027ibl\u0027 {\n\t\t\t# The image based lighting variant: the particle\u0027s ambient is the IBL\u0027s\n\t\t\t# own output instead of the SH ambient. It carries the skylighting define\n\t\t\t# as well, because the sky\u0027s visibility is what the IBL\u0027s occluded entry\n\t\t\t# point applies.\n\t\t\t#\n\t\t\t# IBL_DEFERRED is the helper\u0027s own switch for the deferred composite\u0027s\n\t\t\t# slots (t14 and t15): the helper declares the two spherical harmonics in\n\t\t\t# t76 and t77 for a pixel shader, and a compute shader only has thirty\n\t\t\t# two resource slots. The maths is the same in both - only the registers\n\t\t\t# differ - and the registers are the binding\u0027s business, not the\n\t\t\t# lighting\u0027s.\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SKYLIGHTING\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027SKYLIGHTING_PROBE_REGISTER=t8\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027IBL\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027IBL_DEFERRED\u0027)\n\t\t}\n\t\t\u0027iblplain\u0027 {\n\t\t\t# The image based lighting WITHOUT the skylighting feature. This is a\n\t\t\t# permutation the game really ships: the particle\u0027s pixel shader is\n\t\t\t# compiled without the skylighting define whenever that feature is not\n\t\t\t# loaded, and the helper\u0027s other entry point runs there - GetDiffuseIBL,\n\t\t\t# which does not apply the sky\u0027s visibility itself.\n\t\t\t#\n\t\t\t# It is a real EXECUTION and not only a compile: without the skylighting\n\t\t\t# define the probe grid is not read at all, so the visibility is one and\n\t\t\t# the ambient is the IBL\u0027s own output with no occlusion applied to it.\n\t\t\t$defines += @(\u0027/D\u0027, \u0027IBL\u0027)\n\t\t\t$defines += @(\u0027/D\u0027, \u0027IBL_DEFERRED\u0027)\n\t\t}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  109,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "Build-ProbeShader -OutputPath (Join-Path $build \u0027lighting_probe_ibl.bin\u0027) -Variant \u0027ibl\u0027",
+        "New":  "Build-ProbeShader -OutputPath (Join-Path $build \u0027lighting_probe_ibl.bin\u0027) -Variant \u0027ibl\u0027\nBuild-ProbeShader -OutputPath (Join-Path $build \u0027lighting_probe_iblplain.bin\u0027) -Variant \u0027iblplain\u0027",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  111,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "Write-Host \u0027=== the probe: the variant with the image based lighting ===\u0027\n\u0026 \"$build\\lighting_probe.exe\" \"$build\\lighting_probe_ibl.bin\" \u0027ibl\u0027\n$probeExit = $LASTEXITCODE\nif ($probeExit -ne 0) { throw \"the probe failed ($probeExit)\" }",
+        "New":  "Write-Host \u0027=== the probe: the variant with the image based lighting ===\u0027\n\u0026 \"$build\\lighting_probe.exe\" \"$build\\lighting_probe_ibl.bin\" \u0027ibl\u0027\n$probeExit = $LASTEXITCODE\nif ($probeExit -ne 0) { throw \"the probe failed ($probeExit)\" }\n\nWrite-Host \u0027=== the probe: the variant with the image based lighting and WITHOUT the skylighting feature ===\u0027\n\u0026 \"$build\\lighting_probe.exe\" \"$build\\lighting_probe_iblplain.bin\" \u0027iblplain\u0027\n$probeExit = $LASTEXITCODE\nif ($probeExit -ne 0) { throw \"the probe failed ($probeExit)\" }\n\n# ---------------------------------------------------------------------------\n# The legal, degenerate spherical harmonics.\n#\n# The IBL\u0027s harmonics are the SH the shared helper hallucinates the zonal terms\n# from, and a legal SH may be degenerate: a pure DC (an isotropic environment)\n# has no L1 band at all, a single channel may be black, the whole set may be\n# black, and the band may be nearly zero. Every one of them has to come out\n# finite, and a pure DC has to keep its energy.\n#\n# The expectations are the oracle\u0027s, and the oracle writes the degenerate rules\n# out itself - it never calls the shared helper.\n# ---------------------------------------------------------------------------\nWrite-Host \u0027\u0027\nWrite-Host \u0027=== the degenerate spherical harmonics ===\u0027\n$shCases = @(\u0027dc\u0027, \u0027channel-black\u0027, \u0027black\u0027, \u0027near-zero-l1\u0027)\nforeach ($variant in @(\u0027ibl\u0027, \u0027iblplain\u0027)) {\n\tforeach ($shCase in $shCases) {\n\t\t$variantBin = if ($variant -eq \u0027ibl\u0027) { Join-Path $build \u0027lighting_probe_ibl.bin\u0027 } else { Join-Path $build \u0027lighting_probe_iblplain.bin\u0027 }\n\t\tWrite-Host \"--- the variant: $variant, the harmonics: $shCase\"\n\t\t\u0026 \"$build\\lighting_probe.exe\" $variantBin $variant \u0027\u0027 $shCase\n\t\t$probeExit = $LASTEXITCODE\n\t\tif ($probeExit -ne 0) { throw \"the probe failed ($probeExit) for the variant $variant and the harmonics $shCase\" }\n\t}\n}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  113,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "\t\t\tforeach ($variant in @(\u0027ssgi\u0027, \u0027nossgi\u0027, \u0027skylighting\u0027, \u0027ibl\u0027)) {",
+        "New":  "\t\t\tforeach ($variant in @(\u0027ssgi\u0027, \u0027nossgi\u0027, \u0027skylighting\u0027, \u0027ibl\u0027, \u0027iblplain\u0027)) {",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  115,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "\t\t@{\n\t\t\t# The IBL\u0027s resources may be missing while the feature is loaded and\n\t\t\t# switched on. The CPU says so, and the ambient falls back to the\n\t\t\t# vanilla one.\n\t\t\tName = \u0027the IBL is used even when its resources are missing\u0027\n\t\t\tFind = \u0027\tif (a_iblAvailable \u003e 0.0f \u0026\u0026 SharedData::iblSettings.EnableIBL != 0u) {\u0027\n\t\t\tReplace = \u0027\tif (SharedData::iblSettings.EnableIBL != 0u) {\u0027\n\t\t}\n\t)",
+        "New":  "\t\t@{\n\t\t\t# The IBL\u0027s resources may be missing while the feature is loaded and\n\t\t\t# switched on. The CPU says so, and the ambient falls back to the\n\t\t\t# vanilla one.\n\t\t\tName = \u0027the IBL is used even when its resources are missing\u0027\n\t\t\tFind = \u0027\tif (a_iblAvailable \u003e 0.0f \u0026\u0026 SharedData::iblSettings.EnableIBL != 0u) {\u0027\n\t\t\tReplace = \u0027\tif (SharedData::iblSettings.EnableIBL != 0u) {\u0027\n\t\t},\n\t\t@{\n\t\t\t# The IBL does NOT depend on the skylighting feature: the game compiles\n\t\t\t# the particle\u0027s pixel shader without the skylighting define whenever\n\t\t\t# that feature is not loaded, and the IBL has to work there too - with\n\t\t\t# the helper\u0027s other entry point, which does not apply the visibility.\n\t\t\t#\n\t\t\t# Only the variant WITHOUT the skylighting define can catch this one.\n\t\t\tName = \u0027the IBL is only used when the skylighting feature is loaded\u0027\n\t\t\tFind = \"#if defined(IBL)`r`n`tif (a_iblAvailable \u003e 0.0f \u0026\u0026 SharedData::iblSettings.EnableIBL != 0u) {\"\n\t\t\tReplace = \"#if defined(IBL) \u0026\u0026 defined(SKYLIGHTING)`r`n`tif (a_iblAvailable \u003e 0.0f \u0026\u0026 SharedData::iblSettings.EnableIBL != 0u) {\"\n\t\t}\n\t)",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  117,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "#    The IBL variant compiles the image based lighting in as well, with the\n#    skylighting define - the visibility is what the IBL\u0027s occluded entry point\n#    applies - and with IBL_DEFERRED, because the helper declares the two\n#    spherical harmonics in slots a compute shader cannot address.",
+        "New":  "#    The IBL variant compiles the image based lighting in as well, with the\n#    skylighting define - the visibility is what the IBL\u0027s occluded entry point\n#    applies - and with IBL_DEFERRED, because the helper declares the two\n#    spherical harmonics in slots a compute shader cannot address. There is a\n#    second IBL variant WITHOUT the skylighting define: that is the permutation\n#    the game ships when the skylighting feature is not loaded, and it is a real\n#    execution, not only a compile.\n#    The IBL variants are also run against the legal, DEGENERATE harmonics (a\n#    pure DC, a single black channel, an all black set and a nearly zero band),\n#    because the shared helper\u0027s zonal term divides by the DC and normalises the\n#    band - and a legal SH may carry neither.",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  133,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\t// Where the digest of this run is written, so that the script can compare the\n\t// variants with each other byte for byte. The digest is the main run\u0027s answers\n\t// as raw bytes, so the comparison is exact.\n\tconst std::string digestPath = argc \u003e 3 ? argv[3] : std::string();",
+        "New":  "\t// Where the digest of this run is written, so that the script can compare the\n\t// variants with each other byte for byte. The digest is the main run\u0027s answers\n\t// as raw bytes, so the comparison is exact. A single dash means \"no digest\":\n\t// PowerShell drops an empty argument when it hands one to a native program,\n\t// so the runs that only pass the harmonics case say so with a dash.\n\tconst std::string digestPath = (argc \u003e 3 \u0026\u0026 std::string(argv[3]) != \"-\") ? argv[3] : std::string();",
+        "All":  false,
+        "Failed":  true
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  139,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\lighting_probe.cpp",
+        "Old":  "\tconst std::string digestPath = argc \u003e 3 ? argv[3] : std::string();",
+        "New":  "\t// Where the digest of this run is written, so that the script can compare the\n\t// variants with each other byte for byte. The digest is the main run\u0027s answers\n\t// and nothing else: it carries no variant name, so the SSGI and the non-SSGI\n\t// variant have to produce the very same bytes.\n\t//\n\t// A single dash means \"no digest\": PowerShell drops an empty argument when it\n\t// hands one to a native program, so the runs that only pass the harmonics case\n\t// say so with a dash instead.\n\tconst std::string digestPath = (argc \u003e 3 \u0026\u0026 std::string(argv[3]) != \"-\") ? argv[3] : std::string();",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  141,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_lighting_probe.ps1",
+        "Old":  "\t\t\u0026 \"$build\\lighting_probe.exe\" $variantBin $variant \u0027\u0027 $shCase",
+        "New":  "\t\t\u0026 \"$build\\lighting_probe.exe\" $variantBin $variant \u0027-\u0027 $shCase",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  165,
+        "Tool":  "write",
+        "FilePath":  "Temp\\l3a-review\\falsifiability_shared_helper.ps1",
+        "Old":  "",
+        "New":  "# The falsifiability check for the shared spherical harmonics helper.\n#\n# It puts the shared helper BACK into its unguarded form - the one that\n# normalises a zero band and divides by a zero DC - recompiles the probe\n# shader against it and runs the probe\u0027s pure DC case. The regression has to\n# FAIL with the unguarded helper: a regression that passes with a broken\n# helper proves nothing.\n#\n# The packaged tree is restored right after the compile, before the probe\n# runs, so a hang in the probe can never leave the tree broken.\n#\n# Usage:\n#   \u0026 \u0027D:\\Documents\\SSEMod\\NewMod\\Temp\\l3a-review\\falsifiability_shared_helper.ps1\u0027\n\nparam()\n\n$ErrorActionPreference = \u0027Stop\u0027\n\n$reviewDir = Split-Path -Parent $MyInvocation.MyCommand.Path\n$root = Resolve-Path (Join-Path $reviewDir \u0027..\\..\u0027)\n$csRoot = Join-Path $root \u0027CommunityShaders\u0027\n$shaderRoot = Join-Path $csRoot \u0027features\\GPUParticles\\Shaders\u0027\n$iblRoot = Join-Path $csRoot \u0027features\\IBL\\Shaders\u0027\n$aioShaders = Join-Path $csRoot \u0027build\\ALL\\aio\\Shaders\u0027\n$aio = Join-Path $aioShaders \u0027Common\\Spherical Harmonics\\SphericalHarmonics.hlsli\u0027\n$probeHlsl = Join-Path $root \u0027tools\\gpuparticles-regression\\lighting_probe.hlsl\u0027\n$probeExe = Join-Path $root \u0027tools\\gpuparticles-regression\\build\\lighting_probe.exe\u0027\n\n$fxc = \u0027C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64\\fxc.exe\u0027\nif (-not (Test-Path $fxc)) { $fxc = \u0027fxc\u0027 }\n\n$bytes = [System.IO.File]::ReadAllBytes($aio)\n$baselineHash = (Get-FileHash $aio -Algorithm SHA256).Hash\nWrite-Host \"baseline SHA256: $baselineHash\"\n\n$text = [System.Text.Encoding]::UTF8.GetString($bytes)\n$findAxis = \"`t`tconst float3 l1Band = float3(inSH.w, inSH.y, inSH.z);`n`t`tif (dot(l1Band, l1Band) \u003e 0.0f) {\"\n$replaceAxis = \"`t`tconst float3 l1Band = float3(inSH.w, inSH.y, inSH.z);`n`t`tif (true) {\"\n$findRange = \"`t`t`tif (ratioSquared \u003c= 3.402823466e+38f \u0026\u0026 ratioSquared * dcMagnitude \u003c= 3.402823466e+38f) {\"\n$replaceRange = \"`t`t`tif (true) {\"\nif (-not $text.Contains($findAxis)) { throw \u0027the axis guard is not where the check expects it\u0027 }\nif (-not $text.Contains($findRange)) { throw \u0027the range guard is not where the check expects it\u0027 }\n$broken = $text.Replace($findAxis, $replaceAxis).Replace($findRange, $replaceRange)\n\n$bin = Join-Path $reviewDir \u0027ibl_unguarded.bin\u0027\n$defines = @(\n\t\u0027/D\u0027, \u0027COMPUTESHADER\u0027,\n\t\u0027/D\u0027, \u0027SKYLIGHTING\u0027,\n\t\u0027/D\u0027, \u0027SKYLIGHTING_PROBE_REGISTER=t8\u0027,\n\t\u0027/D\u0027, \u0027IBL\u0027,\n\t\u0027/D\u0027, \u0027IBL_DEFERRED\u0027\n)\n\ntry {\n\t[System.IO.File]::WriteAllText($aio, $broken, (New-Object System.Text.UTF8Encoding($false)))\n\tWrite-Host \u0027=== fxc: the probe shader against the UNGUARDED shared helper ===\u0027\n\t$ErrorActionPreference = \u0027Continue\u0027\n\t\u0026 $fxc /nologo /T cs_5_0 /E main @defines /I \"$shaderRoot\" /I \"$iblRoot\" /I \"$aioShaders\" /Fo \"$bin\" \"$probeHlsl\"\n\t$fxcExit = $LASTEXITCODE\n\t$ErrorActionPreference = \u0027Stop\u0027\n\tif ($fxcExit -ne 0) { throw \"fxc failed ($fxcExit)\" }\n} finally {\n\t# The tree goes back before anything else happens.\n\t[System.IO.File]::WriteAllBytes($aio, $bytes)\n}\n$restoredHash = (Get-FileHash $aio -Algorithm SHA256).Hash\nWrite-Host \"restored SHA256: $restoredHash\"\nif ($restoredHash -ne $baselineHash) { throw \u0027the packaged tree was not restored byte for byte\u0027 }\n\nWrite-Host \u0027\u0027\nWrite-Host \u0027=== the probe: the pure DC case against the unguarded helper (it has to FAIL) ===\u0027\n$ErrorActionPreference = \u0027Continue\u0027\n\u0026 \"$probeExe\" $bin \u0027ibl\u0027 \u0027-\u0027 \u0027dc\u0027\n$probeExit = $LASTEXITCODE\n$ErrorActionPreference = \u0027Stop\u0027\n\nif ($probeExit -eq 0) {\n\tWrite-Host \u0027FALSIFIABILITY FAILED: the regression passed with the unguarded helper\u0027\n\texit 1\n}\nWrite-Host \"the regression caught the unguarded helper (exit $probeExit)\"\nexit 0\n",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  179,
+        "Tool":  "write",
+        "FilePath":  "CommunityShaders\\src\\Features\\IBLAvailability.h",
+        "Old":  "",
+        "New":  "#pragma once\n\n#include \u003ccstdint\u003e\n\n/**\n * The bookkeeping between the image based lighting\u0027s producer and the consumers\n * of its spherical harmonics.\n *\n * WHY THIS EXISTS\n *\n * The IBL\u0027s harmonics are written by a compute shader in the prepass and read by\n * the pixel shaders later in the frame. The write is not guaranteed to have\n * happened: the prepass is skipped when the global shader cache is off, when\n * the scene suppresses the feature (the interior, the world map, the loading\n * screen), and when the resources the projection needs are not there yet. A\n * consumer that reads the harmonics anyway reads the LAST frame\u0027s data - or the\n * contents of a texture that was never written at all.\n *\n * So the producer publishes, per mode group, the frame in which it actually\n * submitted the projection, and a consumer checks that the frame it reads in is\n * the one the producer published. Nothing is read back from the GPU: the\n * commands are ordered inside one context, so a dispatch that was submitted in\n * this frame has run before the draw that reads it is executed.\n *\n * This header is deliberately free of any dependency, so the decision can be\n * tested on its own - see tools/gpuparticles-regression/ibl_availability_probe.cpp.\n */\nnamespace IBLAvailability\n{\n\t/** The frame value that means \"never published\". */\n\tinline constexpr uint32_t kInvalidFrame = 0xFFFFFFFFu;\n\n\t/**\n\t * @brief What the producer published, per mode group.\n\t * @details The environment\u0027s harmonics are only read by the DALC modes below\n\t *          two, so they are published on their own: a mode that does not read\n\t *          them must not go without because they are missing.\n\t */\n\tstruct Producer\n\t{\n\t\tuint32_t envFrame = kInvalidFrame;\n\t\tuint32_t skyFrame = kInvalidFrame;\n\n\t\t/** @brief Publishes the environment\u0027s harmonics for the given frame. */\n\t\tvoid PublishEnv(uint32_t a_frame) { envFrame = a_frame; }\n\n\t\t/** @brief Publishes the sky\u0027s harmonics for the given frame. */\n\t\tvoid PublishSky(uint32_t a_frame) { skyFrame = a_frame; }\n\n\t\t/**\n\t\t * @brief Drops everything that was published.\n\t\t * @details The resources were rebuilt, so what the textures held is gone\n\t\t *          and the frame that published it does not count any more.\n\t\t */\n\t\tvoid Invalidate()\n\t\t{\n\t\t\tenvFrame = kInvalidFrame;\n\t\t\tskyFrame = kInvalidFrame;\n\t\t}\n\n\t\t/** @brief Whether the environment\u0027s harmonics were produced in the given frame. */\n\t\tbool IsEnvFresh(uint32_t a_frame) const { return a_frame != kInvalidFrame \u0026\u0026 envFrame == a_frame; }\n\n\t\t/** @brief Whether the sky\u0027s harmonics were produced in the given frame. */\n\t\tbool IsSkyFresh(uint32_t a_frame) const { return a_frame != kInvalidFrame \u0026\u0026 skyFrame == a_frame; }\n\t};\n\n\t/**\n\t * @brief What the consumer sees this frame.\n\t */\n\tstruct ConsumerInputs\n\t{\n\t\tbool featureLoaded = false;          ///\u003c the IBL feature is loaded\n\t\tbool dynamicCubemapsLoaded = false;  ///\u003c the dynamic cubemaps are loaded\n\t\tbool sceneEnabled = false;           ///\u003c the feature\u0027s own switch, after the scene\u0027s suppressions\n\t\tuint32_t dalcMode = 2;               ///\u003c the DALC mode the shader will use\n\t\tbool envTexturePresent = false;      ///\u003c the environment\u0027s harmonics are there to be read\n\t\tbool skyTexturePresent = false;      ///\u003c the sky\u0027s harmonics are there to be read\n\t\tuint32_t frame = 0;                  ///\u003c the frame being drawn\n\t};\n\n\t/**\n\t * @brief Whether the consumer may read the image based lighting this frame.\n\t * @details Every reason the IBL may not be there is a reason on its own:\n\t *          the feature may not be loaded, the dynamic cubemaps it shares may\n\t *          not be loaded, the scene may suppress it, a texture may be\n\t *          missing, and - the one this bookkeeping is for - the harmonics\n\t *          may not have been produced in this frame.\n\t *\n\t *          The sky\u0027s harmonics are read in every mode; the environment\u0027s are\n\t *          only read by the modes that take the environment\u0027s own colour\n\t *          (0 and 1). A missing environment must not take the whole term\n\t *          down in the modes that do not read it.\n\t */\n\tinline bool ShouldUse(const ConsumerInputs\u0026 a_inputs, const Producer\u0026 a_producer)\n\t{\n\t\t(void)a_producer;\n\n\t\tif (!a_inputs.featureLoaded || !a_inputs.dynamicCubemapsLoaded || !a_inputs.sceneEnabled)\n\t\t\treturn false;\n\n\t\tif (!a_inputs.skyTexturePresent)\n\t\t\treturn false;\n\n\t\tif (a_inputs.dalcMode \u003c 2 \u0026\u0026 !a_inputs.envTexturePresent)\n\t\t\treturn false;\n\n\t\treturn true;\n\t}\n}\n",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  181,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\IBL.h",
+        "Old":  "#pragma once\n\n#include \"Buffer.h\"",
+        "New":  "#pragma once\n\n#include \"Buffer.h\"\n#include \"IBLAvailability.h\"",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  183,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\IBL.h",
+        "Old":  "\tTexture2D* envIBLTexture = nullptr;\n\tTexture2D* skyIBLTexture = nullptr;\n\tID3D11ComputeShader* diffuseIBLCS = nullptr;",
+        "New":  "\tTexture2D* envIBLTexture = nullptr;\n\tTexture2D* skyIBLTexture = nullptr;\n\tID3D11ComputeShader* diffuseIBLCS = nullptr;\n\n\t/**\n\t * @brief The frames in which the harmonics were produced.\n\t * @details The producer publishes the frame of every projection it actually\n\t *          submitted, and a consumer checks the frame it draws in against it:\n\t *          a consumer must never read harmonics that were not produced in its\n\t *          own frame. See IBLAvailability.h for the whole story.\n\t */\n\tIBLAvailability::Producer publishedHarmonics;",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  185,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\GPUParticles.cpp",
+        "Old":  "\t * Whether a resource is valid is never decided by its brightness: a legitimately\n\t * black environment is a valid environment, and a missing one is missing because\n\t * its view is not there - not because it reads as zero.\n\t */\n\tbool IblEnvironmentAvailable()\n\t{\n\t\tauto\u0026 ibl = globals::features::ibl;\n\t\tif (!ibl.loaded)\n\t\t\treturn false;\n\n\t\t// The dynamic cubemaps are part of the IBL: every shader that reads the IBL\n\t\t// drops it again when they are not there, so the opaque surfaces behind the\n\t\t// particle have no IBL either and the particle must not have one.\n\t\tif (!globals::features::dynamicCubemaps.loaded)\n\t\t\treturn false;\n\n\t\tconst IBL::PerFrame data = ibl.GetCommonBufferData();\n\t\tif (data.EnableIBL == 0)\n\t\t\treturn false;\n\n\t\tif (!ibl.skyIBLTexture || !ibl.skyIBLTexture-\u003esrv)\n\t\t\treturn false;\n\t\tif (data.DALCMode \u003c 2 \u0026\u0026 (!ibl.envIBLTexture || !ibl.envIBLTexture-\u003esrv))\n\t\t\treturn false;\n\n\t\treturn true;\n\t}",
+        "New":  "\t * Whether a resource is valid is never decided by its brightness: a legitimately\n\t * black environment is a valid environment, and a missing one is missing because\n\t * its view is not there - not because it reads as zero.\n\t *\n\t * And a resource that is there is not enough: the harmonics are produced by the\n\t * IBL\u0027s own prepass, and that prepass does not run in every frame (the global\n\t * shader cache can be off, the scene can suppress the feature, and the resources\n\t * the projection needs can be missing). The producer publishes the frame it\n\t * produced them in, and this check asks for the frame being drawn - so a\n\t * particle never reads harmonics that belong to an earlier frame.\n\t */\n\tbool IblEnvironmentAvailable()\n\t{\n\t\tauto\u0026 ibl = globals::features::ibl;\n\n\t\tconst IBL::PerFrame data = ibl.GetCommonBufferData();\n\n\t\tconst IBLAvailability::ConsumerInputs inputs{\n\t\t\t.featureLoaded = ibl.loaded,\n\t\t\t.dynamicCubemapsLoaded = globals::features::dynamicCubemaps.loaded,\n\t\t\t.sceneEnabled = data.EnableIBL != 0,\n\t\t\t.dalcMode = data.DALCMode,\n\t\t\t.envTexturePresent = ibl.envIBLTexture \u0026\u0026 ibl.envIBLTexture-\u003esrv,\n\t\t\t.skyTexturePresent = ibl.skyIBLTexture \u0026\u0026 ibl.skyIBLTexture-\u003esrv,\n\t\t\t.frame = globals::state ? globals::state-\u003eframeCount : 0\n\t\t};\n\n\t\treturn IBLAvailability::ShouldUse(inputs, ibl.publishedHarmonics);\n\t}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  187,
+        "Tool":  "write",
+        "FilePath":  "tools\\gpuparticles-regression\\ibl_availability_probe.cpp",
+        "Old":  "",
+        "New":  "// The offline regression for the image based lighting\u0027s availability decision.\n//\n// WHAT IS UNDER TEST\n//\n// The IBL\u0027s spherical harmonics are produced by the IBL feature\u0027s own prepass and\n// read by the particle\u0027s pixel shader later in the frame. The prepass does not\n// run in every frame - the global shader cache can be off, the scene can suppress\n// the feature, the resources the projection needs can be missing - and a consumer\n// that reads the harmonics anyway reads the LAST frame\u0027s data.\n//\n// The producer therefore publishes the frame it produced the harmonics in, and\n// the consumer checks the frame it draws in against it. Both halves live in\n// CommunityShaders/src/Features/IBLAvailability.h, and THIS probe includes that\n// header: it drives the shipping Producer and the shipping decision, so the\n// regression is about the code the game runs and not about a copy of it.\n//\n// The probe is a pure CPU test: there is no GPU in it, because the decision is\n// about bookkeeping and not about arithmetic.\n//\n// The exit code is the assertion result: 0 = every case agrees, non-zero = a case\n// does not agree.\n//\n// Usage:\n//   \u0026 \u0027D:\\Documents\\SSEMod\\NewMod\\tools\\gpuparticles-regression\\build\\ibl_availability_probe.exe\u0027\n\n#include \"../../CommunityShaders/src/Features/IBLAvailability.h\"\n\n#include \u003ccstdint\u003e\n#include \u003ccstdio\u003e\n#include \u003cstring\u003e\n#include \u003cvector\u003e\n\nnamespace\n{\n\tstruct Case\n\t{\n\t\tconst char* name;\n\t\tbool expected;\n\t\tIBLAvailability::Producer producer;\n\t\tIBLAvailability::ConsumerInputs inputs;\n\t};\n}\n\nint main()\n{\n\tsetvbuf(stdout, nullptr, _IONBF, 0);\n\n\t// The frame the run pretends to draw in, and the one before it.\n\tconst uint32_t kFrame = 4242;\n\tconst uint32_t kPreviousFrame = 4241;\n\n\t// The scene in which everything is there: the feature is loaded, the dynamic\n\t// cubemaps are loaded, the feature is switched on, both textures are there and\n\t// the DALC mode is the one that does not read the environment.\n\tIBLAvailability::ConsumerInputs good{};\n\tgood.featureLoaded = true;\n\tgood.dynamicCubemapsLoaded = true;\n\tgood.sceneEnabled = true;\n\tgood.dalcMode = 2;\n\tgood.envTexturePresent = true;\n\tgood.skyTexturePresent = true;\n\tgood.frame = kFrame;\n\n\tstd::printf(\"the IBL\u0027s availability decision\\n\");\n\tstd::printf(\"%-62s %-9s %-9s %s\\n\", \"case\", \"expected\", \"actual\", \"result\");\n\n\tstd::vector\u003cCase\u003e cases;\n\n\t// The producer published both groups in this frame: the IBL may be read.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tproducer.PublishEnv(kFrame);\n\t\tproducer.PublishSky(kFrame);\n\t\tcases.push_back({ \"the producer published both groups in this frame\", true, producer, good });\n\t}\n\n\t// The producer never ran: the textures were never written, and reading them\n\t// would read whatever was in them.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tcases.push_back({ \"the producer never ran\", false, producer, good });\n\t}\n\n\t// The prepass was skipped this frame - the global effect is off, or the scene\n\t// suppresses the feature. The harmonics are the last frame\u0027s.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tproducer.PublishEnv(kPreviousFrame);\n\t\tproducer.PublishSky(kPreviousFrame);\n\t\tcases.push_back({ \"the prepass was skipped: the harmonics are the last frame\u0027s\", false, producer, good });\n\t}\n\n\t// The resources were rebuilt: what the textures held is gone.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tproducer.PublishEnv(kFrame);\n\t\tproducer.PublishSky(kFrame);\n\t\tproducer.Invalidate();\n\t\tcases.push_back({ \"the resources were rebuilt\", false, producer, good });\n\t}\n\n\t// The mode does not read the environment, so the environment does not have to\n\t// be there - but the sky is read in every mode.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tproducer.PublishSky(kFrame);\n\t\tcases.push_back({ \"the mode does not read the environment\", true, producer, good });\n\t}\n\n\t// The mode was switched to one that DOES read the environment after the\n\t// prepass ran: the environment was not produced, so it must not be read.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tproducer.PublishSky(kFrame);\n\t\tIBLAvailability::ConsumerInputs inputs = good;\n\t\tinputs.dalcMode = 0;\n\t\tcases.push_back({ \"the mode was switched to one that reads the environment\", false, producer, inputs });\n\t}\n\n\t// The sky is read in every mode: the environment alone is not enough.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tproducer.PublishEnv(kFrame);\n\t\tcases.push_back({ \"the sky was not produced\", false, producer, good });\n\t}\n\n\t// The feature is not loaded.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tproducer.PublishEnv(kFrame);\n\t\tproducer.PublishSky(kFrame);\n\t\tIBLAvailability::ConsumerInputs inputs = good;\n\t\tinputs.featureLoaded = false;\n\t\tcases.push_back({ \"the feature is not loaded\", false, producer, inputs });\n\t}\n\n\t// The dynamic cubemaps are not loaded: every shader that reads the IBL drops\n\t// it again, so the opaque surfaces behind the particle have no IBL either.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tproducer.PublishEnv(kFrame);\n\t\tproducer.PublishSky(kFrame);\n\t\tIBLAvailability::ConsumerInputs inputs = good;\n\t\tinputs.dynamicCubemapsLoaded = false;\n\t\tcases.push_back({ \"the dynamic cubemaps are not loaded\", false, producer, inputs });\n\t}\n\n\t// The scene suppresses the feature.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tproducer.PublishEnv(kFrame);\n\t\tproducer.PublishSky(kFrame);\n\t\tIBLAvailability::ConsumerInputs inputs = good;\n\t\tinputs.sceneEnabled = false;\n\t\tcases.push_back({ \"the scene suppresses the feature\", false, producer, inputs });\n\t}\n\n\t// The sky\u0027s texture is missing.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tproducer.PublishEnv(kFrame);\n\t\tproducer.PublishSky(kFrame);\n\t\tIBLAvailability::ConsumerInputs inputs = good;\n\t\tinputs.skyTexturePresent = false;\n\t\tcases.push_back({ \"the sky\u0027s texture is missing\", false, producer, inputs });\n\t}\n\n\t// The environment\u0027s texture is missing, in a mode that reads it.\n\t{\n\t\tIBLAvailability::Producer producer;\n\t\tproducer.PublishEnv(kFrame);\n\t\tproducer.PublishSky(kFrame);\n\t\tIBLAvailability::ConsumerInputs inputs = good;\n\t\tinputs.dalcMode = 1;\n\t\tinputs.envTexturePresent = false;\n\t\tcases.push_back({ \"the environment\u0027s texture is missing in a mode that reads it\", false, producer, inputs });\n\t}\n\n\tbool allOk = true;\n\tfor (const Case\u0026 c : cases) {\n\t\tconst bool actual = IBLAvailability::ShouldUse(c.inputs, c.producer);\n\t\tconst bool ok = (actual == c.expected);\n\t\tallOk = allOk \u0026\u0026 ok;\n\t\tstd::printf(\"%-62s %-9s %-9s %s\\n\", c.name, c.expected ? \"read\" : \"fallback\", actual ? \"read\" : \"fallback\",\n\t\t\tok ? \"ok\" : \"MISMATCH\");\n\t}\n\n\tstd::printf(\"\\n\");\n\tif (!allOk) {\n\t\tstd::printf(\"PROBE: MISMATCH - see the rows above\\n\");\n\t\treturn 1;\n\t}\n\tstd::printf(\"PROBE: every case agrees\\n\");\n\treturn 0;\n}\n",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  191,
+        "Tool":  "write",
+        "FilePath":  "tools\\gpuparticles-regression\\run_ibl_availability_probe.ps1",
+        "Old":  "",
+        "New":  "# Runs the regression for the image based lighting\u0027s availability decision.\n#\n# The probe is a pure CPU test: it includes the shipping header\n# (CommunityShaders/src/Features/IBLAvailability.h), drives the shipping\n# producer bookkeeping and the shipping decision, and checks every case of the\n# decision against its expectation.\n#\n# There is no shader in it: the decision is about bookkeeping, not arithmetic.\n#\n# The exit code is the assertion result: 0 = every case agrees, non-zero = a case\n# does not agree.\n#\n# Usage:\n#   \u0026 \u0027D:\\Documents\\SSEMod\\NewMod\\tools\\gpuparticles-regression\\run_ibl_availability_probe.ps1\u0027\n\n$ErrorActionPreference = \u0027Stop\u0027\n$root = Resolve-Path (Join-Path $PSScriptRoot \u0027../..\u0027)\nPush-Location $root\ntry {\n\t$build = \u0027tools/gpuparticles-regression/build/ibl-availability\u0027\n\tNew-Item -ItemType Directory -Force $build | Out-Null\n\n\tImport-Module \u0027C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\Common7\\Tools\\Microsoft.VisualStudio.DevShell.dll\u0027\n\tEnter-VsDevShell -VsInstallPath \u0027C:\\Program Files\\Microsoft Visual Studio\\18\\Community\u0027 -SkipAutomaticLocation -DevCmdArguments \u0027-arch=x64 -host_arch=x64\u0027 | Out-Null\n\n\t\u0026 cl.exe /nologo /EHsc /std:c++17 /O2 \u0027tools/gpuparticles-regression/ibl_availability_probe.cpp\u0027 \"/Fo:$build/probe.obj\" \"/Fe:$build/probe.exe\"\n\tif ($LASTEXITCODE -ne 0) { throw \u0027the probe host did not compile\u0027 }\n\n\t\u0026 \"$build/probe.exe\"\n\tif ($LASTEXITCODE -ne 0) { throw \u0027the availability probe failed\u0027 }\n} finally { Pop-Location }\n",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  195,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\IBLAvailability.h",
+        "Old":  "\tinline bool ShouldUse(const ConsumerInputs\u0026 a_inputs, const Producer\u0026 a_producer)\n\t{\n\t\t(void)a_producer;\n\n\t\tif (!a_inputs.featureLoaded || !a_inputs.dynamicCubemapsLoaded || !a_inputs.sceneEnabled)\n\t\t\treturn false;\n\n\t\tif (!a_inputs.skyTexturePresent)\n\t\t\treturn false;\n\n\t\tif (a_inputs.dalcMode \u003c 2 \u0026\u0026 !a_inputs.envTexturePresent)\n\t\t\treturn false;\n\n\t\treturn true;\n\t}",
+        "New":  "\tinline bool ShouldUse(const ConsumerInputs\u0026 a_inputs, const Producer\u0026 a_producer)\n\t{\n\t\tif (!a_inputs.featureLoaded || !a_inputs.dynamicCubemapsLoaded || !a_inputs.sceneEnabled)\n\t\t\treturn false;\n\n\t\tif (!a_inputs.skyTexturePresent)\n\t\t\treturn false;\n\n\t\t// The harmonics have to have been produced in the frame that is being\n\t\t// drawn: the prepass does not run in every frame, and the harmonics of an\n\t\t// earlier frame are the wrong light for this one.\n\t\tif (!a_producer.IsSkyFresh(a_inputs.frame))\n\t\t\treturn false;\n\n\t\tif (a_inputs.dalcMode \u003c 2) {\n\t\t\tif (!a_inputs.envTexturePresent)\n\t\t\t\treturn false;\n\t\t\tif (!a_producer.IsEnvFresh(a_inputs.frame))\n\t\t\t\treturn false;\n\t\t}\n\n\t\treturn true;\n\t}",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  197,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\IBL.cpp",
+        "Old":  "\tauto\u0026 envTexture = dynamicCubemaps.envTexture;\n\n\t// Unset PS shader resource\n\t{\n\t\tID3D11ShaderResourceView* views[2]{ nullptr, nullptr };\n\t\tcontext-\u003ePSSetShaderResources(76, 2, views);\n\t}\n\n\tstd::array\u003cID3D11ShaderResourceView*, 1\u003e srvs = { (dynamicCubemaps.loaded \u0026\u0026 envTexture) ? envTexture-\u003esrv.get() : nullptr };\n\tstd::array\u003cID3D11UnorderedAccessView*, 1\u003e uavs = { envIBLTexture-\u003euav.get() };\n\tstd::array\u003cID3D11SamplerState*, 1\u003e samplers = { Deferred::GetSingleton()-\u003elinearSampler };\n\n\t// IBL - Environment cubemap SH projection (skip for DALC-based modes that don\u0027t use EnvIBL)\n\tif (settings.DALCMode \u003c 2) {\n\t\tsamplers[0] = Deferred::GetSingleton()-\u003elinearSampler;\n\n\t\tcontext-\u003eCSSetSamplers(0, (uint)samplers.size(), samplers.data());\n\t\tcontext-\u003eCSSetShaderResources(0, (uint)srvs.size(), srvs.data());\n\t\tcontext-\u003eCSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);\n\t\tcontext-\u003eCSSetShader(GetDiffuseIBLCS(), nullptr, 0);\n\t\tglobals::profiler-\u003eBeginPass(\"IBL::EnvDiffuseIBL\");\n\t\tcontext-\u003eDispatch(1, 1, 1);\n\t\tglobals::profiler-\u003eEndPass();\n\t} else {\n\t\t// Still need to set sampler and shader for sky IBL dispatch below\n\t\tcontext-\u003eCSSetSamplers(0, (uint)samplers.size(), samplers.data());\n\t\tcontext-\u003eCSSetShader(GetDiffuseIBLCS(), nullptr, 0);\n\t}\n\n\t// IBL with sky (use game\u0027s native reflections cubemap directly)\n\t{\n\t\tauto renderer = globals::game::renderer;\n\t\tauto\u0026 reflections = renderer-\u003eGetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS];\n\t\tsrvs.at(0) = reflections.SRV;\n\t\tuavs.at(0) = skyIBLTexture-\u003euav.get();\n\n\t\tcontext-\u003eCSSetShaderResources(0, (uint)srvs.size(), srvs.data());\n\t\tcontext-\u003eCSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);\n\t\tglobals-\u003eprofiler-\u003eBeginPass(\"IBL::SkyDiffuseIBL\");\n\t\tcontext-\u003eDispatch(1, 1, 1);\n\t\tglobals-\u003eprofiler-\u003eEndPass();\n\t}",
+        "New":  "\tauto\u0026 envTexture = dynamicCubemaps.envTexture;\n\n\t// The frame the harmonics are published for. A consumer reads them only in\n\t// the frame they were produced in, so a prepass that did not run leaves the\n\t// consumers looking at the previous frame\u0027s harmonics - and they fall back.\n\tconst uint32_t frame = globals::state ? globals::state-\u003eframeCount : 0;\n\n\t// The shader the projections run with. It is compiled on first use, and it\n\t// may be missing when the compilation failed - a dispatch without a shader\n\t// does nothing, so nothing may be published either.\n\tID3D11ComputeShader* computeShader = GetDiffuseIBLCS();\n\n\t// Unset PS shader resource\n\t{\n\t\tID3D11ShaderResourceView* views[2]{ nullptr, nullptr };\n\t\tcontext-\u003ePSSetShaderResources(76, 2, views);\n\t}\n\n\tstd::array\u003cID3D11ShaderResourceView*, 1\u003e srvs = { (dynamicCubemaps.loaded \u0026\u0026 envTexture) ? envTexture-\u003esrv.get() : nullptr };\n\tstd::array\u003cID3D11UnorderedAccessView*, 1\u003e uavs = { envIBLTexture-\u003euav.get() };\n\tstd::array\u003cID3D11SamplerState*, 1\u003e samplers = { Deferred::GetSingleton()-\u003elinearSampler };\n\n\t// IBL - Environment cubemap SH projection (skip for DALC-based modes that don\u0027t use EnvIBL)\n\tif (settings.DALCMode \u003c 2) {\n\t\tsamplers[0] = Deferred::GetSingleton()-\u003elinearSampler;\n\n\t\tcontext-\u003eCSSetSamplers(0, (uint)samplers.size(), samplers.data());\n\t\tcontext-\u003eCSSetShaderResources(0, (uint)srvs.size(), srvs.data());\n\t\tcontext-\u003eCSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);\n\t\tcontext-\u003eCSSetShader(computeShader, nullptr, 0);\n\t\tglobals::profiler-\u003eBeginPass(\"IBL::EnvDiffuseIBL\");\n\t\tcontext-\u003eDispatch(1, 1, 1);\n\t\tglobals-\u003eprofiler-\u003eEndPass();\n\n\t\t// The environment\u0027s harmonics are published only when the projection\n\t\t// really had something to project: without the environment\u0027s cubemap the\n\t\t// dispatch samples nothing, and what comes out is not the environment\u0027s\n\t\t// light. The modes that do not read the environment (2 and 3) do not\n\t\t// publish it at all - and the ENB\u0027s override can only move a mode up to\n\t\t// 3, which does not read it either.\n\t\tif (computeShader \u0026\u0026 dynamicCubemaps.loaded \u0026\u0026 envTexture)\n\t\t\tpublishedHarmonics.PublishEnv(frame);\n\t} else {\n\t\t// Still need to set sampler and shader for sky IBL dispatch below\n\t\tcontext-\u003eCSSetSamplers(0, (uint)samplers.size(), samplers.data());\n\t\tcontext-\u003eCSSetShader(computeShader, nullptr, 0);\n\t}\n\n\t// IBL with sky (use game\u0027s native reflections cubemap directly)\n\t{\n\t\tauto renderer = globals::game::renderer;\n\t\tauto\u0026 reflections = renderer-\u003eGetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS];\n\t\tsrvs.at(0) = reflections.SRV;\n\t\tuavs.at(0) = skyIBLTexture-\u003euav.get();\n\n\t\tcontext-\u003eCSSetShaderResources(0, (uint)srvs.size(), srvs.data());\n\t\tcontext-\u003eCSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);\n\t\tglobals-\u003eprofiler-\u003eBeginPass(\"IBL::SkyDiffuseIBL\");\n\t\tcontext-\u003eDispatch(1, 1, 1);\n\t\tglobals-\u003eprofiler-\u003eEndPass();\n\n\t\t// The sky\u0027s harmonics are read in EVERY mode, so they are published only\n\t\t// when the projection had the reflections cubemap to project and a shader\n\t\t// to project it with.\n\t\tif (computeShader \u0026\u0026 reflections.SRV)\n\t\t\tpublishedHarmonics.PublishSky(frame);\n\t}",
+        "All":  false,
+        "Failed":  true
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  199,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\IBL.cpp",
+        "Old":  "auto\u0026 envTexture = dynamicCubemaps.envTexture;",
+        "New":  "auto\u0026 envTexture = dynamicCubemaps.envTexture;\n\n\t// The frame the harmonics are published for. A consumer reads them only in\n\t// the frame they were produced in, so a prepass that did not run leaves the\n\t// consumers looking at the previous frame\u0027s harmonics - and they fall back.\n\tconst uint32_t frame = globals::state ? globals::state-\u003eframeCount : 0;\n\n\t// The shader the projections run with. It is compiled on first use, and it\n\t// may be missing when that compilation failed - a dispatch without a shader\n\t// does nothing, so nothing may be published either.\n\tID3D11ComputeShader* computeShader = GetDiffuseIBLCS();",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  201,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\IBL.cpp",
+        "Old":  "context-\u003eCSSetShader(GetDiffuseIBLCS(), nullptr, 0);",
+        "New":  "context-\u003eCSSetShader(computeShader, nullptr, 0);",
+        "All":  true,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  203,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\IBL.cpp",
+        "Old":  "globals-\u003eprofiler-\u003eBeginPass(\"IBL::EnvDiffuseIBL\");\n\t\tcontext-\u003eDispatch(1, 1, 1);\n\t\tglobals-\u003eprofiler-\u003eEndPass();",
+        "New":  "globals::profiler-\u003eBeginPass(\"IBL::EnvDiffuseIBL\");\n\t\tcontext-\u003eDispatch(1, 1, 1);\n\t\tglobals::profiler-\u003eEndPass();\n\n\t\t// The environment\u0027s harmonics are published only when the projection\n\t\t// really had something to project: without the environment\u0027s cubemap the\n\t\t// dispatch samples nothing, and what comes out is not the environment\u0027s\n\t\t// light. The modes that do not read the environment (2 and 3) do not\n\t\t// publish it at all - and the ENB\u0027s override can only move a mode up to\n\t\t// 3, which does not read it either.\n\t\tif (computeShader \u0026\u0026 dynamicCubemaps.loaded \u0026\u0026 envTexture)\n\t\t\tpublishedHarmonics.PublishEnv(frame);",
+        "All":  false,
+        "Failed":  true
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  205,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\IBL.cpp",
+        "Old":  "globals-\u003eprofiler-\u003eBeginPass(\"IBL::EnvDiffuseIBL\");",
+        "New":  "globals-\u003eprofiler-\u003eBeginPass(\"IBL::EnvDiffuseIBL\");\n\t\tcontext-\u003eDispatch(1, 1, 1);\n\t\tglobals-\u003eprofiler-\u003eEndPass();\n\n\t\t// The environment\u0027s harmonics are published only when the projection\n\t\t// really had something to project: without the environment\u0027s cubemap the\n\t\t// dispatch samples nothing, and what comes out is not the environment\u0027s\n\t\t// light. The modes that do not read the environment (2 and 3) do not\n\t\t// publish it at all - and the ENB\u0027s override can only move a mode up to\n\t\t// 3, which does not read it either.\n\t\tif (computeShader \u0026\u0026 dynamicCubemaps.loaded \u0026\u0026 envTexture)\n\t\t\tpublishedHarmonics.PublishEnv(frame);",
+        "All":  false,
+        "Failed":  true
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  240,
+        "Tool":  "edit",
+        "FilePath":  "CommunityShaders\\src\\Features\\IBL.cpp",
+        "Old":  "void IBL::SetupResources()\n{\n\tGetDiffuseIBLCS();\n",
+        "New":  "void IBL::SetupResources()\n{\n\tGetDiffuseIBLCS();\n\n\t// The resources are (re)built, so whatever the harmonics textures held is\n\t// gone: the frames that published them do not count any more, and a consumer\n\t// falls back until the next prepass publishes them again.\n\tpublishedHarmonics.Invalidate();\n",
+        "All":  false,
+        "Failed":  false
+    },
+    {
+        "Source":  "g000000000001--ctx_345bbb95-15a5-44aa-8241-636bb131a5dd.jsonl",
+        "Line":  244,
+        "Tool":  "edit",
+        "FilePath":  "tools\\gpuparticles-regression\\run_all_regressions.ps1",
+        "Old":  "\t@{ Script = \u0027run_utility_probe_sample_probe.ps1\u0027; Name = \u0027utility-probe-sample\u0027 },\n\t@{ Script = \u0027run_shadow_anchor_decision_probe.ps1\u0027; Name = \u0027shadow-anchor-decision\u0027 }\n)",
+        "New":  "\t@{ Script = \u0027run_utility_probe_sample_probe.ps1\u0027; Name = \u0027utility-probe-sample\u0027 },\n\t@{ Script = \u0027run_shadow_anchor_decision_probe.ps1\u0027; Name = \u0027shadow-anchor-decision\u0027 },\n\t@{ Script = \u0027run_ibl_availability_probe.ps1\u0027;       Name = \u0027ibl-availability\u0027 }\n)",
+        "All":  false,
+        "Failed":  false
+    }
+]

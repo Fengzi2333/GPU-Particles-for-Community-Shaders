@@ -23,6 +23,7 @@
 #include "Menu/CursorLoader.h"
 #include "Util.h"
 
+#include "Features/GPUParticles.h"
 #include "Features/PerformanceOverlay.h"
 #include "Features/PerformanceOverlay/ABTesting/ABTesting.h"
 namespace
@@ -212,6 +213,14 @@ bool OverlayRenderer::ShouldSkipRendering()
 			 abTestingManager->IsEnabled() ||
 			 (failed && !hide) ||
 			 effectFailed ||
+			 // The first time setup swallows the game's input (Menu::ShouldSwallowInput
+			 // counts it), so its dialog has to be drawn. Skipping the overlay here would
+			 // leave the game with no mouse and no keyboard and nothing on screen to
+			 // explain why - the dialog is the only way out of that state.
+			 HomePageRenderer::ShouldShowFirstTimeSetup() ||
+			 // The attachment probe draws two crosshairs while an emitter is attached, and that
+			 // test is useless if the overlay pipeline itself is skipped outside the menu.
+			 globals::features::gpuParticles.IsOverlayVisible() ||
 			 globals::features::performanceOverlay.settings.ShowInOverlay ||
 			 renderDoc->IsAvailable());
 }

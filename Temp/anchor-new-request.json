@@ -1,0 +1,16 @@
+{
+    "image_info":  [
+                       {
+                           "prompt":  "Precisely transcribe ALL shadow anchor numeric overlay rows in Temp/debug capture/anchor_new/Skyrim Special Edition 2026_10_28 16_02_30.png: world and sample world, b12 camera, viewDepth, splits, cascade, raw light space0/1 XYZ and covered, raw VSM/fade/final/detailed, producer frames, sample frame age, status. Preserve signs/decimal digits; mark uncertain characters rather than guessing. Describe camera down/level/up and cloud bright/dark boundary. No root cause inference.",
+                           "url":  "https://matrix-internal-cn.oss-cn-shanghai.aliyuncs.com/user_file_upload_tmp%2F2026-10-28%2F93467aac-08f0-4d27-accf-bacf89b31162.png?x-oss-credential=LTAI5tKjcNxbSxktvpFqdYgH%2F20261028%2Fcn-shanghai%2Foss%2Faliyun_v4_request\u0026x-oss-date=20261028T080539Z\u0026x-oss-expires=3600\u0026x-oss-signature=c9068ac66198f479cdc9b026f067a8dc0b2084aac3873aaca82a39e3ea546fb9\u0026x-oss-signature-version=OSS4-HMAC-SHA256"
+                       },
+                       {
+                           "prompt":  "Precisely transcribe ALL shadow anchor numeric overlay rows in Temp/debug capture/anchor_new/Skyrim Special Edition 2026_10_28 16_02_36.png: world and sample world, b12 camera, viewDepth, splits, cascade, raw light space0/1 XYZ and covered, raw VSM/fade/final/detailed, producer frames, sample frame age, status. Preserve signs/decimal digits; mark uncertain characters rather than guessing. Describe camera down/level/up and cloud bright/dark boundary. No root cause inference.",
+                           "url":  "https://matrix-internal-cn.oss-cn-shanghai.aliyuncs.com/user_file_upload_tmp%2F2026-10-28%2Feac948ee-e137-4808-9701-283c1637a4ce.png?x-oss-credential=LTAI5tKjcNxbSxktvpFqdYgH%2F20261028%2Fcn-shanghai%2Foss%2Faliyun_v4_request\u0026x-oss-date=20261028T080544Z\u0026x-oss-expires=3600\u0026x-oss-signature=536227c48dc9999d6910d2ce686382aac0806af631a0c8fc21f30f754e8fb6d4\u0026x-oss-signature-version=OSS4-HMAC-SHA256"
+                       },
+                       {
+                           "prompt":  "Precisely transcribe ALL shadow anchor numeric overlay rows in Temp/debug capture/anchor_new/Skyrim Special Edition 2026_10_28 16_02_47.png: world and sample world, b12 camera, viewDepth, splits, cascade, raw light space0/1 XYZ and covered, raw VSM/fade/final/detailed, producer frames, sample frame age, status. Preserve signs/decimal digits; mark uncertain characters rather than guessing. Describe camera down/level/up and cloud bright/dark boundary. No root cause inference.",
+                           "url":  "https://matrix-internal-cn.oss-cn-shanghai.aliyuncs.com/user_file_upload_tmp%2F2026-10-28%2F25de0aa0-c932-4ac0-9f15-cfd1116acb12.png?x-oss-credential=LTAI5tKjcNxbSxktvpFqdYgH%2F20261028%2Fcn-shanghai%2Foss%2Faliyun_v4_request\u0026x-oss-date=20261028T080555Z\u0026x-oss-expires=3600\u0026x-oss-signature=40397933fd4ff23377a8beb303ebc0c8acb88886482d9fc88b7550c02a977aed\u0026x-oss-signature-version=OSS4-HMAC-SHA256"
+                       }
+                   ]
+}

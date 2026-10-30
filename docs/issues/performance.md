@@ -337,3 +337,169 @@ GPUParticles 的全部日志（无一条错误）：
 
 > 若之后要主动调整观感，建议从**内容侧**入手（`Data\SKSE\Plugins\GPUParticles\Emitters\default.ini`
 > 的 emitter 坐标 / `FollowPlayer` / 尺寸曲线 / 贴图），而不是改绘制代码；届时按 §17.6 记录纪律补记录。
+
+### 19.12 附带观察：自建视锥剔除开启时 `Upscaling::EncodeTexture` 计时累积（2026-10-18）
+
+**观察**：把 GPUParticles 的自建剔除（`CullCS` + 间接绘制）恢复启用后，overlay 里
+`Upscaling::EncodeTexture` 的耗时**看起来是累积的**（不是稳定的单帧读数）；关闭 `Frustum Culling` 后不再出现。
+同时无论开关，背后 / 屏幕外粒子都已经不可见 ⇒ 引擎 / CS 自身剔除 + 硬件深度测试已经接管可见性。
+
+**判定**：自建剔除**没有收益**，项目不需要它。`Upscaling::EncodeTexture` 计时为何累积**未确认**：
+最可能是逐发射器 cull 这个额外 compute pass 让 GPU 时间戳边界移动，剔除耗时被记到紧随其后的
+upscaling pass 上；也可能是 profiler pass 计时与逐发射器 `BeginPass/EndPass` / 间接绘制交互。
+但不再为它投入 —— 没有收益的优化不值得换一个来源不明的性能异常。
+
+**处置**：剔除整块再次注释（面板开关一并隐藏），`Settings::FrustumCulling` 默认 `false` 且不再读取。
+细节与恢复方法见 [design/culling-indirect.md §20.16](../design/culling-indirect.md)。
+
+---
+
+## 20. 方案 B 落地后的持续掉帧（2026-10-23，四项代码审查发现）
+
+用户实机反馈：**进游戏后大量掉帧**，同时**鼠标消失**（见
+[`menu-input.md`](./menu-input.md)）。代码审查（外部 review）列出四条，本章记录三条
+性能相关的核实与处置。
+
+> 处置原则：**逐条核实后再改**，不盲从。每条都给了「为什么成立」的机制与「怎么量的」。
+
+### 20.1 [P1] 每帧阻塞式回读引擎 per-frame 缓冲 ⇒ 持续掉帧
+
+**机制**：`GPUParticles::ResolveCameraMatrices()` 每帧调用 `ReadEnginePerFrameBuffer()`，
+后者是 `CreateBuffer → CopyResource → Map(D3D11_MAP_READ) → Release`。
+紧跟拷贝的**阻塞式** `Map` 必须等 GPU 走到队列里的那一点，于是 **CPU 每帧都等一次 GPU**，
+CPU/GPU 并行被彻底打掉。
+
+**为什么它一直存在**：§39.11 为了「零推导」把**每帧回读**定为矩阵的参考源，
+并在同章标注了代价：「参考源现在每帧做一次 `CopyResource` + `Map` 的 staging 回读（4 KiB），
+会引入 CPU–GPU 同步……**定案后应改为一次性取矩阵**」。
+而项目自己的 [`debug-probes.md` §17.4](./debug-probes.md) §17.11.2 早就写着纪律：
+「那条 `CopyResource + Map` 会停顿管线，**只允许出现在 1/30 帧的日志里**」。
+矩阵问题定案（§39.12 / §40）之后，这条每帧回读**没有**被撤掉 —— 属于规范外的残留。
+
+**处置**：改用 **CS 已经维护的 CPU 侧镜像** `globals::game::frameBufferCached`
+（引擎每次 `Unmap` per-frame 缓冲时，CS 的 hook 都会把内容拷一份）。
+它就是**引擎写进那个缓冲的同一批字节**，所以答案不变，代价归零：
+
+| | 旧（每帧回读） | 新（CPU 镜像） |
+|---|---|---|
+| 取源 | GPU 缓冲的 staging 回读 | `frameBufferCached.data`（引擎 unmap 时的 CPU 侧拷贝） |
+| 字节 | 同一批 | 同一批 |
+| 代价 | 每帧一次 CPU–GPU 同步 | 0 |
+| 失效场景 | 读失败 → 保留上一帧矩阵 | 镜像为空（全零）→ **回退**到旧回读路径 |
+
+镜像为空的判据用 `HasUsableProjection()`（两个矩阵全零 ⇒ 不可用）。
+真出现这种情况时仍然走原来的 staging 回读，所以**最坏情况与改动前一致**。
+
+### 20.2 [P1] 像素着色器每片元写 UAV ⇒ 出货路径丢掉 early-Z
+
+**机制**：`RenderPS.hlsl` 的 clip probe 让**每个片元**往两个 `RWByteAddressBuffer`
+写 5 个 word。D3D11 的规则是：**像素着色器写了 UAV，深度测试就必须放在着色器之前**，
+于是整个粒子 pass 失去 early-Z 拒绝；而且所有重叠的片元在**同一个地址**上串行。
+这些写在**出货路径**上，**每帧、每个粒子片元**都发生（探针开关管不着它）。
+
+**处置**：clip probe 拆成**独立的 shader 变体**（`GPUPARTICLES_CLIP_PROBE`）：
+
+| 变体 | 定义 | 用途 |
+|---|---|---|
+| `renderPS` | — | 出货路径，**不声明任何 UAV** |
+| `renderPSPremultiplied` | `GPUPARTICLES_PREMULTIPLIED` | 出货路径（预乘） |
+| `renderPSProbe` | `GPUPARTICLES_CLIP_PROBE` | 探针 |
+| `renderPSPremultipliedProbe` | 两者 | 探针（预乘） |
+
+探针变体只在**面板勾了 `Clip Probe (GPU position readout)` 且当帧是 1/30 诊断帧**时绑定；
+其余时间绑出货变体。UAV 的绑定 / 清零 / 回读也跟着这个条件走 ——
+探针没跑时缓冲里是上一帧的值，回读它只会报告一个过期帧。
+
+> 代价：feature ini 版本从 `1-5-0` 抬到 **`1-6-0`**，`cs-check-shaders.bat` 的 stage 列表
+> 从 12 项变 **14 项**。shader 集合变了 ⇒ 数据包必须跟着换，旧数据包会被大声拒绝。
+
+### 20.3 [P2] 每 30 帧自动跑阻塞读回 ⇒ 周期性卡顿
+
+**机制**：`diagFrame = (frameIndex % 30) == 0` **无条件**成立，它同时触发了
+计数读回、逐发射器窗口读回、clip probe 读回 —— 每一次都是 `Copy → Map` 的阻塞。
+60 fps 下约**每半秒**一轮，即使游戏菜单没开、没人看任何读数。
+
+**处置**：把「谁在读」和「什么时候读」拆开：
+
+* `diagFrame` 仍然每 30 帧成立 —— 它只管**日志行**（打印不阻塞）；
+* 阻塞读回改为 `readbackCounts = countReadbackRequested && diagFrame`：
+  **只有面板开着（面板每帧请求）且落在 1/30 帧上**才跑；
+* clip probe 的回读只跟着探针变体的绑定走（§20.2）。
+
+面板的读数因此最多滞后 0.5 s，这是诊断读数可以接受的代价。
+
+### 20.4 核实后的结论与验收
+
+| 改前 | 改后 |
+|---|---|
+| 每帧一次 CPU–GPU 同步 | **0**（镜像为空时才回退到回读） |
+| 每帧每片元写 UAV | **0**（出货变体不声明 UAV） |
+| 每 30 帧无条件阻塞读回 | 仅面板打开时、每 30 帧 |
+
+**实机验收（交给用户）**
+
+1. 进游戏 → **鼠标能用**、能点选项、能转视角（若仍不能，见 [`menu-input.md`](./menu-input.md)）。
+2. 粒子开着 → 帧率应**明显回升**，且**没有每半秒一次的尖峰**。
+3. 粒子不动 → 帧率与升级前同量级。
+4. 勾上 `Clip Probe (GPU position readout)` → 日志出现 `DIAGV` 行（这行只在探针跑的那帧出现）。
+
+### 20.5 遗留
+
+* **clip probe 现在默认关闭**，附件 overlay 的第二个十字（GPU 位置）默认不画 ——
+  需要时在 Debug 区勾选。CPU 侧的十字一直画。
+* 矩阵改成取 CPU 镜像后，**实机需要确认粒子仍然落在正确的位置**（§39.11 那一整套矩阵结论
+  是用回读量的）。若粒子位置不对，看 `DIAG` 行的 `b1MatchesB12` 与 `pairDiff`。
+
+---
+
+## 21. 诊断周期工作与面板门控（2026-10-24）
+
+**机制**：诊断这一侧有四类**周期性**工作，原来的触发条件都不看「面板在不在」：
+
+| 工作 | 原来 | 代价 |
+|---|---|---|
+| 计数 + 逐发射器窗口读回 | `countReadbackRequested && diagFrame` | `Copy → Map` 阻塞 |
+| 全屏测量（`Measure On Screen`） | `diagFrame && screenMeasureRequested` | 全屏 resolve + 两次 `Copy` + CPU 全像素比对 |
+| clip probe | `diagFrame && clipProbeRequested` | 像素着色器写 UAV ⇒ 该帧丢 early-Z |
+| `DIAG` / `DIAGM` / `DIAGE` / `DIAGA` 日志 | `diagFrame` | 每 30 帧格式化 + 写日志（`flush_on(info)` ⇒ 每行都 flush） |
+
+`screenMeasureRequested` / `clipProbeRequested` 是**粘性 checkbox**：勾过一次就一直是真的，
+所以**关掉菜单之后**全屏 Copy/Map/CPU 像素循环照样每 30 帧跑一轮；日志那一组更是
+完全不依赖面板，菜单关着也每半秒写一批。
+
+**处置**：所有昂贵诊断统一挂到**一个**门控上：
+
+* `GPUParticles::diagnosticsPanelVisible` —— 由 `DrawSettings()` 置位，而 `DrawSettings()`
+  只在**这个 feature 的面板被绘制**时运行，所以它就是「面板在不在」的信号；
+* `Draw()` 里再叠一个**实时**检查 `globals::menu->IsEnabled`（菜单是否开着）。
+  只靠置位标志不够：标志只会被置上，面板关掉后它仍然是 true；
+* 合并成一个 `diagnosticFrame = diagFrame && panelVisible`，四类工作全部改用它。
+
+面板读数的节奏没变（仍是 1/30 帧、最多滞后 0.5 s），但**没有人看着的时候一项都不跑**。
+
+### 21.1 探针读数不再逐帧翻成 n/a
+
+非测量帧原来会把 `probeParticleValid` 清掉，于是面板在两次测量之间显示 `n/a`，
+读数在「有值」和「n/a」之间跳。改为：**没有测量的帧保留上一次的有效读数**，
+只在**它描述的东西被重建**时失效 —— 池/缓冲重建（`CreateParticleBuffer()` →
+`InvalidateParticleProbes()`）与发射器重建（定义本身是新建的）。
+
+### 21.2 相机失败路径不再上传零矩阵
+
+`ResolveCameraMatrices()` 在「CPU 侧镜像为空 **且** staging 回读失败」时只 `warn` 一句，
+把**零矩阵**留在块里继续上传，调用方还把 `lastPerFrameValid` 置 true ——
+零矩阵被当成「这一帧的有效矩阵」上报。改为：函数返回**可用性**，
+失败时调用方用**上一次的有效块**（矩阵与 `kPerFrameFlagTerrainViewProj` 选择位一起恢复），
+连一次有效块都没有就**跳过本帧 draw**。
+
+### 21.3 结论与验收（实机交给用户）
+
+**已移除的是正常渲染路径上的周期性工作**；这**不是**「用户卡顿的唯一根因」的证明 ——
+本节只记录代码层面确定存在的周期工作及其移除。
+
+1. 不开菜单、正常游戏 60 s：日志**不应**出现 `DIAG` / `DIAGM` / `DIAGE` / `DIAGA` 行，
+   也不应有 `DIAGR`（全屏测量）行；
+2. 开菜单并选中 GPUParticles 面板：这些行**应当**每 30 帧出现一次；
+3. 勾 `Measure On Screen` 后关掉菜单：全屏测量行停止出现；
+4. 勾 `Clip Probe` 后关掉菜单：不再有 clip probe 的 `DIAGV` 行；
+5. 面板上的 `particle (...)` 读数在两次测量之间**不再**翻成 `n/a`。

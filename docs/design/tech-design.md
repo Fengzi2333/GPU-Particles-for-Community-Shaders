@@ -24,15 +24,15 @@
 
 > ①~③ 是 compute，④ 可选，⑤ 是 draw。
 
-**流水线落地情况（2026-09-30）**
+**流水线落地情况（末次更新 2026-10-22）**
 
 | 阶段 | 状态 | 落地物 |
 |---|---|---|
-| ① 发射 | ✅ | `SimulateCS.hlsl`（**无** deadList：死亡即按 emitter 参数重发射） |
-| ② 模拟 | ✅ | 同上 |
-| ③ 剔除 | ✅ **本轮新落地** | `CullCS.hlsl` + `GPUParticles::VisibleList` + 间接参数（详见 **§5.8**） |
-| ④ 排序 | ⬜ 未做 | additive 顺序无关，**刻意跳过**；alpha / premultiplied 才需要（§5.4） |
-| ⑤ 渲染 | ✅ | `RenderVS.hlsl` / `RenderPS.hlsl` + **`DrawInstancedIndirect`**（本轮由全量 `DrawInstanced` 升级而来） |
+| ① 发射 | ✅ | `EmitCS.hlsl`：按 `SpawnRate` **精确发射**，从 **freelist** 取空槽位（见 [发射池](./emission-pool.md) D1/D2） |
+| ② 模拟 | ✅ | `SimulateCS.hlsl`：积分运动 + 生命周期；死亡时 `maxLife = 0` 并把槽位 **push 回 freelist**（一帧延迟回收，天然避开同帧 append/consume 竞争） |
+| ③ 剔除 | ✅ 已实现，**当前停用** | `CullCS.hlsl` + `GPUParticles::VisibleList` + 间接参数：2026-09-30 落地，**2026-10-18 实机后整块停用**（引擎 / CS 自身剔除 + 硬件深度测试已覆盖可见性；开启时 `Upscaling::EncodeTexture` 计时出现未解释的累积）—— 代码保留注释，见 **§5.8** |
+| ④ 排序 | ✅ 已实现 | **按相机距离分桶的计数排序**（自研 D3D11 GPU 排序）：每个需要排序的发射器一份，4 个 compute pass，见 [`design/depth-sorting.md`](./depth-sorting.md) |
+| ⑤ 渲染 | ✅ | `RenderVS.hlsl` / `RenderPS.hlsl` + **`DrawInstanced`**（间接绘制路径随 ③ 一同停用，当前走全量实例绘制） |
 
 ### 5.2 模块 1：粒子状态缓冲（两级数据架构）
 
@@ -69,18 +69,18 @@ struct EmitterData {
 
 #### 5.2.1 实现现状与「方向 A」扩展（2026-09-29）
 
-上面是**目标形态**。已落地的 MVP 版本（`src/Features/GPUParticles.h` 的 `EmitterData`，112 B，过 `STATIC_ASSERT_ALIGNAS_16`）只覆盖了其中一部分：
+上面是**目标形态**。已落地的版本（`src/Features/GPUParticles.h` 的 `EmitterData`，**288 B**，过 `STATIC_ASSERT_ALIGNAS_16` 与逐字段 `offsetof` 断言）只覆盖了其中一部分；**当前的完整布局以 [发射形状与每发射器贴图 §2.5](./emitter-shapes.md#25-gpu-数据与绑定) 为准**（本表只列概念对照）：
 
-| 目标字段 | MVP 实现 | 方向 A 扩展 |
+| 目标字段 | 当前实现（2026-10-18） | 备注 |
 |---|---|---|
-| `blendMode` | C++ 侧固定 Additive（不进 GPU 缓冲） | 不变 |
-| `textureIndex` | ❌ 无（PS 为程序化圆形软衰减） | **任务 1**：CPU 侧贴图池索引 |
-| `shape` | 只用 `position` / `radius`（球体发射） | 不变 |
-| `emissionRate` | `spawnRate` 已解析但**未生效**（"死亡即重发"，见 §5.3） | 留待性能阶段（PLAN §17） |
-| `colorOverLifetime[4]` | `colorStart` / `colorEnd` 两段线性 | **任务 3**：升级为 `colorKeys[4]` |
-| `sizeOverLifetime[4]` | `sizeStart` / `sizeEnd` 两段线性 | **任务 3**：升级为 `sizeKeys[4]` |
-| `worldTransform` | `position` + `FrameBuffer::CameraView`（读 `b12`） | 不变 |
-| `softParticleDepthScale` | ❌ 无 | **任务 2**：`softness` + `softenNearFade` |
+| `blendMode` | ✅ 每发射器 Additive / Premultiplied（CPU 侧 blend state + PS 变体） | Alpha 仍缺（需排序） |
+| `textureIndex` | ✅ 每发射器贴图注册表索引，DDS 按路径去重 | 见 [发射形状与每发射器贴图](./emitter-shapes.md) |
+| `shape` | ✅ 数据驱动：Sphere / Box / Cone / Cylinder / PointCloud；Volume·Surface 可组合 | 同上 |
+| `emissionRate` | ✅ 余数累加 + Time / Distance / Burst 三模式 | 见 [发射池](./emission-pool.md) |
+| `colorOverLifetime[4]` | ✅ `colorKeys[4]` | |
+| `sizeOverLifetime[4]` | ✅ `sizeKeys[4]` | |
+| `worldTransform` | `position` + 世界坐标粒子；形状局部系由 `direction` 决定 | 没有独立的 per-emitter 变换矩阵 |
+| `softParticleDepthScale` | ✅ `softness` + `softenNearFade` | |
 
 **布局铁律**（违反了就会出现"参数看起来乱掉"的诡异现象）：
 
@@ -104,17 +104,32 @@ struct EmitterData {
 ### 5.4 模块 3：粒子渲染（形态与混合双维度可插拔）
 
 **维度 A：渲染形态（render mode）** —— 可扩展枚举：
-`billboard（第一版） / cross-billboard / ribbon / mesh`
+`billboard（已实现） / cross-billboard / ribbon / mesh`（后三者**未实现**，装载时告警并保持 billboard）
 
 **维度 B：混合模式（blend mode）—— 决定是否需要排序**：
 
 | 混合 | 是否排序 | 处理 |
 |---|---|---|
-| **Additive**（光柱 / 光团 / 魔法） | ❌ 不需要 | 直接 `DrawIndirect`，fast path |
-| **Alpha / Premultiplied**（烟雾 / 灰尘） | ✅ 必须 back-to-front | 每帧 **GPU Radix Sort**（如 AMD FidelityFX Parallel Sort）按 view-space 深度排序；或 Weighted Blended OIT 近似 |
+| **Additive**（光柱 / 光团 / 魔法） | ❌ 不需要 | 直接实例绘制，fast path |
+| **Premultiplied**（烟雾 / 灰尘） | ✅ 需要 | 预乘变体 + `ONE / INV_SRC_ALPHA`，**并按距离排序**（见下） |
+| **Alpha**（普通半透明） | ✅ 需要 | `SRC_ALPHA / INV_SRC_ALPHA`，**并按距离排序**（见下） |
 
-> - **MVP 决定（已定，见 §9）**：第一版**只实现 `Additive`**，天然规避排序难题；`Alpha` / `Premultiplied` 留到"能力扩展"阶段。
-> - **软粒子（soft particle）**：像素着色器采样 CS 场景深度，与粒子片元深度做差做边缘淡出 —— 体积光的必要前提（MVP 之后）。
+> - **当前状态（2026-10-23）**：三种混合模式**全部落地**；排序子系统已实现
+>   （自研 D3D11 计数排序，**不是** GPU Radix Sort —— FidelityFX Parallel Sort 没有 DX11 后端，
+>   见 [`design/depth-sorting.md`](./depth-sorting.md) §2）。
+> - **排序的粒度是「每个渲染组」**：一个组 = 一组**共享同一次 draw** 的发射器，
+>   组键 = （混合模式 × 深度状态）。组内所有发射器**共享一份直方图与一份每桶计数器**，
+>   粒子在**同一张列表**里按深度交错 —— 所以两个 alpha 发射器重叠时不再「后画的盖先画的」。
+>   `Additive` 顺序无关，不成组，保持逐发射器 draw。
+>   组级 draw 没有「当前发射器」，所以每发射器参数改放**按 `emitterIndex` 索引的结构化缓冲**
+>   （`EmitterRenderData`，192 B），精灵贴图改放**一张 `Texture2DArray`**（每个 DDS 一个切片）。
+>   详见 [`design/depth-sorting.md`](./depth-sorting.md) §3.3 / §4。
+> - **TEMPORARY（2026-10-24）**：跨发射器的**共享列表已停用** —— 组现在只装一个发射器，
+>   上面那条「同一张列表里按深度交错」**当前不成立**，实际是每发射器各自排序
+>   （每发射器自己的 back-to-front 仍然正确）。
+>   机制与代码全部保留，见 [`issues/global-alpha-sorting.md`](../issues/global-alpha-sorting.md)。
+> - **MVP 决定（已定，见 §9）**：第一版**只实现 `Additive`**，天然规避排序难题 —— 这条是历史，仍然成立。
+> - **软粒子（soft particle）**：像素着色器采样 CS 场景深度，与粒子片元深度做差做边缘淡出 —— 体积光的必要前提（**已落地**，见 §5.4.1）。
 
 #### 5.4.1 软粒子实现（2026-09-29 复核：CS 已把深度绑到 PS `t17`）——**2026-10-08 修订：UV 改走 `positionCS`，并新增深度遮挡**
 
@@ -199,17 +214,42 @@ color *= fade;
    软粒子当帧 `fade` 行为不可信。`GPUParticles::Draw()` 因此打**一行**诊断（DSV 是否拿到、
    两个深度状态是否建好、`t17` 与 DSV 是否同资源）并在结束后重绑 `t17`。
 
-**三种混合的具体含义与取舍**（= 配置文件 `BlendMode` 字段的可选值，**写进公开文档**）：
+**统一材质契约（2026-10-25）**：输入为直 alpha DDS，RGB 为颜色、alpha 为透明度。加载时在线性光里预乘一次，再统一 resize、生成 mip 与采样；每 DDS 只存一份表示。颜色键透明度、形状与淡出同样缩放预乘 RGB 和 alpha。混合模式只决定与目标颜色的合成：Additive 为 `P + dst`，Alpha/Premultiplied 为 `P + dst * (1-a)`。旧 Additive 忽略贴图 alpha 的行为不是兼容标准。黑边仍待 GUI 差异诊断，不以统一表示本身宣称解决。
 
-| `BlendMode` | D3D11 混合设置 | 语义 | 是否需要排序 | MVP |
+下表及其后解释保留早期实现背景，涉及直 alpha 输出、逐发射器排序、Additive 忽略 alpha 和“只能压暗”的描述已过时；当前排序见[深度排序设计](./depth-sorting.md)，诊断状态见[混合问题记录](../issues/blending-modes.md)。
+
+**早期三种混合说明**：
+
+| `BlendMode` | D3D11 混合设置 | 语义 | 是否需要排序 | 现状 |
 |---|---|---|---|---|
-| `Additive` | `SrcBlend = ONE`，`DestBlend = ONE`，`BlendOp = ADD` | 颜色能量**叠加**（`src + dst`），只增亮不遮挡。适合火焰 / 光柱 / 魔法 / 发光烟 | ❌ **不需要**（顺序无关，天然正确） | ✅ **默认，MVP 唯一实现** |
-| `Alpha` | `SrcBlend = SRC_ALPHA`，`DestBlend = INV_SRC_ALPHA` | 标准半透明混合，粒子可遮挡背景。适合普通烟雾 / 灰尘 / 落叶 | ✅ **必须** back-to-front | ⏳ 后续（依赖 GPU Radix Sort） |
-| `Premultiplied` | `SrcBlend = ONE`，`DestBlend = INV_SRC_ALPHA` | 预乘 alpha（贴图 RGB 已乘 A）。边界**无 halo**、叠加结果比 `Alpha` 更正确，是"有遮挡需求"时的首选 | ✅ **必须**排序 | ⏳ 后续（依赖 GPU Radix Sort） |
+| `Additive` | `SrcBlend = ONE`，`DestBlend = ONE`，`BlendOp = ADD` | 颜色能量**叠加**（`src + dst`），只增亮不遮挡。适合火焰 / 光柱 / 魔法 / 发光烟 | ❌ **不需要**（顺序无关，天然正确） | ✅ **默认** |
+| `Alpha` | `SrcBlend = SRC_ALPHA`，`DestBlend = INV_SRC_ALPHA` | 标准半透明混合，粒子可遮挡背景。适合普通烟雾 / 灰尘 / 落叶 | ✅ **必须** back-to-front | ✅ **已实现（2026-10-22）**：按相机距离分桶排序（[`design/depth-sorting.md`](./depth-sorting.md)）；直 alpha 正是 `RenderPS.hlsl` 本来就输出的，**无需 shader 变体** |
+| `Premultiplied` | `SrcBlend = ONE`，`DestBlend = INV_SRC_ALPHA` | 预乘 alpha（shader 把贴图 RGB 乘上它自己的 A）。**对直 alpha 贴图与 `Alpha` 逐像素等价**（见下方说明） | ✅ **必须** back-to-front | ✅ **已实现（2026-10-08 的 shader 变体 + 2026-10-22 的排序）** |
 
-> ⚠️ **未排序就直接用 `Alpha` / `Premultiplied` 会穿帮**：远处粒子的片元可能后绘制而覆盖近处粒子，出现"前后错乱"。
-> 因此二者的实现前置条件是**先完成 GPU Radix Sort**（§5.4 维度 B），不可与 MVP 一起上线。
-> MVP 选 `Additive` 的理由：**顺序无关** → 免排序 → 方案最短，先把"配置 → 模拟 → billboard"闭环跑通。
+> **排序的落地**（2026-10-22）：alpha 与 premultiplied 都需要 back-to-front，所以两者**一并排序**。
+> 排序是**每发射器**一份（粒子池硬分区，发射器各占一段），4 个 compute pass：
+> 构建槽位表与距离键 → 计数直方图 → 桶偏移扫描 → 散布成有序列表。
+> 算法、缓冲、绑定规则与已知限制见 **[`design/depth-sorting.md`](./depth-sorting.md)**。
+>
+> **已知限制**：排序范围是**单个发射器内部**。两个 alpha 发射器在屏幕上重叠时，
+> 仍是「后画的盖先画的」，与深度无关 —— D3D11 一次 draw 只能绑一个混合状态与一张贴图，
+> 要真正按深度交错就得把整个 alpha 组合并成一次 draw（Per-Emitter 参数改 `StructuredBuffer`
+> + 贴图改 `Texture2DArray`），本轮不做。
+>
+> **排序失败即退回 additive**：shader 编译失败、缓冲缺失、或面板 `Depth Sort` 开关关掉时，
+> alpha / premultiplied 发射器退回 additive 绘制（错但稳定），并打一次日志。
+>
+> **`Alpha` 与 `Premultiplied` 对直 alpha 贴图等价（2026-10-22 核实）**：两者的合成公式分别是
+> `src.a·src + (1−src.a)·dst` 与 `src + (1−src.a)·dst`，而 premultiplied 变体的 PS 输出是
+> `src·src.a`。代回去两者得到**同一个表达式** —— 普通 DDS 就是直 alpha，所以这两个模式
+> **渲染出的像素完全相同**。此前「premultiplied 边界无 halo、是无遮挡需求时的首选」的说法不成立：
+> halo 来自**贴图 RGB 在低 alpha 处没有同步衰减**，而不是来自混合公式，换模式不会改变它。
+>
+> **alpha 模式只能把场景压向贴图，不能提亮**：合成结果永远落在 `dst` 与 `src` 之间。
+> 当贴图自身亮度低于背景时（例如 `Color0 = 255,56,96` 的感知亮度约 0.40，浅色天空约 0.77），
+> 粒子区域必然比背景暗，半透明的一圈边缘会读作**暗边 / 发黑**。这是混合公式的数学性质，不是
+> 实现缺陷；规避办法是给 alpha 粒子用**亮度不低于背景**的颜色（白、淡彩），或改用 `Additive`。
+> 完整诊断见 [`issues/blending-modes.md`](../issues/blending-modes.md)。
 
 ### 5.5 模块 4：内容接口（数据驱动，mod 作者入口）
 
@@ -230,38 +270,55 @@ color *= fade;
 > 注：feature 自身的**开关 / 全局缩放**等运行期设置仍走 CS 框架强制的 JSON（`LoadSettings`/`SaveSettings`），
 > 与 emitter 内容 ini **互不干扰**：JSON 管"用不用、整体多大"，ini 管"长什么样、怎么动"。
 
-#### 5.5.2 emitter INI schema（MVP 字段集）
+#### 5.5.2 emitter INI schema（当前字段集，2026-10-22 对齐）
+
+> 与现网 `package/SKSE\Plugins\GPUParticles\Emitters\default.ini` 一一对应；带 `【未实现】` 的键在装载时会**告警并回退**。
 
 ```ini
 [Emitter]
 Name         = fire_pillar          ; 显示名（唯一标识，重名则后者覆盖）
 Texture      = textures\effects\gpuparticles\fire.dds   ; 粒子贴图（空则不采样，纯色片）
-MaxParticles = 4096                 ; 该 emitter 的粒子槽位上限
-BlendMode    = Additive             ; Additive | Alpha | Premultiplied（MVP 仅 Additive 生效）
-RenderMode   = Billboard            ; Billboard | CrossBillboard | Ribbon | Mesh（MVP 仅 Billboard）
+MaxParticles = 4096                 ; 该 emitter 想要的槽位数（**请求值**，实际配额由全局池 FCFS 分配）
+BlendMode    = Additive             ; Additive | Premultiplied | Alpha 全部已实现；后两者会先按距离排序
+DepthTest    = Inherit              ; Inherit | On | Off —— 是否被场景几何遮挡（硬件深度测试）
+RenderMode   = Billboard            ; 【未实现】CrossBillboard | Ribbon | Mesh —— 装载告警并保持 Billboard
 
 [Emission]
-SpawnRate    = 256                  ; 每秒发射数
+SpawnRate    = 256                  ; 每秒发射数（Time 模式，余数累加器）
+SpawnRateDistance = 0.0             ; Distance 模式：每移动 1 世界单位发几个（与 SpawnRate 叠加，不替代）
+MaxSpawnPerFrame = 64               ; 单帧发射上限（只夹速率，**不夹爆发**）
+
+[Burst]
+Count        = 0                    ; 一次爆发发几颗（0 = 关闭爆发）
+Interval     = 1.0                  ; 自动爆发的间隔（秒）
+Cycles       = -1                   ; 自动爆发次数：-1 无限 / 0 不自动发 / N 发 N 次；手动触发不受此限
 
 [Life]
 LifeMin      = 0.5                  ; 最短寿命（秒）
 LifeMax      = 2.0                  ; 最长寿命（秒）
 
 [Shape]
-Type         = Sphere               ; Point | Sphere | Box | Cone
-Position     = 0,0,0                ; 发射原点（世界坐标；后续支持绑定游戏对象）
-Radius       = 16                   ; Sphere 半径
-; Box  时用 HalfExtents = x,y,z
-; Cone 时用 Angle = 度 与 Direction
+; 数据驱动；下列键为通用键，具体形状只决定默认 Mode 与所需参数。
+Type         = Sphere               ; Sphere | Point | Box | Cone | Cylinder | PointCloud | 【未实现】Mesh(预留)
+Position     = 0,0,0                ; 形状锚点（世界坐标；Sphere/Box 为中心，Cone/Cylinder 为底面中心）
+Radius       = 16                   ; Sphere 半径；Cone / Cylinder 底面半径
+HalfExtents  = 8,8,16               ; Box 半边长（局部轴；Direction 为 +Z）
+Height       = 64                   ; Cone / Cylinder 高度
+Angle        = 0                    ; Cone 半角（度）；> 0 时由 Height 推导 Radius
+Mode         = Volume               ; Volume | Surface | Volume|Surface | Both；可加 Sequential
+SurfaceBias  = 0.5                  ; 两者都开时表面采样占比（= 选表面的概率）
+Scale        = 1,1,1                ; PointCloud 点坐标缩放
+Jitter       = 0                    ; PointCloud Volume 抖动半径
+Cloud        =                       ; PointCloud CSV（相对 Data），一行一个 x,y,z
 
 [Velocity]
 SpeedMin     = 40                   ; 初速度下限
 SpeedMax     = 80                   ; 初速度上限
-Direction    = 0,0,1                ; 主方向
+Direction    = 0,0,1                ; 主方向（同时是形状局部系的 +Z）
 Spread       = 0.5                  ; 0..1 锥形扩散（0 = 完全同向，1 = 半球随机）
 
 [Forces]
-Gravity      = 0,0,-98              ; 恒定加速度（世界坐标）
+Gravity      = 0,0,-98              ; 恒定加速度（世界坐标）；【未实现】阻力 / 湍流
 
 [Appearance]
 ; —— 尺寸：优先四点曲线 Size0..3（t = 0 / 1/3 / 2/3 / 1），否则回退两点 SizeStart/SizeEnd ——
@@ -287,8 +344,8 @@ SoftenNearFade = 0                  ; 粒子视深度小于该值时整体淡出
 
 | 数据 | 归属 | 存法 |
 |---|---|---|
-| `Name` / `Texture` / `BlendMode` / `RenderMode` / `MaxParticles` | **Per-Emitter**（CPU 侧资源 + 渲染状态） | C++ 成员，不进 GPU buffer |
-| `Shape.*` / `Velocity.*` / `Forces.*` / `Emission.*` / `Life.*` / `Appearance.*` | **Per-Emitter**（GPU 参数） | `EmitterData` 常量/结构化缓冲，**不进** `ParticleData` |
+| `Name` / `Texture` / `BlendMode` / `DepthTest` / `RenderMode` / `MaxParticles` | **Per-Emitter**（CPU 侧资源 + 渲染状态） | C++ 成员，不进 GPU buffer |
+| `Shape.*` / `Velocity.*` / `Forces.*` / `Emission.*` / `Burst.*` / `Life.*` / `Appearance.*` | **Per-Emitter**（GPU 参数） | `EmitterData` 常量/结构化缓冲，**不进** `ParticleData` |
 | 每颗粒子的 `position` / `velocity` / `life` / `maxLife` / `size` / `color` / `emitterIndex` | **Per-Particle** | `ParticleData` 结构化缓冲（UAV） |
 
 > 设计意图：粒子只存 `emitterIndex`，改 ini 参数**不必重建粒子缓冲**；多 emitter 时同一份 shader 复用。
@@ -417,7 +474,8 @@ Util::GetCurrentSceneDepthSRV(false);
 
 | 项 | 结论 |
 |---|---|
-| **雾** | 老滚5 为 per-object 距离雾；粒子 shader 需**自己采样 fog 参数混合**（CS `ExponentialHeightFog` 已在 `Prepass()` 上传）。`Particle.hlsl` 已有光照 / IBL / 集群光基础，可续接 |
+| **雾** | ✅ **已落地**：粒子 shader 自己采样 fog 参数混合（`RenderPS.hlsl` 用 `ExponentialHeightFog::GetExponentialHeightFogNoVolumetric`，乘 `fog.w` 的透过率；只走 NoVolumetric 路径）。**未做**：体积雾（volumetric）分支 |
+| **光照 / 阴影** | ⬜ **未做**：粒子目前只有自发光色，**不接收** CS 的方向光 / IBL / 集群光，也不投射阴影。`Particle.hlsl` 已有光照 / IBL / 集群光基础，可续接 |
 | **Bloom** | CS 为 HDR 管线，粒子画到 scene HDR target，Bloom 后处理在其后自然覆盖。前提：画在 Bloom **之前**（scene 阶段，而非 UI 阶段） |
 | **SSAO** | SSAO 基于 GBuffer depth / normal，只作用于**不透明物体**；**透明粒子本就不该受 SSAO**，并非缺陷。ENB 的 SSAO 属 ENB 自有管线，CS 粒子不追求；CS 相关的是自有 SSGI / ScreenSpaceShadows |
 
@@ -430,7 +488,10 @@ Util::GetCurrentSceneDepthSRV(false);
 - 渲染用 `DrawInstancedIndirect`，instance count 取自 visibleList 计数；
 - 收益：背后 / 视锥外的粒子不进 VS，几十万粒子常能剔掉一半以上。
 
-**实现状态（2026-09-30）：✅ 已落地**（编译 / 打包 / 静态验证全通过，实机 fps 对照待跑；全过程见 PLAN.md **§20**）。
+**实现状态（2026-09-30 落地；2026-10-18 实机后停用）**：✅ 已实现，**当前禁用**。引擎 / Community Shaders 自身的
+可见性剔除与硬件深度测试已经覆盖了可见性，自建剔除没有收益；开启时还出现 `Upscaling::EncodeTexture` 计时累积的
+未解释现象。代码整块保留注释，设置项默认 `false` 且不再读取 —— 详见
+[culling-indirect.md](./culling-indirect.md) §20.15（恢复时的适配）与 §20.16（再次停用与结论）。
 
 落地时对上面两处设计做了修正，以实现为准：
 

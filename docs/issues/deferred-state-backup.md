@@ -114,3 +114,96 @@
 - 第 2 类：靠「换回基础 CS 是否复现」区分；
 - 判定为环境侧问题后，**只记录现象与建议，不动手改**（`PLAN §15.3`）。
 
+---
+
+## 附加（2026-10-23）：alpha / premultiplied 的**组级 draw 没有绑定自己的常量缓冲**
+
+> 与 §14.9.1 同族：**「某个 draw 阶段没绑它要读的东西」**。
+> 那次是 VS `b12` 从未绑定；这次是 VS / PS 的 `b0` / `b1` 只在**另一条**绘制路径里绑。
+
+### 1. 触发条件
+
+- 发射器**全部**是 `BlendMode = Alpha`（或全部 `Premultiplied`），且深度排序可用
+  （面板 `DepthSort` 开、排序 shader 与缓冲齐）⇒ **粒子完全不可见**。
+- 混合配置（既有 additive 又有 alpha）⇒ **可能**看起来正常 —— 那是**巧合**，不是保证。
+
+### 2. 根因
+
+`GPUParticles::Draw()` 有两条绘制路径：① additive 逐发射器 draw，② alpha / premultiplied 的
+**组级 draw**。两者读**同一对**常量缓冲（`b0` = 每发射器块、`b1` = 每帧块），
+但绑定**只写在第 ① 条路径里**（原 `VSSetConstantBuffers(0, 2, …)` / `PSSetConstantBuffers(0, 2, …)`
+在 additive 循环体内）。第 ② 条路径拿不到：
+
+- 全 alpha 配置下，additive 循环里每个发射器都被 `continue` 跳过（它们归组级 draw 画），
+  **循环体一次都不执行** ⇒ 那两条绑定从未发生；
+- 组级 draw 本身只绑了 `VSSetShader(renderVSSorted)` 与 `VSSetShaderResources(0, 3, …)`，
+  **一个常量缓冲都没绑**；
+- `SortRenderGroup()` 只动 compute 阶段的绑定，**不能代替** VS / PS；
+- `D3D11ScopedPostFxBackup` **不保存也不恢复 VS 的 CB / SRV**，且它的 `Restore()` 在两条
+  绘制路径**之后**才执行；PS 的 CB 0..1 虽在备份范围内，但备份只保证「画完还原」，
+  **不保证「画之前是我们自己的」**；
+- `Draw()` 末尾还把 VS `b0` / `b1` 手动清空 ⇒ 下一帧同样拿不到。
+
+⇒ VS `b1`（`GPUParticles_CameraView` / `CameraProj` / `CameraPosAdjust`）与 PS `b1`（flags）
+读到的是**引擎遗留**的内容：**用外来矩阵投影**，粒子不知落到何处 ⇒ 不可见。
+
+### 3. 哪个 stage 真的读哪个寄存器（fxc 实测，非推测）
+
+`fxc /Fc` 导出反汇编，看 `dcl_constantbuffer`：
+
+| 变体 | 实际声明的 cbuffer |
+|---|---|
+| `RenderVS.hlsl`（未排序，additive 路径） | `cb0` = `EmitterCB`、`cb1` = `PerFrameCB` |
+| `RenderVS.hlsl` + `GPUPARTICLES_SORTED_LIST`（**组级路径**） | **只有 `cb1`** = `PerFrameCB`（`cb0` 被 fxc 整个剥掉） |
+| `RenderPS.hlsl` | `cb12` = 引擎 `FrameBuffer`、`cb5` / `cb6` = `SharedData`、**`cb1` = `PerFrameCB`** |
+
+⇒ **组级路径必须自己拿到 `b1`**（相机矩阵 + flags），否则投影与 flags 全是外来值。
+
+### 4. 处置
+
+`src/Features/GPUParticles.cpp`（`GPUParticles::Draw()`）：把 `VSSetConstantBuffers(0, 2, …)` /
+`PSSetConstantBuffers(0, 2, …)` 从 additive 循环体内**上提**到两条绘制循环之前
+（与 sprite / render data 的 SRV 绑定放在一起），**一次绑定、两条路径共用**：
+
+- 每条绘制路径在使用前**明确**拿到 VS / PS 需要的常量缓冲，
+  不再依赖「additive 循环有没有跑过」，也不依赖引擎遗留状态；
+- 每发射器的**内容**仍由循环内的 `emitterCB->Update()` 重发 —— 它 Map 的是**同一个**
+  `ID3D11Buffer`（资源不变，只换内容），所以绑定一次就够，不需要逐发射器重绑；
+- 组级 draw 处补注释：排序后的 VS 变体**不读 `b0`**（fxc 已剥离），但仍然绑上，
+  以免将来变体变化时又出现「读了错误的发射器块」这种静默错误。
+
+### 5. 验证
+
+- `tools\cs-build-task.bat` → `TASK_BUILD_EXIT=0`（`GPUParticles.cpp` 重编，零诊断）。
+- `tools\cs-prepare-shaders.bat` → `PREPARE_SHADERS_EXIT=0`。
+- `tools\cs-build-aio.bat` → `AIO_BUILD_EXIT=0`。
+- `tools\cs-build-gpuparticles-addon.bat` → `GPUPARTICLES_ADDON_DONE`，
+  `build\ALL\gpuparticles-addon\` **14 个文件**（11 个 shader + `Shaders\Features\GPUParticles.ini`
+  + `CommunityShaders.dll` + `Emitters\default.ini`）。
+- 三处 DLL **同哈希**（`EB5240D38BFD7657…`，21,559,808 B，2026-10-23 23:10:29）：
+  `build\ALL\Release\`、`build\ALL\aio\SKSE\Plugins\`、`build\ALL\gpuparticles-addon\SKSE\Plugins\`。
+- `build\ALL\gpuparticles-addon.zip` 已刷新（5,156,690 B，**14 条目**，布局与上一版一致；
+  包内 DLL 的 SHA256 与新构建的 DLL 逐位相同）。
+- **本轮未改任何 `.hlsl`**，shader 校验（14 个 stage）未重跑，feature 版本保持 `1-6-0`。
+
+### 6. 实机待验（交给用户，本轮未跑游戏）
+
+1. 用 `build\ALL\gpuparticles-addon\` 覆盖基础 CS 所在 mod
+   （**本轮只改了 DLL**，shader 未动 ⇒ 只需覆盖 `SKSE\Plugins\CommunityShaders.dll`）。
+2. 把全部发射器改成 `BlendMode = Alpha`（或 `Premultiplied`），`DepthSort` 保持开。
+3. **期望看到**：粒子出现在发射源处，并按深度排序合成 —— 而不是「什么都没有」。
+4. 再切回 `Additive` 确认 additive 路径没被这次改动带坏。
+5. 同时看一眼 fps：**掉帧是否同根仍未证实**（见下）。
+
+### 7. 与掉帧的关系：**未证实**
+
+本轮**不声称**掉帧已解决。理论上「外来矩阵 ⇒ 精灵被投影成巨大四边形 ⇒ 巨量 overdraw」
+可以同时解释「粒子不可见 + 源进视锥就掉帧」，但这只是**假设**：
+必须由实机 fps 读数判定，不能由本条修复反推。
+
+### 8. 教训
+
+**每条绘制路径都要自己绑它读的常量缓冲。**「另一条路径反正会绑」不成立 ——
+那条路径可能一次都不执行（`continue` / 早退 / 条件分支）。
+把绑定写在**所有路径之前**，而不是写在某一条路径内部。
+

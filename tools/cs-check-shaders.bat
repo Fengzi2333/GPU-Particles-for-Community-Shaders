@@ -46,7 +46,11 @@ rem Same file again with the compacted list indirection the culled draw path use
 "%FXC%" /nologo /T vs_5_0 /E main /D GPUPARTICLES_VISIBLE_LIST=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_vs_culled.bin" "features\GPUParticles\Shaders\GPUParticles\RenderVS.hlsl" >> "%LOG%" 2>&1
 echo RENDER_VS_CULLED_EXIT=%ERRORLEVEL% >> "%LOG%"
 
-"%FXC%" /nologo /T ps_5_0 /E main /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_ps.bin" "features\GPUParticles\Shaders\GPUParticles\RenderPS.hlsl" >> "%LOG%" 2>&1
+rem Same file again with the depth sorted list the alpha and premultiplied draws use.
+"%FXC%" /nologo /T vs_5_0 /E main /D GPUPARTICLES_SORTED_LIST=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_vs_sorted.bin" "features\GPUParticles\Shaders\GPUParticles\RenderVS.hlsl" >> "%LOG%" 2>&1
+echo RENDER_VS_SORTED_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T ps_5_0 /E main /D PSHADER /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_ps.bin" "features\GPUParticles\Shaders\GPUParticles\RenderPS.hlsl" >> "%LOG%" 2>&1
 echo RENDER_PS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
 rem Same file again with the premultiplied sprite output the Draw() loop selects for
@@ -54,8 +58,41 @@ rem emitters whose INI asks for BlendMode = Premultiplied. A define variant rath
 rem new file, so the packaged shader set is unchanged and no feature ini bump is due -
 rem but it still has to be covered here, because a typo inside that #ifdef would only
 rem ever show up in game.
-"%FXC%" /nologo /T ps_5_0 /E main /D GPUPARTICLES_PREMULTIPLIED=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_ps_premult.bin" "features\GPUParticles\Shaders\GPUParticles\RenderPS.hlsl" >> "%LOG%" 2>&1
+rem
+rem PSHADER is what Util::CompileShader adds for a ps_5_0 target, and Common/Color.hlsli
+rem only declares the lighting helpers (Color::DirectionalLight and the rest) when it is
+rem set. The scene lighting pulls that header in, so the check has to declare it too -
+rem otherwise the check fails on a header the game compiles fine.
+"%FXC%" /nologo /T ps_5_0 /E main /D PSHADER /D GPUPARTICLES_PREMULTIPLIED=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_ps_premult.bin" "features\GPUParticles\Shaders\GPUParticles\RenderPS.hlsl" >> "%LOG%" 2>&1
 echo RENDER_PS_PREMULTIPLIED_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+rem The two clip probe variants. The probe publishes a fragment's position from the pixel
+rem shader into a UAV, and a pixel shader that writes to a UAV costs the whole particle
+rem pass its early-Z rejection - so the probe is a variant of its own and the shipping
+rem draw binds the plain one. Both variants are checked here because a typo inside the
+rem #ifdef would only ever show up in game, and because the DLL now asks for them.
+"%FXC%" /nologo /T ps_5_0 /E main /D PSHADER /D GPUPARTICLES_CLIP_PROBE=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_ps_probe.bin" "features\GPUParticles\Shaders\GPUParticles\RenderPS.hlsl" >> "%LOG%" 2>&1
+echo RENDER_PS_PROBE_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+rem The skylighting variant. The probe visibility - the sky's visibility at the
+rem particle's own position - is only compiled in with the skylighting feature's
+rem define, so this is the only check that covers that code at all. The variant also
+rem pulls in a cross feature header (Skylighting/Skylighting.hlsli), which the
+rem packaged Shaders tree has to resolve.
+rem
+rem A define variant rather than a new file, so the packaged shader set is unchanged
+rem and no feature ini bump is due for it.
+"%FXC%" /nologo /T ps_5_0 /E main /D PSHADER /D SKYLIGHTING=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_ps_skylighting.bin" "features\GPUParticles\Shaders\GPUParticles\RenderPS.hlsl" >> "%LOG%" 2>&1
+echo RENDER_PS_SKYLIGHTING_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+rem The last variant is the one the game compiles when the SSGI, the volumetric
+rem shadow and the skylighting features are ALL loaded: the screen space indirect
+rem light, the shadow map and the probe visibility are only compiled in with their
+rem feature's define, so this is the only check that covers that code at all. It
+rem carries the premultiplied and the clip probe defines as well, because those two
+rem do not touch the lighting.
+"%FXC%" /nologo /T ps_5_0 /E main /D PSHADER /D SSGI=1 /D VOLUMETRIC_SHADOWS=1 /D SKYLIGHTING=1 /D GPUPARTICLES_PREMULTIPLIED=1 /D GPUPARTICLES_CLIP_PROBE=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_ps_premult_probe.bin" "features\GPUParticles\Shaders\GPUParticles\RenderPS.hlsl" >> "%LOG%" 2>&1
+echo RENDER_PS_PREMULTIPLIED_PROBE_EXIT=%ERRORLEVEL% >> "%LOG%"
 
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SimulateCS.hlsl" >> "%LOG%" 2>&1
 echo SIMULATE_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
@@ -65,6 +102,36 @@ echo EMIT_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_cull_cs.bin" "features\GPUParticles\Shaders\GPUParticles\CullCS.hlsl" >> "%LOG%" 2>&1
 echo CULL_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+rem The four depth sort passes (docs/design/depth-sorting.md). They are separate files
+rem rather than define variants of one, because each is a different stage of the same
+rem algorithm and they share SortCommon.hlsli.
+"%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_sort_build_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SortBuildCS.hlsl" >> "%LOG%" 2>&1
+echo SORT_BUILD_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_sort_histogram_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SortHistogramCS.hlsl" >> "%LOG%" 2>&1
+echo SORT_HISTOGRAM_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_sort_scan_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SortScanCS.hlsl" >> "%LOG%" 2>&1
+echo SORT_SCAN_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_sort_scatter_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SortScatterCS.hlsl" >> "%LOG%" 2>&1
+echo SORT_SCATTER_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+rem The fixed world anchor probe (one file, two stages). The pixel stage reads
+rem the directional shadow light data at t98, which a vertex shader cannot
+rem address, so the two halves of the file are selected by the stage define
+rem Util::CompileShader adds (VSHADER / PSHADER). The probe publishes its
+rem numbers into a UAV, so it is a pass of its own and never touches the
+rem shipping particle draw.
+"%FXC%" /nologo /T vs_5_0 /E main /D VSHADER /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_anchor_vs.bin" "features\GPUParticles\Shaders\GPUParticles\ShadowAnchorProbe.hlsl" >> "%LOG%" 2>&1
+echo ANCHOR_PROBE_VS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T ps_5_0 /E main /D PSHADER /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_anchor_ps.bin" "features\GPUParticles\Shaders\GPUParticles\ShadowAnchorProbe.hlsl" >> "%LOG%" 2>&1
+echo ANCHOR_PROBE_PS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "%TEMP%\gp_check_utility_cs.bin" "features\GPUParticles\Shaders\GPUParticles\UtilityShadowProbeCS.hlsl" >> "%LOG%" 2>&1
+echo UTILITY_SHADOW_PROBE_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
 echo === DONE === >> "%LOG%"
 exit /b 0

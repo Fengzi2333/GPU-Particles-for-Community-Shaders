@@ -93,6 +93,15 @@ public:
 	// Directional shadow structured buffer (t98): cascade splits and projections.
 	Buffer* directionalShadowLights = nullptr;
 
+	/**
+	 * @brief The frame the directional shadow data was last uploaded on, 0 if never.
+	 * @details Recorded by the PRODUCER - CopyShadowLightData() - so it is the
+	 * frame the buffer was written on and not a consumer's guess. The GPUParticles
+	 * shadow diagnostic prints it so "the data is stale" can be told apart from
+	 * "the data is wrong" (docs/design/lighting-parameter-audit.md).
+	 */
+	uint32_t directionalShadowLightFrame = 0;
+
 	bool deferredPass = false;
 
 	ID3D11SamplerState* linearSampler = nullptr;

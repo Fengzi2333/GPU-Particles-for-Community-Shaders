@@ -4,6 +4,7 @@
 
 #include "Buffer.h"
 #include "Effects11.h"
+#include "GPUParticles.h"
 #include "Globals.h"
 #include "I18n/I18n.h"
 #include "LinearLighting.h"
@@ -225,6 +226,17 @@ namespace
 	{
 		static void thunk(RE::ImageSpaceManager* a_this, uint32_t a3, RE::RENDER_TARGET a_target, void* a_4, bool a_5)
 		{
+			// The particles are drawn here, before the tone mapping. The scene's
+			// ambient occlusion and its fog are composited into the colour buffer
+			// before this point and read the BACKGROUND geometry's depth, so
+			// particles that were already in the colour buffer inherit the
+			// background's occlusion contour and the background's fog.
+			//
+			// This hook owns the engine call site, so the GPU particles feature
+			// draws through it instead of installing a second patch on the same
+			// instruction.
+			globals::features::gpuParticles.DrawForPostProcess(a_target);
+
 			auto* hdr = &globals::features::hdrDisplay;
 			hdr->RedirectFramebuffer();
 			func(a_this, a3, a_target, a_4, a_5);

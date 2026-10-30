@@ -1,0 +1,16 @@
+{
+    "image_info":  [
+                       {
+                           "prompt":  "Read visible diagnostic UI text in screenshot Temp/debug capture/anchor/Skyrim Special Edition 2026_10_28 15_23_35.png. Focus anchor marker and any numeric data raw VSM, fade, final shadow, light space, producer frames. Is settings menu open? Transcribe clearly readable labels; state absent vs unreadable. Do not invent numbers or infer root cause.",
+                           "url":  "https://matrix-internal-cn.oss-cn-shanghai.aliyuncs.com/user_file_upload_tmp%2F2026-10-28%2F1470dc1c-de54-4c85-a9d2-b4a5443a3041.png?x-oss-credential=LTAI5tKjcNxbSxktvpFqdYgH%2F20261028%2Fcn-shanghai%2Foss%2Faliyun_v4_request\u0026x-oss-date=20261028T072942Z\u0026x-oss-expires=3600\u0026x-oss-signature=ed39e120db18943ce528c1b05091779551266c7f17249f57f98a38953d266a0d\u0026x-oss-signature-version=OSS4-HMAC-SHA256"
+                       },
+                       {
+                           "prompt":  "Read visible diagnostic UI text in screenshot Temp/debug capture/anchor/Skyrim Special Edition 2026_10_28 15_23_41.png. Focus anchor marker and any numeric data raw VSM, fade, final shadow, light space, producer frames. Is settings menu open? Transcribe clearly readable labels; state absent vs unreadable. Do not invent numbers or infer root cause.",
+                           "url":  "https://matrix-internal-cn.oss-cn-shanghai.aliyuncs.com/user_file_upload_tmp%2F2026-10-28%2F36fc7e46-53f5-4da4-ad38-06fccddd7b1d.png?x-oss-credential=LTAI5tKjcNxbSxktvpFqdYgH%2F20261028%2Fcn-shanghai%2Foss%2Faliyun_v4_request\u0026x-oss-date=20261028T072946Z\u0026x-oss-expires=3600\u0026x-oss-signature=71c42802c8eed477728451387c21a4789b6f961d8cb2da60a66477113d5eb898\u0026x-oss-signature-version=OSS4-HMAC-SHA256"
+                       },
+                       {
+                           "prompt":  "Read visible diagnostic UI text in screenshot Temp/debug capture/anchor/Skyrim Special Edition 2026_10_28 15_23_49.png. Focus anchor marker and any numeric data raw VSM, fade, final shadow, light space, producer frames. Is settings menu open? Transcribe clearly readable labels; state absent vs unreadable. Do not invent numbers or infer root cause.",
+                           "url":  "https://matrix-internal-cn.oss-cn-shanghai.aliyuncs.com/user_file_upload_tmp%2F2026-10-28%2F9c7b807f-9fb8-46cd-9f2b-99684900594d.png?x-oss-credential=LTAI5tKjcNxbSxktvpFqdYgH%2F20261028%2Fcn-shanghai%2Foss%2Faliyun_v4_request\u0026x-oss-date=20261028T072949Z\u0026x-oss-expires=3600\u0026x-oss-signature=51a7831a82605f553651e8c374d9ee2ac95b4f60f5496e81f0245b70bac4cc9d\u0026x-oss-signature-version=OSS4-HMAC-SHA256"
+                       }
+                   ]
+}

@@ -149,6 +149,10 @@ float4 GPUParticles_SampleCurve4(float4 keys[4], float t)
 
 ### 16.5 数据布局变化（C++ ↔ HLSL 必须同步）
 
+> ⚠️ **本节是 2026-09-29 的历史推导**（任务 1+2+3 完成时的布局，`sizeof(EmitterData)` = **208 B**）。
+> **当前实况 = 288 B** —— 之后又追加了「发射 / 池」6 个字段（→ 240 B）与「形状」48 B（→ 288 B）。
+> **权威布局见 [发射形状与每发射器贴图 §2.5](./emitter-shapes.md#25-gpu-数据与绑定)**；本节只保留当时的推导过程。
+
 `EmitterData` 在 HLSL 里是 constant buffer 成员（走 16 B 行打包）。任务 1+2+3 完成后的**目标布局**：
 
 | 偏移 | 类型 | 字段 |
@@ -303,3 +307,48 @@ float4 GPUParticles_SampleCurve4(float4 keys[4], float t)
 > 若第 4 条**完全不生效**（边界照旧是硬的）或**粒子整片消失**：按 **§16.3 第 7 条**排查 PS `t17`
 > 是否被别的 pass 改写 —— 回退方案（在 `GPUParticles::Draw()` 里补一行 `PSSetShaderResources(17, ...)`）
 > 已经写在那里，**不需要改 PS 公式**。
+
+### 16.10 颜色来源：发射器颜色 / 精灵颜色（1-7-9）
+
+材质的颜色**只来自一个地方**。这不是"两套流程"，是**一个来源的选择**：
+
+| 开关 `Settings::UseTextureColor` | 材质的颜色 | 实现 |
+|---|---|---|
+| **关**（默认） | **发射器的颜色键** | `sample.rgb = sample.a` —— 精灵是预乘到达的，在这个表示里**白色 == 覆盖率**，所以这一行同时做到「丢掉 DDS 的 RGB、保留形状与覆盖率」 |
+| **开** | **DDS 的 RGB** | `tint.rgb = 1` —— 丢掉发射器的 RGB，**保留它的 alpha** |
+
+发射器的颜色键 = 发射器的 `[Appearance] Color0..3` 曲线，乘上粒子自身的颜色
+（顶点着色器算好，见 `RenderVS.hlsl`）。
+
+**三条不变量**
+
+1. **alpha 永远不动**：DDS 的 alpha 是**覆盖率**，发射器的 alpha 是**寿命与淡出**。
+   来源的选择只动 RGB，两种模式下 alpha 的走向完全一样。
+2. **只有一次 compose**：来源选完之后，compose / coverage / 淡出 / 雾 / 混合是**同一条链**，
+   两种模式的差别**只在链子最前面那一步**。
+3. **决定只有一处**：`ParticleFade.hlsli` 的 `GPUParticles_SelectColourSource`。
+   `RenderPS.hlsl` 在 compose **之前**调用它一次 —— 在 legacy 诊断视图**之后**
+   （那个视图要看到**原始 DDS 采样**，不是被换成白色的那份），在 compose 之前
+   （后面只有一条链）。
+
+**三处例外**（都是**换来源**，不是"再乘一次"）
+
+| 情形 | 规则 | 理由 |
+|---|---|---|
+| 发射器**没有贴图** | 永远用**发射器颜色** | 程序化回退是白色径向衰减，没有自己的颜色可留 |
+| legacy 诊断「Ignore DDS RGB (use emitter colour only)」 | **覆盖**全局开关，强制发射器颜色 | 诊断明确要求发射器颜色，就不该用精灵颜色回答它 |
+| 分阶段诊断的 **fixed input**（固定颜色） | 在发射器颜色模式下**保留** | 否则固定颜色被白色吞掉，诊断就没有可分辨的东西；tint 仍按所选来源处理，颜色键那一段仍被测量 |
+
+**旗标与设置**
+
+- 旗标：`PerFrameData::padding0` 的**第 24 位**（`kPerFrameFlagUseTextureColor`），
+  与其它开关共用同一个备用字，**GPU 结构布局不变**（不新增字段、不加长 buffer）。
+- 设置：`Settings::UseTextureColor`（布尔，默认 `false`），写入社区着色器设置文件；
+  面板在设置区的 `Colour` 段。**全局**，没有逐发射器开关，也没有第二个配置项。
+
+**读这一节时的两个提醒**
+
+- legacy 诊断的「alpha 在颜色里被应用了几次」这一轴**只在精灵颜色模式下有意义**
+  （发射器颜色模式下 DDS 的 RGB 根本不在材质里）。
+- 实机对照步骤、期望现象与局限见
+  [`issues/blending-modes.md` §3.10](../issues/blending-modes.md)。

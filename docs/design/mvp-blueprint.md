@@ -380,6 +380,8 @@ cmake --build --preset=Dev-Fast   rem → build/Dev-Fast/CommunityShaders.dll
   （`float3` = 12 B，参见 `LightLimitFix.h` 的 `PositionOpt { float3 data; uint pad0; }`）：
   `ParticleData` = 64 B（structured buffer 紧凑布局），`EmitterData` = 112 B（cbuffer 每行 16 B），
   两者均过 `STATIC_ASSERT_ALIGNAS_16`。
+  > 这里的 112 B 是 **MVP 当时**的尺寸；**当前 `EmitterData` = 288 B**（发射 / 池 / 形状字段陆续追加），
+  > 权威布局见 [发射形状 §2.5](./emitter-shapes.md#25-gpu-数据与绑定)。
 - 粒子缓冲创建时**显式填零**（`memset` + `D3D11_SUBRESOURCE_DATA`）：D3D11 新建缓冲内容未定义，
   而模拟把 `maxLife == 0` 当作「该槽位从未模拟过」，不填零会在首帧积分垃圾数据。
 - 模拟 pass 结束**显式解绑 UAV 与 CB**，避免同一资源同时作为输出与输入绑定。

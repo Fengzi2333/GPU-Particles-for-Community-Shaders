@@ -78,6 +78,7 @@ void VolumetricShadows::CopyShadowLightData()
 	TracyD3D11Zone(globals::state->tracyCtx, "VolumetricShadows::CopyShadowLightData");
 
 	auto context = globals::d3d::context;
+	bool submittedShadowMap = false;
 
 	{
 		if (!globals::state->HasDirectionalShadows()) {
@@ -182,7 +183,20 @@ void VolumetricShadows::CopyShadowLightData()
 					auto renderer = globals::game::renderer;
 					auto& esramDepthStencil = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kVOLUMETRIC_LIGHTING_SHADOWMAPS_ESRAM];
 
-					ID3D11ShaderResourceView* csSrvs[2]{ shadowView, esramDepthStencil.depthSRV };
+					// The ESRAM shadow map is OPTIONAL. When the engine has none,
+					// the slot is bound with a null view - which reads as zero
+					// depth, and zero is the CLOSEST depth there is, so an
+					// unconditional min() would merge it into every texel and
+					// make the whole shadow map say "fully occluded".
+					//
+					// The shader therefore asks the RESOURCE whether it is
+					// there (a view that is not bound reports no size) and
+					// falls back to the main shadow map alone. A legal depth of
+					// zero in a bound ESRAM map is still merged: the check is
+					// about the input, not about its value
+					// (docs/issues/shadow-sampling.md).
+					ID3D11ShaderResourceView* esramView = esramDepthStencil.depthSRV;
+					ID3D11ShaderResourceView* csSrvs[2]{ shadowView, esramView };
 					context->CSSetShaderResources(0, 2, csSrvs);
 
 					context->CSSetSamplers(0, 1, &linearSampler);
@@ -282,6 +296,10 @@ void VolumetricShadows::CopyShadowLightData()
 						globals::profiler->BeginPass("VolumetricShadows::BlurVMip1");
 						context->Dispatch(mip1Size, (mip1Size + GROUP_SIZE - 1) / GROUP_SIZE, 1);
 						globals::profiler->EndPass();
+						submittedShadowMap = dispatchSize > 0 && downsampleShadowMip0CS && downsampleShadowMip1CS &&
+							blurShadowHorizontalCS && blurShadowVerticalCS && linearSampler &&
+							shadowCopyMip0UAV && shadowCopyMip1UAV && shadowCopyMip0SRV && shadowCopyMip1SRV &&
+							shadowBlurTempMip0UAV && shadowBlurTempMip1UAV && shadowBlurTempMip0SRV && shadowBlurTempMip1SRV;
 
 						// Unbind
 						blurSrvs[0] = nullptr;
@@ -303,6 +321,17 @@ void VolumetricShadows::CopyShadowLightData()
 
 		auto* srv = shadowView ? (shadowCopySRV ? shadowCopySRV : shadowView) : nullptr;
 		SetSharedShadowMapSRV(context, srv);
+
+		// The frame this shadow map was written on. It is recorded by the
+		// PRODUCER - the pass that downsampled and blurred the map - so it cannot
+		// be a consumer's guess dressed up as one. The GPUParticles shadow
+		// diagnostic prints it next to the frame it measured on, which is what
+		// tells "the map is stale" apart from "the map is wrong"
+		// (docs/design/lighting-parameter-audit.md).
+		if (submittedShadowMap && globals::state) {
+			shadowMapFrame = globals::state->frameCount;
+			++shadowMapGeneration;
+		}
 
 		if (shadowView)
 			shadowView->Release();
