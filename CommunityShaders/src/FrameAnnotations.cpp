@@ -2,6 +2,8 @@
 
 #include "State.h"
 #include "Util.h"
+#include "Features/ParticleLightState.h"
+#include "Features/ParticleShadowRuntime.h"
 
 #pragma comment(lib, "dxguid.lib")
 
@@ -142,15 +144,39 @@ namespace FrameAnnotations
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
+	// Reuse the existing local Render hooks. No D3D calls or light dereference while idle.
+	struct LocalShadowWriteScope
+	{
+		bool active;
+		uint32_t frame;
+		uintptr_t light;
+		RE::BSShadowLight* sourceLight;
+		ParticleShadowDiagnostics::WriteLightScope identity;
+		explicit LocalShadowWriteScope(RE::BSShadowLight* source) noexcept :
+			active(ParticleShadowDiagnostics::writeTrace.Active(globals::state->frameCount) && ParticleShadowDiagnostics::writeTrace.producerActive),
+			frame(globals::state->frameCount), light(reinterpret_cast<uintptr_t>(source)), sourceLight(source), identity(active ? light : 0)
+		{
+			ParticleShadowRuntime::EnterLight(sourceLight);
+			if (active) ParticleShadowDiagnostics::RecordWriteLight(frame, ParticleShadowDiagnostics::WriteKind::RenderEntry, light);
+		}
+		~LocalShadowWriteScope()
+		{
+			if (active) ParticleShadowDiagnostics::RecordWriteLight(frame, ParticleShadowDiagnostics::WriteKind::RenderExit, light);
+			ParticleShadowRuntime::ExitLight(sourceLight);
+		}
+	};
+
 	struct BSShadowFrustumLight_RenderShadowmaps
 	{
 		static void thunk(RE::BSShadowLight* light, void* a2)
 		{
-			globals::state->BeginPerfEvent("Spot Light Shadowmaps");
+			const bool annotations = globals::state->frameAnnotations;
+			if (annotations) globals::state->BeginPerfEvent("Spot Light Shadowmaps");
 
+			LocalShadowWriteScope writeScope(light);
 			func(light, a2);
 
-			globals::state->EndPerfEvent();
+			if (annotations) globals::state->EndPerfEvent();
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -160,11 +186,13 @@ namespace FrameAnnotations
 	{
 		static void thunk(RE::BSShadowLight* light, void* a2)
 		{
-			globals::state->BeginPerfEvent("Omnidirectional Light Shadowmaps");
+			const bool annotations = globals::state->frameAnnotations;
+			if (annotations) globals::state->BeginPerfEvent("Omnidirectional Light Shadowmaps");
 
+			LocalShadowWriteScope writeScope(light);
 			func(light, a2);
 
-			globals::state->EndPerfEvent();
+			if (annotations) globals::state->EndPerfEvent();
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -336,6 +364,9 @@ namespace FrameAnnotations
 
 	void OnPostPostLoad()
 	{
+		// These two existing hooks also provide opt-in CPU write attribution.
+		stl::write_vfunc<0xA, BSShadowFrustumLight_RenderShadowmaps>(RE::VTABLE_BSShadowFrustumLight[0]);
+		stl::write_vfunc<0xA, BSShadowParabolicLight_RenderShadowmaps>(RE::VTABLE_BSShadowParabolicLight[0]);
 		if (!globals::state->frameAnnotations)
 			return;
 
@@ -931,10 +962,6 @@ namespace FrameAnnotations
 
 		stl::write_vfunc<0xA, BSShadowDirectionalLight_RenderShadowmaps>(
 			RE::VTABLE_BSShadowDirectionalLight[0]);
-		stl::write_vfunc<0xA, BSShadowFrustumLight_RenderShadowmaps>(
-			RE::VTABLE_BSShadowFrustumLight[0]);
-		stl::write_vfunc<0xA, BSShadowParabolicLight_RenderShadowmaps>(
-			RE::VTABLE_BSShadowParabolicLight[0]);
 
 		stl::detour_thunk<BSBatchRenderer_RenderBatches>(REL::RelocationID(100852, 107642));
 		stl::detour_thunk<Main_RenderDepth>(REL::RelocationID(100421, 107139));

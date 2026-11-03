@@ -31,6 +31,14 @@ if (-not (Test-Path $logs)) { New-Item -ItemType Directory -Path $logs | Out-Nul
 
 # The runner script and the name its log gets.
 $runners = @(
+	@{ Script = 'run_particle_shader_runtime_probe.ps1'; Name = 'shader-runtime-includes' },
+	@{ Script = 'run_particle_shader_retry_probe.ps1'; Name = 'shader-retry-lifecycle' },
+	@{ Script = 'run_particle_lighting_frame_probe.ps1'; Name = 'lighting-frame' },
+	@{ Script = 'run_particle_lighting_sources_probe.ps1'; Name = 'lighting-sources-bindings' },
+	@{ Script = 'run_particle_lighting_point_execution_probe.ps1'; Name = 'lighting-point-execution' },
+	@{ Script = 'run_particle_lighting_material_probe.ps1'; Name = 'lighting-frame-material' },
+	@{ Script = 'run_l3b_probe.ps1';                 Name = 'l3b-point-lighting' },
+	@{ Script = 'run_l3a_lighting_probe.ps1';        Name = 'l3a-lighting' },
 	@{ Script = 'run_lighting_probe.ps1';            Name = 'lighting' },
 	@{ Script = 'run_material_diagnostics_probe.ps1'; Name = 'material-diagnostics' },
 	@{ Script = 'run_colour_source_probe.ps1';       Name = 'colour-source' },

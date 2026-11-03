@@ -2,6 +2,34 @@
 
 #include "Buffer.h"
 
+// Pure producer/consumer contract; exercised directly by the offline CPU regression.
+struct IBLDiffuseAvailability
+{
+	unsigned frame = 0;
+	unsigned mode = 0;
+	bool interior = false;
+	bool valid = false;
+	bool environmentProduced = false;
+	bool skyProduced = false;
+	unsigned environmentGeneration = 0;
+
+	/** @brief Rejects allocated-but-not-captured cubemaps and failed capture/inference compilation. */
+	static constexpr bool HasEnvironmentSource(bool loaded, bool sourceView, bool capturePending,
+		bool captureShader, bool inferenceShader)
+	{
+		return loaded && sourceView && !capturePending && captureShader && inferenceShader;
+	}
+
+	/** @brief Tests the current projection epoch and only the inputs the effective mode reads. */
+	constexpr bool IsReady(unsigned currentFrame, unsigned currentMode, bool currentInterior,
+		bool enabled, bool environmentAvailable, bool skyAvailable, unsigned currentEnvironmentGeneration = 0) const
+	{
+		return enabled && valid && frame == currentFrame && mode == currentMode && interior == currentInterior &&
+			(currentMode >= 2 || (environmentProduced && environmentAvailable && environmentGeneration == currentEnvironmentGeneration)) &&
+			(currentInterior || (skyProduced && skyAvailable));
+	}
+};
+
 struct IBL : Feature
 {
 public:
@@ -91,4 +119,21 @@ public:
 	bool IsManagedByENB() const;
 	/** @brief Returns the diffuse IBL spherical harmonics compute shader, compiling it on first use. */
 	ID3D11ComputeShader* GetDiffuseIBLCS();
+	/** @brief Returns only current-frame, effective-mode diffuse SH inputs, never inherited PS bindings. */
+	std::array<ID3D11ShaderResourceView*, 2> GetParticleDiffuseResources() const;
+
+private:
+	PerFrame GetEffectiveSettings() const;
+	bool IsEnvironmentSourceAvailable() const;
+	// CPU readiness needs only these effective fields, not the aligned GPU payload.
+	struct DiffuseSettingsSnapshot
+	{
+		uint EnableIBL = 0;
+		uint DALCMode = 0;
+	};
+	mutable DiffuseSettingsSnapshot uploadedSettings{};
+	mutable unsigned uploadedFrame = 0;
+	mutable bool uploadedInterior = false;
+	mutable bool hasUploadedSettings = false;
+	IBLDiffuseAvailability diffuseAvailability{};
 };

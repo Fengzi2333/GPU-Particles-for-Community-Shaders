@@ -150,6 +150,7 @@ RE::BSEventNotifyControl MenuOpenCloseEventHandler::ProcessEvent(const RE::MenuO
 	if (a_event->menuName == RE::LoadingMenu::MENU_NAME) {
 		if (!a_event->opening) {
 			auto& dynamicCubemaps = globals::features::dynamicCubemaps;
+			dynamicCubemaps.environmentSourceEpoch.Invalidate();
 			dynamicCubemaps.resetCapture[0] = true;
 			dynamicCubemaps.resetCapture[1] = true;
 		}
@@ -176,6 +177,7 @@ bool MenuOpenCloseEventHandler::Register()
 
 void DynamicCubemaps::ClearShaderCache()
 {
+	environmentSourceEpoch.Invalidate();
 	if (updateCubemapCS) {
 		updateCubemapCS->Release();
 		updateCubemapCS = nullptr;
@@ -422,6 +424,10 @@ void DynamicCubemaps::Irradiance(bool a_reflections, uint32_t a_startLevel, uint
 			context->CopySubresourceRegion(a_reflections ? envReflectionsTexture->resource.get() : envTexture->resource.get(), D3D11CalcSubresource(0, face, MIPLEVELS), 0, 0, 0, envInferredTexture->resource.get(), srcSubresourceIndex, nullptr);
 		}
 
+		// Only the base task publishes the diffuse source. Normal captures keep
+		// the generation unchanged; resets/rebuilds/cache clears invalidate it.
+		if (!a_reflections && updateCubemapCS && inferCubemapCS && !resetCapture[0])
+			environmentSourceEpoch.MarkInitialized();
 
 		auto srv = envInferredTexture->srv.get();
 		context->GenerateMips(srv);
@@ -552,6 +558,7 @@ void DynamicCubemaps::UpdateCubemap()
 		previousHoursPassed = currentHoursPassed;
 
 		if (hoursPassedDiff >= 0.01f) {  // ~36 seconds game time
+			environmentSourceEpoch.Invalidate();
 			resetCapture[0] = true;
 			resetCapture[1] = true;
 			// Restart the split pipeline so the stale mid/last irradiance mips
@@ -624,6 +631,7 @@ void DynamicCubemaps::PostDeferred()
 
 void DynamicCubemaps::SetupResources()
 {
+	environmentSourceEpoch.Invalidate();
 	GetComputeShaderUpdate();
 	GetComputeShaderUpdateReflections();
 	GetComputeShaderInferrence();

@@ -15,6 +15,7 @@
 
 #include "Features/Effects11.h"
 #include "Features/GPUParticlesUtilityProbe.h"
+#include "Features/ParticleShadowRuntime.h"
 #include "Features/HDRDisplay.h"
 #include "Features/InteriorSun.h"
 #include "Features/LightLimitFix.h"
@@ -497,11 +498,17 @@ struct ID3D11Device_CreatePixelShader
 	static inline REL::Relocation<decltype(thunk)> func;
 };
 
+// Only the currently installed immediate context is promised, not all context objects.
+// A failed Detours + vtable fallback must not leave a partially observed shadow epoch.
+static bool particleShadowHooksInstalled = false;
+
 struct UtilityProbeDraw
 {
 	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, UINT count, UINT start)
 	{
 		GPUParticlesUtilityProbe::BeforeDraw(context);
+		if (particleShadowHooksInstalled)
+			ParticleShadowRuntime::BeforeDraw(context);
 		func(context, count, start);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
@@ -511,6 +518,8 @@ struct UtilityProbeDrawIndexed
 	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, UINT count, UINT start, INT base)
 	{
 		GPUParticlesUtilityProbe::BeforeDraw(context);
+		if (particleShadowHooksInstalled)
+			ParticleShadowRuntime::BeforeDraw(context);
 		func(context, count, start, base);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
@@ -518,23 +527,89 @@ struct UtilityProbeDrawIndexed
 
 struct UtilityProbeDrawInstanced
 {
- static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, UINT e) { GPUParticlesUtilityProbe::BeforeDraw(c); func(c,a,b,d,e); }
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, UINT e) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); func(c,a,b,d,e); }
  static inline REL::Relocation<decltype(thunk)> func;
 };
 struct UtilityProbeDrawIndexedInstanced
 {
- static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, INT e, UINT f) { GPUParticlesUtilityProbe::BeforeDraw(c); func(c,a,b,d,e,f); }
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, INT e, UINT f) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); func(c,a,b,d,e,f); }
  static inline REL::Relocation<decltype(thunk)> func;
 };
 struct UtilityProbeDrawAuto
 {
- static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c) { GPUParticlesUtilityProbe::BeforeDraw(c); func(c); }
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); func(c); }
  static inline REL::Relocation<decltype(thunk)> func;
 };
 template<int Tag> struct UtilityProbeDrawIndirect
 {
- static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT offset) { GPUParticlesUtilityProbe::BeforeDraw(c); func(c,b,offset); }
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT offset) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); func(c,b,offset); }
  static inline REL::Relocation<decltype(thunk)> func;
+};
+
+struct ParticleShadowClearDepthStencilView
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11DepthStencilView* view, UINT flags, FLOAT depth, UINT8 stencil)
+	{
+		if (particleShadowHooksInstalled)
+			ParticleShadowRuntime::BeforeClear(context, view, flags);
+		func(context, view, flags, depth, stencil);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+struct ParticleShadowCopySubresourceRegion
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11Resource* destination, UINT destinationSubresource, UINT destinationX, UINT destinationY, UINT destinationZ, ID3D11Resource* source, UINT sourceSubresource, const D3D11_BOX* sourceBox)
+	{
+		if (particleShadowHooksInstalled)
+			ParticleShadowRuntime::BeforeWrite(context, destination);
+		func(context, destination, destinationSubresource, destinationX, destinationY, destinationZ, source, sourceSubresource, sourceBox);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+struct ParticleShadowCopyResource
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11Resource* destination, ID3D11Resource* source)
+	{
+		if (particleShadowHooksInstalled)
+			ParticleShadowRuntime::BeforeWrite(context, destination);
+		func(context, destination, source);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+struct ParticleShadowUpdateSubresource
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11Resource* destination, UINT destinationSubresource, const D3D11_BOX* destinationBox, const void* sourceData, UINT sourceRowPitch, UINT sourceDepthPitch)
+	{
+		if (particleShadowHooksInstalled)
+			ParticleShadowRuntime::BeforeWrite(context, destination);
+		func(context, destination, destinationSubresource, destinationBox, sourceData, sourceRowPitch, sourceDepthPitch);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+struct ParticleShadowResolveSubresource
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11Resource* destination, UINT destinationSubresource, ID3D11Resource* source, UINT sourceSubresource, DXGI_FORMAT format)
+	{
+		if (particleShadowHooksInstalled)
+			ParticleShadowRuntime::BeforeWrite(context, destination);
+		func(context, destination, destinationSubresource, source, sourceSubresource, format);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+struct ParticleShadowExecuteCommandList
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11CommandList* commands, BOOL restoreContextState)
+	{
+		if (particleShadowHooksInstalled)
+			ParticleShadowRuntime::UnknownCommands(context);
+		func(context, commands, restoreContextState);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
 };
 
 struct ID3D11Device_CreateSamplerState
@@ -637,6 +712,8 @@ namespace Hooks
 				stl::detour_vfunc<12, ID3D11Device_CreateVertexShader>(globals::d3d::device);
 			}
 			stl::detour_vfunc<15, ID3D11Device_CreatePixelShader>(globals::d3d::device);
+			particleShadowHooksInstalled = false;
+			ParticleShadowRuntime::PublishHookMask(0);
 			stl::detour_vfunc<12, UtilityProbeDrawIndexed>(globals::d3d::context);
 			stl::detour_vfunc<13, UtilityProbeDraw>(globals::d3d::context);
 			stl::detour_vfunc<20, UtilityProbeDrawIndexedInstanced>(globals::d3d::context);
@@ -644,6 +721,38 @@ namespace Hooks
 			stl::detour_vfunc<38, UtilityProbeDrawAuto>(globals::d3d::context);
 			stl::detour_vfunc<39, UtilityProbeDrawIndirect<39>>(globals::d3d::context);
 			stl::detour_vfunc<40, UtilityProbeDrawIndirect<40>>(globals::d3d::context);
+			stl::detour_vfunc<46, ParticleShadowCopySubresourceRegion>(globals::d3d::context);
+			stl::detour_vfunc<47, ParticleShadowCopyResource>(globals::d3d::context);
+			stl::detour_vfunc<48, ParticleShadowUpdateSubresource>(globals::d3d::context);
+			stl::detour_vfunc<53, ParticleShadowClearDepthStencilView>(globals::d3d::context);
+			stl::detour_vfunc<57, ParticleShadowResolveSubresource>(globals::d3d::context);
+			stl::detour_vfunc<58, ParticleShadowExecuteCommandList>(globals::d3d::context);
+			particleShadowHooksInstalled =
+				UtilityProbeDrawIndexed::func.address() && UtilityProbeDraw::func.address() &&
+				UtilityProbeDrawIndexedInstanced::func.address() && UtilityProbeDrawInstanced::func.address() &&
+				UtilityProbeDrawAuto::func.address() && UtilityProbeDrawIndirect<39>::func.address() &&
+				UtilityProbeDrawIndirect<40>::func.address() && ParticleShadowCopySubresourceRegion::func.address() &&
+				ParticleShadowCopyResource::func.address() && ParticleShadowUpdateSubresource::func.address() &&
+				ParticleShadowClearDepthStencilView::func.address() && ParticleShadowResolveSubresource::func.address() &&
+				ParticleShadowExecuteCommandList::func.address();
+			ParticleShadowRuntime::PublishHookMask(
+				(uint32_t{ !!UtilityProbeDrawIndexed::func.address() } << 0) |
+				(uint32_t{ !!UtilityProbeDraw::func.address() } << 1) |
+				(uint32_t{ !!UtilityProbeDrawIndexedInstanced::func.address() } << 2) |
+				(uint32_t{ !!UtilityProbeDrawInstanced::func.address() } << 3) |
+				(uint32_t{ !!UtilityProbeDrawAuto::func.address() } << 4) |
+				(uint32_t{ !!UtilityProbeDrawIndirect<39>::func.address() } << 5) |
+				(uint32_t{ !!UtilityProbeDrawIndirect<40>::func.address() } << 6) |
+				(uint32_t{ !!ParticleShadowCopySubresourceRegion::func.address() } << 7) |
+				(uint32_t{ !!ParticleShadowCopyResource::func.address() } << 8) |
+				(uint32_t{ !!ParticleShadowUpdateSubresource::func.address() } << 9) |
+				(uint32_t{ !!ParticleShadowClearDepthStencilView::func.address() } << 10) |
+				(uint32_t{ !!ParticleShadowResolveSubresource::func.address() } << 11) |
+				(uint32_t{ !!ParticleShadowExecuteCommandList::func.address() } << 12));
+			if (particleShadowHooksInstalled)
+				logger::info("[ParticleShadow] base draw/write hooks installed for current immediate context (no all-context coverage claim)");
+			else
+				logger::error("[ParticleShadow] incomplete immediate-context hook coverage; shadow callbacks disabled");
 
 			stl::detour_vfunc<23, ID3D11Device_CreateSamplerState>(globals::d3d::device);
 

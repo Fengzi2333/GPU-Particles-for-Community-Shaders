@@ -24,7 +24,10 @@
 | [emitter-shapes.md](./design/emitter-shapes.md) | 每发射器贴图（**一张 `Texture2DArray`**）+ 数据驱动形状（Sphere / Box / Cone / Cylinder / PointCloud，Volume·Surface 可组合） |
 | [depth-sorting.md](./design/depth-sorting.md) | 深度排序与 `Alpha` 混合（按相机距离分桶的 D3D11 计数排序；**每渲染组**一份，跨发射器全局排序**临时停用**，当前为每发射器排序） |
 | [culling-indirect.md](./design/culling-indirect.md) | 视锥剔除 + `DrawInstancedIndirect`（原 `PLAN §20`） |
-| [particle-lighting.md](./design/particle-lighting.md) | 当前粒子接收光照 / 阴影与 `Emissive` 自发光：**1-13-4 已完成并于 2026-10-29 用户实机验收**；L3（IBL / 集群点光）、L4（粒子投射阴影）等仍为独立扩展 |
+| [particle-lighting.md](./design/particle-lighting.md) | 当前粒子接收光照 / 阴影与 `Emissive` 自发光：**1-13-4 已完成并于 2026-10-29 用户实机验收**；L3a IBL 于 2026-10-30 实机验收完成，L3b 集群点光及局部阴影于 2026-11-03 在当前已测环境实机验收完成；L4 粒子投射阴影等仍未实现 |
+| [l3-lighting.md](./design/l3-lighting.md) | L3a IBL 已于 2026-10-30 用户实机验收完成；L3b 于 2026-11-03 在当前已测环境验收完成 |
+| [l3b-point-lighting.md](./design/l3b-point-lighting.md) | L3b 集群点光及局部阴影已于 2026-11-03 实机验收落档；合同、历史离线证据与覆盖边界 |
+| [particle-lighting-architecture.md](./design/particle-lighting-architecture.md) | 整个粒子受光五层架构；真实 include 后端与失败重试门禁已补齐，修复包随 L3b 在当前已测环境实机验收闭合 |
 | [lighting-parameter-audit.md](./design/lighting-parameter-audit.md) | 光照 / 阴影参数审计与诊断历史；当前以末尾 1-13-4 阴影采样稳定合同为准，相关能力已实机验收 |
 
 ## reference/ —— 速查（事实基线）

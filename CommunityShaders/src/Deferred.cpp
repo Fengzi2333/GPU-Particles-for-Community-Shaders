@@ -9,6 +9,8 @@
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
 #include "Features/GPUParticles.h"
+#include "Features/ParticleLightState.h"
+#include "Features/ParticleShadowRuntime.h"
 #include "Features/IBL.h"
 #include "Features/ScreenSpaceGI.h"
 #include "Features/Skylighting.h"
@@ -225,6 +227,9 @@ void Deferred::EarlyPrepasses()
 	context->OMSetRenderTargets(0, nullptr, nullptr);  // Unbind all bound render targets
 
 	globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);  // Run OMSetRenderTargets again
+
+	// Preserve local shadow contents before any feature may reuse the engine atlas.
+	ParticleShadowRuntime::Freeze();
 
 	// Shadow maps have just been rendered — upload BSShadowDirectionalLight data to t98.
 	CopyShadowLightData();
@@ -660,7 +665,11 @@ ID3D11ComputeShader* Deferred::GetComputeMainCompositeInterior()
 
 void Deferred::Hooks::Main_RenderShadowMaps::thunk()
 {
-	func();
+	{
+		ParticleShadowRuntime::ProductionScope productionScope;
+		ParticleShadowDiagnostics::WriteProducerScope writeScope(ParticleShadowDiagnostics::writeTrace, globals::state->frameCount);
+		func();
+	}
 	globals::deferred->EarlyPrepasses();
 };
 

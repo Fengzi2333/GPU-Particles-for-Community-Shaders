@@ -1,11 +1,68 @@
 #include "GPUParticlesUtilityProbe.h"
 #include "GPUParticles.h"
+#include "ParticleLightState.h"
 #include "VolumetricShadows.h"
 #include "Globals.h"
 #include "State.h"
 #include "Utils/D3D.h"
 #include <d3dcompiler.h>
 #include <chrono>
+
+namespace ParticleShadowDiagnostics
+{
+	static void ObserveWriteIdentity(uintptr_t identity, Sample& sample)
+	{
+		auto* light = reinterpret_cast<RE::BSShadowLight*>(identity);
+		if (REL::Module::IsVR()) ObserveLightSample(light, light->GetVRRuntimeData(), sample);
+		else ObserveLightSample(light, light->GetRuntimeData(), sample);
+	}
+
+	void RecordWriteLight(uint32_t frame, WriteKind kind, uintptr_t identity) noexcept
+	{
+		if (!writeTrace.Active(frame) || !identity) return;
+		try {
+			Sample sample;
+			ObserveWriteIdentity(identity, sample);
+			RecordWriteSample(frame, kind, sample);
+		} catch (...) { writeTrace.truncated = true; }
+	}
+
+	// All getters below return CPU metadata or AddRef'd interfaces. No copies, maps or GPU resources.
+	static void BeforeLocalShadowDraw(ID3D11DeviceContext* context) noexcept
+	{
+		writeTrace.Draw(globals::state->frameCount, currentWriteLight, [&] {
+			WriteEvent event; event.kind = WriteKind::Draw;
+			ObserveWriteIdentity(currentWriteLight, event.light);
+			winrt::com_ptr<ID3D11DepthStencilView> depth;
+			context->OMGetRenderTargets(0, nullptr, depth.put());
+			event.depthView = reinterpret_cast<uintptr_t>(depth.get());
+			if (depth) {
+				D3D11_DEPTH_STENCIL_VIEW_DESC description{}; depth->GetDesc(&description);
+				event.depth = DecodeDepthView(description);
+				winrt::com_ptr<ID3D11Resource> resource; depth->GetResource(resource.put());
+				event.resource = reinterpret_cast<uintptr_t>(resource.get());
+				event.texture.resourcePresent = resource.get() != nullptr;
+				winrt::com_ptr<ID3D11Texture2D> texture;
+				if (resource && SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D), texture.put_void()))) {
+					D3D11_TEXTURE2D_DESC raw{}; texture->GetDesc(&raw);
+					event.texture.texturePresent = true;
+					event.texture.width = raw.Width; event.texture.height = raw.Height;
+					event.texture.textureSlices = raw.ArraySize; event.texture.textureFormat = raw.Format;
+					event.texture.textureMipLevels = raw.MipLevels; event.texture.sampleCount = raw.SampleDesc.Count;
+				}
+			}
+			D3D11_VIEWPORT ports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+			UINT count = static_cast<UINT>(std::size(ports));
+			context->RSGetViewports(&count, ports);
+			event.viewportCount = count;
+			for (size_t index = 0; index < event.viewports.size() && index < count; ++index) {
+				const auto& port = ports[index];
+				event.viewports[index] = { port.TopLeftX, port.TopLeftY, port.Width, port.Height, port.MinDepth, port.MaxDepth };
+			}
+			return event;
+		});
+	}
+}
 
 namespace GPUParticlesUtilityProbe
 {
@@ -134,6 +191,7 @@ void RegisterPixelShader(ID3D11PixelShader* target, const void* bytecode, size_t
 }
 void BeforeDraw(ID3D11DeviceContext* context)
 {
+ ParticleShadowDiagnostics::BeforeLocalShadowDraw(context);
  auto& anchor = globals::features::gpuParticles.shadowAnchorDiagnostics;
  if (!anchor.enabled || !anchor.captured || busy) return;
  struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} } guard;

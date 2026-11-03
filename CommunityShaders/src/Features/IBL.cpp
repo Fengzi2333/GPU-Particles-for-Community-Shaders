@@ -203,6 +203,16 @@ void IBL::RegisterWeatherVariables()
 
 IBL::PerFrame IBL::GetCommonBufferData() const
 {
+	const auto data = GetEffectiveSettings();
+	uploadedSettings = { data.EnableIBL, data.DALCMode };
+	uploadedFrame = globals::state ? globals::state->frameCount : 0;
+	uploadedInterior = Util::IsInterior();
+	hasUploadedSettings = globals::state != nullptr;
+	return data;
+}
+
+IBL::PerFrame IBL::GetEffectiveSettings() const
+{
 	const bool sceneDisabled = IsDisabledForCurrentScene();
 	PerFrame data = {
 		.EnableIBL = sceneDisabled ? 0u : settings.EnableIBL,
@@ -274,7 +284,22 @@ void IBL::ReflectionsPrepass()
 
 void IBL::Prepass()
 {
-	if (IsDisabledForCurrentScene())
+	diffuseAvailability = {};
+	if (!loaded || IsDisabledForCurrentScene() || !envIBLTexture || !skyIBLTexture)
+		return;
+
+	// Preserve the scene's projection schedule even when particles cannot consume it.
+	// Only particle readiness depends on the effective snapshot supplied to FeatureData.
+	const auto effective = GetEffectiveSettings();
+	const bool hasCurrentSnapshot = globals::state && hasUploadedSettings && uploadedFrame == globals::state->frameCount;
+	const unsigned projectionMode = hasCurrentSnapshot ? uploadedSettings.DALCMode : effective.DALCMode;
+	diffuseAvailability.frame = uploadedFrame;
+	diffuseAvailability.mode = projectionMode;
+	diffuseAvailability.interior = uploadedInterior;
+	diffuseAvailability.valid = hasCurrentSnapshot && uploadedSettings.EnableIBL &&
+		effective.EnableIBL == uploadedSettings.EnableIBL && effective.DALCMode == uploadedSettings.DALCMode;
+	auto shader = GetDiffuseIBLCS();
+	if (!shader)
 		return;
 
 	auto context = globals::d3d::context;
@@ -294,34 +319,35 @@ void IBL::Prepass()
 	std::array<ID3D11SamplerState*, 1> samplers = { Deferred::GetSingleton()->linearSampler };
 
 	// IBL - Environment cubemap SH projection (skip for DALC-based modes that don't use EnvIBL)
-	if (settings.DALCMode < 2) {
+	if (projectionMode < 2 && envIBLTexture->uav && envIBLTexture->srv) {
 		samplers[0] = Deferred::GetSingleton()->linearSampler;
 
 		context->CSSetSamplers(0, (uint)samplers.size(), samplers.data());
 		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
-		context->CSSetShader(GetDiffuseIBLCS(), nullptr, 0);
+		context->CSSetShader(shader, nullptr, 0);
 		globals::profiler->BeginPass("IBL::EnvDiffuseIBL");
 		context->Dispatch(1, 1, 1);
 		globals::profiler->EndPass();
+		diffuseAvailability.environmentProduced = IsEnvironmentSourceAvailable();
+		diffuseAvailability.environmentGeneration = dynamicCubemaps.environmentSourceEpoch.generation;
 	} else {
 		// Still need to set sampler and shader for sky IBL dispatch below
 		context->CSSetSamplers(0, (uint)samplers.size(), samplers.data());
-		context->CSSetShader(GetDiffuseIBLCS(), nullptr, 0);
+		context->CSSetShader(shader, nullptr, 0);
 	}
 
 	// IBL with sky (use game's native reflections cubemap directly)
-	{
-		auto renderer = globals::game::renderer;
-		auto& reflections = renderer->GetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS];
+	if (globals::game::renderer && skyIBLTexture->uav && skyIBLTexture->srv) {
+		auto& reflections = globals::game::renderer->GetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS];
 		srvs.at(0) = reflections.SRV;
 		uavs.at(0) = skyIBLTexture->uav.get();
-
 		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
 		globals::profiler->BeginPass("IBL::SkyDiffuseIBL");
 		context->Dispatch(1, 1, 1);
 		globals::profiler->EndPass();
+		diffuseAvailability.skyProduced = srvs[0] != nullptr;
 	}
 
 	// Reset
@@ -343,8 +369,40 @@ void IBL::Prepass()
 	}
 }
 
+bool IBL::IsEnvironmentSourceAvailable() const
+{
+	const auto& cubemaps = globals::features::dynamicCubemaps;
+	// Capture/inference/copy run together in the existing cubemap task. Allocation
+	// alone is not initialisation. A completed prior capture is enough; do not require
+	// a same-frame update (cubemaps update later than the IBL prepass).
+	return cubemaps.environmentSourceEpoch.initialized && IBLDiffuseAvailability::HasEnvironmentSource(cubemaps.loaded,
+		cubemaps.envTexture && cubemaps.envTexture->srv, cubemaps.resetCapture[0],
+		cubemaps.updateCubemapCS != nullptr, cubemaps.inferCubemapCS != nullptr);
+}
+
+std::array<ID3D11ShaderResourceView*, 2> IBL::GetParticleDiffuseResources() const
+{
+	if (!loaded || !globals::state || !hasUploadedSettings || !envIBLTexture || !skyIBLTexture)
+		return {};
+	const auto effective = GetEffectiveSettings();
+	if (effective.EnableIBL != uploadedSettings.EnableIBL || effective.DALCMode != uploadedSettings.DALCMode)
+		return {};
+	const bool environmentAvailable = IsEnvironmentSourceAvailable() && envIBLTexture->srv;
+	const bool skyAvailable = globals::game::renderer && skyIBLTexture->srv &&
+		globals::game::renderer->GetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS].SRV;
+	if (!diffuseAvailability.IsReady(globals::state->frameCount, uploadedSettings.DALCMode, Util::IsInterior(),
+		!IsDisabledForCurrentScene() && uploadedSettings.EnableIBL, environmentAvailable, skyAvailable,
+		globals::features::dynamicCubemaps.environmentSourceEpoch.generation))
+		return {};
+	// Indoors DALC modes read neither SH input. A valid view still identifies a valid producer epoch;
+	// its texels are not sampled, and an unavailable epoch always binds two null views.
+	return { envIBLTexture->srv.get(), skyIBLTexture->srv.get() };
+}
+
 void IBL::SetupResources()
 {
+	diffuseAvailability = {};
+	hasUploadedSettings = false;
 	GetDiffuseIBLCS();
 
 	{
@@ -458,6 +516,7 @@ void IBL::SetupResources()
 
 void IBL::ClearShaderCache()
 {
+	diffuseAvailability = {};
 	if (diffuseIBLCS)
 		diffuseIBLCS->Release();
 	diffuseIBLCS = nullptr;

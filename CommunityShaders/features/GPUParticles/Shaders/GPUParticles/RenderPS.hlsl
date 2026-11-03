@@ -224,6 +224,7 @@ struct PSInput
 	// same value, so it arrives here unchanged: it is the point the shadow and the
 	// sky's visibility are taken at.
 	float3 particleCenterWS : TEXCOORD6;
+	nointerpolation float3 pointLighting : TEXCOORD7;
 };
 
 // The sprite is shaped here and composited by the blend state, which is additive by
@@ -471,7 +472,7 @@ float4 main(PSInput input) : SV_TARGET
 				input.cameraWS,
 				input.positionCS.xy,
 				renderData.lightParams.y);
-			lightingFactor = GPUParticles_LightingFactor(lightingTerms);
+			lightingFactor = GPUParticles_LightingFactor(lightingTerms, input.pointLighting);
 		}
 		// The emitter's own light rides along with the scene's: lightParams.z is the
 		// emissive amount, and it is added to the factor in the premultiplied colour.

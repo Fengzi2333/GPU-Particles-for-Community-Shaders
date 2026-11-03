@@ -21,6 +21,8 @@
 | [blending-modes.md](./blending-modes.md) | 混合模式实机问题：alpha 暗边 / 亮度差异 / 跨发射器遮挡 + 雾项方向反了 | 新增（2026-10-22） |
 | [texture-array.md](./texture-array.md) | 贴图数组与渲染数据缓冲：存档加载完**直接闪退**（Map 不可 Map 的缓冲）+ mip 链生成全丢 | 新增（2026-10-23） |
 | [menu-input.md](./menu-input.md) | 进游戏后**鼠标消失**：首次设置吞掉了输入，而那个对话框没有被画出来（上游 CS 的条件不一致） | 新增（2026-10-23） |
+| [l3a-ibl.md](./l3a-ibl.md) | L3a IBL 接入：独立数值回归、CPU 快照对齐与源重置代次；用户确认受光正确、无异常 | 已实机闭合（2026-10-30） |
+| [l3b-point-shadows.md](./l3b-point-shadows.md) | L3b 局部阴影接通、R16 快照与运行时编译回归修复；用户确认正确受阴影、无急需解决的性能问题 | 当前已测环境实机验收完成（2026-11-03） |
 | [global-alpha-sorting.md](./global-alpha-sorting.md) | 跨发射器全局 alpha 排序：停用、审计、恢复；1-7-3 后用户确认相关问题全部解决 | 已实机闭合（2026-10-24） |
 
 ## 原 `PLAN §14` 六条坑（一句话索引）

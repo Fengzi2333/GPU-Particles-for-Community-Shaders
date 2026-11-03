@@ -2,6 +2,22 @@
 
 #include "Buffer.h"
 
+/** @brief Lifetime of the environment source, independent of ordinary cubemap updates. */
+struct DynamicCubemapSourceEpoch
+{
+	unsigned generation = 0;
+	bool initialized = false;
+
+	/** @brief Invalidates projections of the old source, even if a recapture finishes this frame. */
+	void Invalidate()
+	{
+		++generation;
+		initialized = false;
+	}
+	/** @brief Publishes completion of the existing base capture/inference/copy task. */
+	void MarkInitialized() { initialized = true; }
+};
+
 /**
  * Handles menu open and close events.
  */
@@ -87,6 +103,7 @@ public:
 	bool activeReflections = false;
 	bool fakeReflections = false;
 
+	DynamicCubemapSourceEpoch environmentSourceEpoch;
 	bool resetCapture[2] = { true, true };
 	bool recompileFlag = false;
 	float previousHoursPassed = 0.0f;

@@ -2,6 +2,7 @@
 
 #include "Buffer.h"
 #include "OverlayFeature.h"
+#include "ParticleLightState.h"
 
 struct LightLimitFix : OverlayFeature
 {
@@ -97,6 +98,69 @@ public:
 		uint pad1;
 	};
 	STATIC_ASSERT_ALIGNAS_16(LightData);
+
+	/** @brief Local-shadow sidecar indexed by the unchanged LLF LightData table. */
+	struct alignas(16) ParticleShadow
+	{
+		float4x4 transform{};
+		float4 parameters{}; // type (spot/hemi/dual), radius, bias, valid
+		uint32_t metadata[4]{}; // SRV-relative slice, frame, reserved
+	};
+	static_assert(sizeof(ParticleShadow) == 96);
+
+	/** @brief One world-space box in a room's union, using inverse-rotation rows. */
+	struct alignas(16) ParticleRoom
+	{
+		float4 center{};
+		float4 extent{};
+		float4 axes[3]{};
+		uint32_t metadata[4]{}; // room bit index
+	};
+	static_assert(sizeof(ParticleRoom) == 96);
+
+	/** @brief Producer-owned CPU snapshot; published only after clustered upload completes. */
+	struct ParticleSnapshot
+	{
+		ParticleLightState::Publication publication;
+		float4 camera{};
+		float4x4 view{}, projection{};
+		float nearPlane{}, farPlane{};
+		uint32_t clusterSize[3]{};
+		bool thirdPerson{};
+		winrt::com_ptr<ID3D11Buffer> clusterCamera;
+		bool clusterCameraValid{};
+		std::vector<LightData> lights;
+		std::vector<RE::NiPointer<RE::BSLight>> identities;
+		std::vector<ParticleRoom> rooms;
+		uint32_t unsupportedRooms{};
+		uint32_t clusteredCount{};
+		uint64_t shadowEpoch{};
+	} particleSnapshot;
+	ParticleLightState::SidecarWork particleSnapshotWork;
+
+	struct ParticleShadowCapture
+	{
+		ParticleLightState::ShadowOwnership ownership;
+		RE::NiPointer<RE::BSLight> light;
+		winrt::com_ptr<ID3D11ShaderResourceView> view;
+		ParticleShadow data;
+		std::array<int32_t, 8> ports{};
+		std::array<float, 32> descriptorTransforms{};
+	};
+	std::vector<ParticleShadowCapture> particleShadowCaptures;
+	/** @brief Fixed-size CPU-only capture/consumer diagnostics; never a rendering input. */
+	mutable ParticleShadowDiagnostics::State particleShadowDiagnostics;
+
+	/** @brief Capture local descriptors at the post-Main_RenderShadowMaps production boundary. */
+	void EarlyPrepass() override;
+	/** @brief Record a current active local shadow, catching allocation/resource failures. */
+	void CaptureParticleShadow(RE::BSShadowLight* light) noexcept;
+	/** @brief Revalidate current shadow ownership and build the per-light sidecar at particle dispatch. */
+	void GetParticleShadows(std::vector<ParticleShadow>& records, ID3D11ShaderResourceView*& view) const;
+	/** @brief Consume immutable production records and the private atlas for the exact producer epoch. */
+	void GetFrozenParticleShadows(std::vector<ParticleShadow>& records, ID3D11ShaderResourceView*& view) const;
+	/** @brief Snapshot AABB/OBB room unions without VR-incompatible NiNode virtual calls. */
+	void CaptureParticleRooms();
 
 	void AddParticleLightsToBuffer(eastl::vector<LightData>& a_lightsData);
 

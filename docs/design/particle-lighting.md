@@ -3,7 +3,7 @@
 > 状态：**当前粒子接收光照 / 阴影与自发光能力已完成，用户实机验收通过**（2026-10-29，GPUParticles 1-13-4）。
 > 当前合同：在粒子自身世界位置接收 SH 环境光、方向光与方向光阴影，使用探针可见度；环境光采用固定世界 up、不做相机相关的球形法线 N·L；`Lit` 与 `Emissive` 控制受光及自发光，借用背景的屏幕空间间接光权重保持为零。
 > 采样器完整 LOD 范围、2D 级联覆盖回退和诊断有效性以[阴影采样合同](./lighting-parameter-audit.md#18-阴影采样与诊断的合同1-13-4)为准。
-> **L3（IBL 环境光 + 集群点光）、L4（粒子投射阴影）、F3（粒子照亮环境）、T2 / T5 等仍为独立后续扩展，不是本次完成的前置条件。**
+> **L3a（IBL 环境光）已实现并于 2026-10-30 用户实机验收完成**：IBL 可用时替换 SH 环境项，不可用时回退原 SH＋探针路径。L3b（集群点光及局部阴影）已于 2026-11-03 在当前已测环境完成用户实机验收，见 [L3b 设计](./l3b-point-lighting.md)与[实机验收记录](../issues/l3b-point-shadows.md#12-实机验收2026-11-03)。L4（粒子投射阴影）、F3（粒子照亮环境）、T2 / T5 仍为后续扩展；L3a 合同与验收见 [L3 设计](./l3-lighting.md)。
 > 下文保留早期方案与迭代讨论，不能把其中已撤回的屏幕空间 AO、球形法线 N·L 或待办状态当作当前合同；实机验收与故障证据见[闭环记录](../issues/camera-space-saga.md#实机验收2026-10-29)。
 > 依据：[`tech-design.md`](./tech-design.md) §5.7 的「光照 / 阴影 ⬜ 未做」，
 > [`reference/CS-feature-map.md`](../reference/CS-feature-map.md) §3.5 的 CS 粒子光照事实，
@@ -65,7 +65,7 @@
 | **方向光** | `ShadowSampling::GetDirectionalLighting()`（带 LinearLighting 修正） | 无，恒有 | — |
 | **方向光阴影** | `ShadowSampling::GetLightingShadow(positionWS_rel, out detailed)` | VolumetricShadows feature + t18 / t98 | shadow = 1 |
 | **IBL 环境光** | `ImageBasedLighting::GetDiffuseIBL(ambient, normal)` | IBL feature + env/sky IBL 贴图 | **L3，未实现** |
-| **集群点光** | `LightLimitFix` 的 `lightGrid` / `lightList` / `lights` | LightLimitFix feature | **L3，未实现** |
+| **集群点光** | `LightLimitFix` 的 `lightGrid` / `lightList` / `lights` | LightLimitFix feature | **L3b 已接入、离线门禁通过，待实机**，见 [L3b 设计](./l3b-point-lighting.md) |
 
 **为什么必须有 SSGI 那一项**：SSGI 开着的时候，延迟合成已经把 GI 乘进了不透明表面
 （`DeferredCompositeCS.hlsl`）。粒子若只拿环境光 + 方向光，就会和背后的墙亮度对不上 ——
@@ -1084,7 +1084,7 @@ SH 环境光则写进 SharedData 块（偏移 608 / 624 / 640），且**特意�
 |---|---|---|---|
 | **L1** | 光照骨架：`ParticleLighting.hlsli`、SSGI GI + AO、SH 环境光、方向光、`Lit` 配置面、回归探针 | SSGI（可选） | **已实现** |
 | **L2** | 方向光阴影（接收）：VSM（t18 + t98），位置转相机相对 | VolumetricShadows（可选） | **已实现** |
-| **L3** | IBL 环境光 + 集群点光 | IBL / LightLimitFix（均可选） | **未实现** |
+| **L3** | IBL 环境光 + 集群点光 | IBL / LightLimitFix（均可选） | **L3a IBL 已实现并于 2026-10-30 用户实机验收完成；L3b 集群点光已接入、离线门禁通过，待实机（[L3b 设计](./l3b-point-lighting.md)）**，见 [L3 合同](./l3-lighting.md) |
 | **L4** | **粒子投射阴影**：把粒子画进引擎的方向光阴影图（球体 impostor + 每级联 + 深度测试） | 引擎阴影图；格式与时序**需实机确认**（见 §5） | **未实现** |
 
 L1 → L2 已落地。L3 可插在 L2 与 L4 之间；L4 依赖 L1 的 `Lit` 与光照参数结构，

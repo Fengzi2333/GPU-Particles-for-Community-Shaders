@@ -44,6 +44,9 @@ $csRoot = Join-Path $root 'CommunityShaders'
 $shaderRoot = Join-Path $csRoot 'features\GPUParticles\Shaders'
 $build = Join-Path $dir 'build'
 $production = Join-Path $shaderRoot 'GPUParticles\ParticleLighting.hlsli'
+$composition = Join-Path $shaderRoot 'GPUParticles\ParticleLightingComposition.hlsli'
+$ambient = Join-Path $shaderRoot 'GPUParticles\ParticleAmbientLighting.hlsli'
+$directional = Join-Path $shaderRoot 'GPUParticles\ParticleDirectionalLighting.hlsli'
 
 Write-Host '=== paths ==='
 Write-Host "regression : $dir"
@@ -179,25 +182,52 @@ Write-Host 'the SSGI and the non-SSGI variant answer the same: ok'
 # nothing - and the helper is restored byte for byte afterwards.
 # ---------------------------------------------------------------------------
 if (-not $SkipFaultInjection) {
+	function Test-NumericalMutationResult([int]$Code, [string[]]$Output) {
+		if ($Code -eq 0) { return $false }
+		if ($Code -ne 2 -or -not ($Output -cmatch '^PROBE: MISMATCH - see the rows above$')) {
+			throw "mutation infrastructure failure: exit=$Code; output=$($Output -join '; ')"
+		}
+		return $true
+	}
+	# A real host setup failure must not count as a caught shader mutation.
+	$missing = Join-Path $build ([guid]::NewGuid().ToString() + '.missing.bin')
+	$controlOutput = @(& "$build\lighting_probe.exe" $missing 'ssgi')
+	$controlExit = $LASTEXITCODE
+	$controlOutput | Write-Host
+	foreach ($control in @(
+		@{ Code=$controlExit; Output=$controlOutput },
+		@{ Code=2; Output=@('no numerical summary') },
+		@{ Code=1; Output=@('PROBE: MISMATCH - see the rows above') })) {
+		$rejected = $false
+		try { $null = Test-NumericalMutationResult $control.Code $control.Output } catch { $rejected = $true }
+		if (-not $rejected) { throw 'mutation gate accepted an infrastructure control' }
+		Write-Host "LIGHTING_GATE_CONTROL_REJECTED_EXIT=$($control.Code)"
+	}
 	Write-Host ''
 	Write-Host '=== the falsifiability phase: seven faults in the production helper ==='
 
-	$originalBytes = [System.IO.File]::ReadAllBytes($production)
-	$baselineHash = (Get-FileHash -Path $production -Algorithm SHA256).Hash
-	Write-Host "baseline SHA256: $baselineHash"
+	$originals = @{}
+	$hashes = @{}
+	foreach ($path in @($composition, $ambient, $directional)) {
+		$originals[$path] = [IO.File]::ReadAllBytes($path)
+		$hashes[$path] = (Get-FileHash $path -Algorithm SHA256).Hash
+	}
 
 	$faults = @(
 		@{
+			Path = $composition
 			Name = 'the emissive term is not added'
 			Find = "	a_material.rgb *= (factor + a_emissive);"
 			Replace = "	a_material.rgb *= factor;"
 		},
 		@{
+			Path = $composition
 			Name = 'the borrowed screen space term is back'
 			Find = 'static const float GPUParticles_SsgiIndirectWeight = 0.0f;'
 			Replace = 'static const float GPUParticles_SsgiIndirectWeight = 0.5f;'
 		},
 		@{
+			Path = $ambient
 			Name = 'the ambient is taken with another normal'
 			Find = 'SharedData::GetAmbient(GPUParticles_UpNormal)'
 			Replace = 'SharedData::GetAmbient(float3(0.0f, 1.0f, 0.0f))'
@@ -206,11 +236,13 @@ if (-not $SkipFaultInjection) {
 			# The shadow strength is applied in GPUParticles_ShadowFactor, which
 			# both the lighting factor and the in-game shadow diagnostic call, so
 			# the fault goes there.
+			Path = $composition
 			Name = 'the shadow strength is not applied'
 			Find = "	return lerp(1.0f, a_terms.shadow, saturate(a_terms.shadowStrength));"
 			Replace = "	return lerp(1.0f, a_terms.shadow, 1.0f);"
 		},
 		@{
+			Path = $composition
 			Name = 'the alpha invariant is broken'
 			Find = "	a_material.rgb *= (factor + a_emissive);`r`n	return a_material;"
 			Replace = "	a_material.rgb *= (factor + a_emissive);`r`n	a_material.a *= factor.x;`r`n	return a_material;"
@@ -219,9 +251,10 @@ if (-not $SkipFaultInjection) {
 			# The last fault is the degradation path: without the skylighting
 			# feature the sky is fully visible, and that is the neutral value the
 			# probe checks.
+			Path = $ambient
 			Name = 'the degradation path does not reach the neutral visibility'
-			Find = "	terms.probeVisibility = 1.0f;"
-			Replace = "	terms.probeVisibility = 0.0f;"
+			Find = "`ta_probeVisibility = 1.0f;"
+			Replace = "`ta_probeVisibility = 0.0f;"
 		},
 		@{
 			# The NORMALISATION of the directional light. The scene hands out an
@@ -233,6 +266,7 @@ if (-not $SkipFaultInjection) {
 			# Dropping it makes the particle PI times brighter than the opaque
 			# surface right behind it when the linear lighting is on - the symptom
 			# the normalisation was introduced for.
+			Path = $directional
 			Name = 'the directional light is not normalised'
 			Find = 'return Color::VanillaNormalization();'
 			Replace = 'return 1.0f;'
@@ -242,13 +276,20 @@ if (-not $SkipFaultInjection) {
 	$faultFailures = @()
 	try {
 		foreach ($fault in $faults) {
+			$path = $fault.Path
+			$originalBytes = $originals[$path]
+			$baselineHash = $hashes[$path]
 			$text = [System.Text.Encoding]::UTF8.GetString($originalBytes)
+			# Match the target's own line endings, not the runner's line endings.
+			$newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+			$fault.Find = $fault.Find.Replace("`r`n", "`n").Replace("`n", $newline)
+			$fault.Replace = $fault.Replace.Replace("`r`n", "`n").Replace("`n", $newline)
 			if (-not $text.Contains($fault.Find)) {
 				throw "the fault '$($fault.Name)' does not match the production file any more: the helper was changed and the fault list has to follow"
 			}
 			$broken = $text.Replace($fault.Find, $fault.Replace)
 			$utf8 = New-Object System.Text.UTF8Encoding($false)
-			[System.IO.File]::WriteAllText($production, $broken, $utf8)
+			[System.IO.File]::WriteAllText($path, $broken, $utf8)
 
 			# Every compiled variant has to be tried: a fault in the terms the shader
 			# gathers is only visible in the variant that does not overwrite them.
@@ -258,11 +299,15 @@ if (-not $SkipFaultInjection) {
 				$variantBin = Join-Path $build "lighting_probe_fault_$variant.bin"
 				Build-ProbeShader -OutputPath $variantBin -Variant $variant
 				$ErrorActionPreference = 'Continue'
-				& "$build\lighting_probe.exe" $variantBin $variant | Out-Null
+				$variantOutput = @(& "$build\lighting_probe.exe" $variantBin $variant)
 				$variantExit = $LASTEXITCODE
 				$ErrorActionPreference = 'Stop'
+				$variantOutput | Write-Host
 				$exits += "$($variant)=$variantExit"
-				if ($variantExit -ne 0) { $caught = $true }
+				if (Test-NumericalMutationResult $variantExit $variantOutput) {
+					$caught = $true
+					Write-Host "LIGHTING_MUTATION_NUMERICAL_FAILURE=$($fault.Name); variant=$variant; exit=$variantExit; summary=PROBE: MISMATCH - see the rows above"
+				}
 			}
 
 			if (-not $caught) {
@@ -273,21 +318,21 @@ if (-not $SkipFaultInjection) {
 			}
 
 			# The production file goes back exactly as it was, byte for byte.
-			[System.IO.File]::WriteAllBytes($production, $originalBytes)
-			$restoredHash = (Get-FileHash -Path $production -Algorithm SHA256).Hash
+			[System.IO.File]::WriteAllBytes($path, $originalBytes)
+			$restoredHash = (Get-FileHash -Path $path -Algorithm SHA256).Hash
 			if ($restoredHash -ne $baselineHash) {
 				throw "the production file was not restored byte for byte after the fault '$($fault.Name)'"
 			}
 		}
 	} finally {
 		# Whatever happened, the production file goes back.
-		[System.IO.File]::WriteAllBytes($production, $originalBytes)
-	}
-
-	$finalHash = (Get-FileHash -Path $production -Algorithm SHA256).Hash
-	Write-Host "restored SHA256: $finalHash"
-	if ($finalHash -ne $baselineHash) {
-		throw "the production file does not match its baseline SHA256"
+		foreach ($path in $originals.Keys) {
+			[IO.File]::WriteAllBytes($path, $originals[$path])
+			if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $hashes[$path]) {
+				throw "production module not restored: $path"
+			}
+			Write-Host "LIGHTING_RESTORED=$path SHA256=$($hashes[$path])"
+		}
 	}
 	if ($faultFailures.Count -gt 0) {
 		throw "the regression did not catch: $($faultFailures -join ', ')"

@@ -4,6 +4,7 @@
 #include "GPUParticles/GPUParticles.hlsli"
 
 StructuredBuffer<ParticleData> particles : register(t0);
+StructuredBuffer<float4> GPUParticles_PointResults : register(t3);
 
 #if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_VISIBLE_LIST)
 // The list of slots this draw reads, indexed by SV_InstanceID. The entries are global
@@ -128,6 +129,7 @@ struct VSOutput
 	// arrives at the pixel shader unchanged. The pixel shader needs it because the
 	// shadow and the sky's visibility are taken at the particle's centre.
 	float3 particleCenterWS : TEXCOORD6;
+	nointerpolation float3 pointLighting : TEXCOORD7;
 };
 
 // Expands one camera facing quad per particle instance.
@@ -345,6 +347,10 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	// and the sky's visibility are taken at. It is absolute world space, like every
 	// other position the particle path carries (docs/particle-emission-pool.md).
 	output.particleCenterWS = particle.position;
+	// t3 is explicitly null on failure/disabled frames; never consume stale slot light.
+	uint pointCount, pointStride;
+	GPUParticles_PointResults.GetDimensions(pointCount, pointStride);
+	output.pointLighting = slotIndex < pointCount ? GPUParticles_PointResults[slotIndex].rgb : 0;
 	output.cameraWS = GPUParticles_CameraPosAdjust.xyz;
 	// The clip probe payload: exactly the view space position this shader computed, unprojected and
 	// uninterpolated in meaning (it is a per vertex value, so the pixel shader receives the

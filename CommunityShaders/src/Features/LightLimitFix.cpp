@@ -8,6 +8,8 @@
 #include "Shadercache.h"
 #include "State.h"
 #include "Utils/ExternalEmittance.h"
+#include "LightLimitFixParticleLighting.h"
+#include "ParticleShadowRuntimeImplementation.h"
 
 #include <numbers>
 
@@ -88,6 +90,8 @@ LightLimitFix::PerFrame LightLimitFix::GetCommonBufferData()
 
 void LightLimitFix::SetupResources()
 {
+	particleSnapshot.publication.complete = false;
+	particleShadowCaptures.clear();
 	float2 screenSize{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
 	clusterSize[0] = ((uint)screenSize.x + 63) / 64;
 	clusterSize[1] = ((uint)screenSize.y + 63) / 64;
@@ -403,6 +407,12 @@ void LightLimitFix::ClearShaderCache()
 
 void LightLimitFix::UpdateLights()
 {
+	particleSnapshot.publication = {};
+	particleSnapshotWork = {};
+	particleSnapshot.identities.clear();
+	particleSnapshot.unsupportedRooms = 0;
+	std::vector<LightData> unshadowedExtras;
+	std::vector<RE::NiPointer<RE::BSLight>> extraIdentities;
 	auto smState = globals::game::smState;
 	auto& isl = globals::features::inverseSquareLighting;
 
@@ -424,7 +434,13 @@ void LightLimitFix::UpdateLights()
 
 	auto addRoom = [&](RE::NiNode* node, LightData& light) {
 		uint8_t roomIndex = 0;
+		if (!node)
+			return;
 		if (auto it = roomNodes.find(node); it == roomNodes.cend()) {
+			if (roomNodes.size() >= 128) {
+				++particleSnapshot.unsupportedRooms;
+				return; // The unchanged LightData ABI contains exactly 128 room bits.
+			}
 			roomIndex = static_cast<uint8_t>(roomNodes.size());
 			roomNodes.insert_or_assign(node, roomIndex);
 		} else {
@@ -476,12 +492,23 @@ void LightLimitFix::UpdateLights()
 						light.lightFlags.set(LightFlags::Shadow);
 					}
 
-					// Check for inactive shadow light
+					// Keep an active light without a screen-mask assignment for particles.
+					// It contributes unshadowed if no post-shadow descriptor is usable.
+					if (light.shadowMaskIndex == 255) {
+						SetLightPosition(light, niLight->world.translate);
+						if ((light.color.x + light.color.y + light.color.z) * light.fade > 1e-4 && light.radius > 1e-4) {
+							particleSnapshotWork.Try([&] {
+								unshadowedExtras.push_back(light);
+								extraIdentities.push_back(e);
+							});
+						}
+					}
 					if (light.shadowMaskIndex != 255) {
 						SetLightPosition(light, niLight->world.translate);
 
 						if ((light.color.x + light.color.y + light.color.z) * light.fade > 1e-4 && light.radius > 1e-4) {
 							lightsData.push_back(light);
+							particleSnapshotWork.Try([&] { particleSnapshot.identities.push_back(e); });
 						}
 					}
 				}
@@ -509,11 +536,61 @@ void LightLimitFix::UpdateLights()
 	context->Unmap(lights->resource.get(), 0);
 
 	UpdateStructure();
+
+	// Optional sidecar allocations cannot interrupt the original LLF update above.
+	// A failure in any earlier sidecar operation leaves publication incomplete.
+	particleSnapshotWork.Try([&] {
+		particleSnapshot.lights.assign(lightsData.begin(), lightsData.begin() + lightCount);
+		particleSnapshot.identities.resize(lightCount); // Appended particle lights have no engine shadow identity.
+		particleSnapshot.clusteredCount = lightCount;
+		particleSnapshot.shadowEpoch = ParticleShadowRuntime::Epoch();
+		for (size_t i = 0; i < unshadowedExtras.size() && particleSnapshot.lights.size() < MAX_LIGHTS; ++i) {
+			particleSnapshot.lights.push_back(unshadowedExtras[i]);
+			particleSnapshot.identities.push_back(extraIdentities[i]);
+		}
+		particleSnapshot.camera = { eyePositionCached.x, eyePositionCached.y, eyePositionCached.z, 0 };
+		particleSnapshot.view = globals::game::frameBufferCached.GetCameraView();
+		particleSnapshot.projection = globals::game::frameBufferCached.GetCameraProj();
+		particleSnapshot.nearPlane = lightsNear;
+		particleSnapshot.farPlane = lightsFar;
+		std::copy_n(clusterSize, 3, particleSnapshot.clusterSize);
+		particleSnapshot.thirdPerson = globals::game::frameBufferCached.GetFrameParams().y != 0;
+		CaptureParticleRooms();
+		particleSnapshot.publication = { globals::state->frameCount, static_cast<uint32_t>(particleSnapshot.lights.size()), true };
+	});
 }
 
 void LightLimitFix::UpdateStructure()
 {
 	auto context = globals::d3d::context;
+	// Retain the exact GPU camera block the EXISTING cluster shaders consume.
+	// CPU frameBufferCached is the light-position origin, not proof of the inherited b12.
+	// Missing/invalid b12 selects the complete light-table fallback for particles only.
+	particleSnapshot.clusterCameraValid = false;
+	particleSnapshotWork.Try([&] {
+		winrt::com_ptr<ID3D11Buffer> camera;
+		context->CSGetConstantBuffers(12, 1, camera.put());
+		if (camera) {
+			D3D11_BUFFER_DESC source{};
+			camera->GetDesc(&source);
+			if (source.ByteWidth >= sizeof(globals::FrameBuffer) && source.ByteWidth <= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16) {
+				D3D11_BUFFER_DESC existing{};
+				if (particleSnapshot.clusterCamera) particleSnapshot.clusterCamera->GetDesc(&existing);
+				if (!particleSnapshot.clusterCamera || existing.ByteWidth != source.ByteWidth) {
+					D3D11_BUFFER_DESC copy{};
+					copy.ByteWidth = source.ByteWidth;
+					copy.Usage = D3D11_USAGE_DEFAULT;
+					copy.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+					winrt::com_ptr<ID3D11Buffer> buffer;
+					DX::ThrowIfFailed(globals::d3d::device->CreateBuffer(&copy, nullptr, buffer.put()));
+					Util::SetResourceName(buffer.get(), "GPUParticles::ClusterCameraSnapshot");
+					particleSnapshot.clusterCamera = std::move(buffer);
+				}
+				context->CopyResource(particleSnapshot.clusterCamera.get(), camera.get());
+				particleSnapshot.clusterCameraValid = true;
+			}
+		}
+	});
 
 	lightsNear = *globals::game::cameraNear;
 	lightsFar = *globals::game::cameraFar;

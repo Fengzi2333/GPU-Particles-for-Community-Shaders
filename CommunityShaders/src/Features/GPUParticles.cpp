@@ -22,6 +22,7 @@
 #include "GPUParticlesUtilityProbe.h"
 #include "GPUParticlesStateBackup.h"
 #include "HDRDisplay.h"
+#include "IBL.h"
 #include "ScreenSpaceGI.h"
 #include "Skylighting.h"
 #include "Upscaling.h"
@@ -30,6 +31,9 @@
 #include "Utils/Game.h"
 #include "Utils/LinearClampSampler.h"
 #include "VolumetricShadows.h"
+#include "ParticleLightingSources.h"
+#include "GPUParticlesPointLighting.h"
+#include "ParticleShadowRuntime.h"
 
 #include "../I18n/I18n.h"
 
@@ -106,61 +110,10 @@ namespace
 	};
 
 	/**
-	 * @brief Saves one pixel shader resource slot and puts the previous one back.
-	 * @details The shared backup the particle pass draws inside covers the pixel
-	 * stage's t0..t15 and b0..b1 only, so the slots past that - the volumetric shadow
-	 * map at t18 and the directional shadow data at t98 - need their own save and
-	 * restore. The particle pass must not leave its own lighting data behind in a slot
-	 * the engine's own passes read.
-	 *
-	 * The view is fetched with PSGetShaderResources, which hands out a reference: the
-	 * destructor gives that reference back.
-	 */
-	class ScopedPixelResourceSlot
-	{
-	public:
-		ScopedPixelResourceSlot(ID3D11DeviceContext* a_context, UINT a_slot) :
-			context(a_context),
-			slot(a_slot)
-		{
-			context->PSGetShaderResources(slot, 1, &saved);
-		}
-
-		~ScopedPixelResourceSlot()
-		{
-			if (!context)
-				return;
-			context->PSSetShaderResources(slot, 1, &saved);
-			if (saved)
-				saved->Release();
-		}
-
-		ScopedPixelResourceSlot(ScopedPixelResourceSlot const&) = delete;
-		ScopedPixelResourceSlot& operator=(ScopedPixelResourceSlot const&) = delete;
-
-		/**
-		 * @brief The view the slot held when this guard was created.
-		 * @details The reference belongs to the guard: it is released when the guard
-		 * goes away, so the caller must not release it again.
-		 */
-		ID3D11ShaderResourceView* Saved() const { return saved; }
-
-	private:
-		ID3D11DeviceContext* context = nullptr;
-		UINT slot = 0;
-		ID3D11ShaderResourceView* saved = nullptr;
-	};
-
-	/**
 	 * @brief Saves one pixel shader constant buffer slot and puts the previous one back.
-	 * @details The shared backup the particle pass draws inside covers the pixel
-	 * stage's b0..b1 only, so the slots past that - the shared data block at b5 and
-	 * the feature data block at b6 - need their own save and restore. The particle
-	 * pass must not leave its own lighting data behind in a slot the engine's own
-	 * passes read.
-	 *
-	 * The buffer is fetched with PSGetConstantBuffers, which hands out a reference:
-	 * the destructor gives that reference back.
+	 * @details Used by the standalone anchor probe's temporary b0 binding. The main
+	 * lighting slots are owned together by ParticleLighting::PixelBindings.
+	 * PSGetConstantBuffers hands out a reference, released by the destructor.
 	 */
 	class ScopedPixelConstantBufferSlot
 	{
@@ -191,23 +144,6 @@ namespace
 	};
 
 	/**
-	 * @brief The pixel shader slot the directional shadow data lives in.
-	 * @details Community Shaders publishes it there every frame
-	 * (Deferred::CopyShadowLightData), and Common/ShadowSampling.hlsli reads it from
-	 * the same register.
-	 */
-	constexpr UINT kDirectionalShadowLightsShaderSlot = 98;
-
-	/**
-	 * @brief The pixel shader slot the skylighting probe grid lives in.
-	 * @details The skylighting header declares the probe array in slot fifty for a
-	 * pixel shader (features/Skylighting/Shaders/Skylighting/Skylighting.hlsli), and
-	 * the particle pass binds the very same grid there so the sky's visibility can be
-	 * read at the particle's own position.
-	 */
-	constexpr UINT kSkylightingProbeShaderSlot = 50;
-
-	/**
 	 * @brief Why the directional shadow can or cannot be read this frame.
 	 * @details The shadow needs three things, and every one of them may be missing:
 	 * the volumetric shadow feature has to be loaded (it is the feature that produces
@@ -223,15 +159,17 @@ namespace
 	 * diagnostic draws magenta when there is nothing to show and the panel then says
 	 * WHICH of the three is missing.
 	 */
-	GPUParticles::ShadowAvailability EvaluateShadowAvailability(ID3D11ShaderResourceView* a_sharedShadowMap)
+	GPUParticles::ShadowAvailability ShadowAvailabilityOf(const ParticleLighting::TermState& state)
 	{
-		if (!globals::features::volumetricShadows.loaded)
-			return GPUParticles::ShadowAvailability::NoFeature;
-		if (!a_sharedShadowMap)
-			return GPUParticles::ShadowAvailability::NoMap;
-		if (!globals::deferred || !globals::deferred->directionalShadowLights)
-			return GPUParticles::ShadowAvailability::NoLightData;
-		return GPUParticles::ShadowAvailability::Available;
+		if (state.available) return GPUParticles::ShadowAvailability::Available;
+		if (std::strcmp(state.reason, "no_feature") == 0) return GPUParticles::ShadowAvailability::NoFeature;
+		if (std::strcmp(state.reason, "no_map") == 0) return GPUParticles::ShadowAvailability::NoMap;
+		return GPUParticles::ShadowAvailability::NoLightData;
+	}
+
+	GPUParticles::ShadowAvailability EvaluateShadowAvailability(ID3D11ShaderResourceView* publishedMap)
+	{
+		return ShadowAvailabilityOf(ParticleLighting::CaptureDirectionalShadowState(globals::state->frameCount, publishedMap));
 	}
 
 	/**
@@ -2423,7 +2361,7 @@ void GPUParticles::BuildRenderGroups()
  * that is applied, and it is 0 while the shadow map or the directional shadow data is
  * not there, so the shadow is not read at all in that case.
  */
-void GPUParticles::UploadEmitterRenderData(float a_shadowStrength)
+void GPUParticles::UploadEmitterRenderData(const ParticleLighting::Frame& frame)
 {
 	const uint32_t count = static_cast<uint32_t>(emitters.size());
 	if (count == 0)
@@ -2491,7 +2429,7 @@ void GPUParticles::UploadEmitterRenderData(float a_shadowStrength)
 		// and it is 0 while the shadow map or the directional shadow data is not there;
 		// the emissive amount is the emitter's own [Appearance] Emissive key, which is
 		// how much light the particle makes itself.
-		data.lightParams = float4(definition.litAmount, a_shadowStrength, definition.emissive, 0.0f);
+		data.lightParams = float4(frame.EffectiveLit(definition.litAmount), frame.directionalShadow.available ? 1.0f : 0.0f, definition.emissive, 0.0f);
 	}
 
 	// The upload is the one step of this that can fail at the driver level, and
@@ -2618,6 +2556,11 @@ bool GPUParticles::ResolveCameraMatrices(PerFrameData& a_frame, float3& a_camera
 	return true;
 }
 
+bool GPUParticles::NeedsPointShadows() const
+{
+	return loaded && settings.Enabled && std::any_of(emitters.begin(), emitters.end(), [](const auto& emitter) { return emitter.litAmount > 0; });
+}
+
 void GPUParticles::DrawSettings()
 {
 	// The particle counts at the bottom are read back from the GPU, which costs a stall,
@@ -2629,6 +2572,175 @@ void GPUParticles::DrawSettings()
 	// this function runs only while these settings are on screen, so the flag it sets is
 	// the panel saying "I am being drawn" (docs/issues/performance.md).
 	diagnosticsPanelVisible = true;
+
+	if (shaderCompilationAttempted && (!renderVS || !renderPS || !simulateCS || !emitCS)) {
+		ImGui::TextWrapped(T(TKEY("shader_compilation_failed"), "Particle shader compilation failed. Per-frame retries are suspended; clear the shader cache after correcting the shader files."));
+	}
+	if (ImGui::TreeNode(T(TKEY("lighting_consumption"), "Last consumed lighting inputs"))) {
+		const auto show = [](const char* name, const ParticleLighting::TermState& term) {
+			ImGui::Text(T(TKEY("lighting_term_state"), "%s: available=%u; frame=%u; epoch=%llu; reason=%s"),
+				name, static_cast<unsigned>(term.available), term.frame, static_cast<unsigned long long>(term.epoch), term.reason);
+		};
+		show(T(TKEY("lighting_core"), "Shared context"), lastLightingFrame.core);
+		show(T(TKEY("lighting_ambient"), "SH ambient"), lastLightingFrame.ambient);
+		show(T(TKEY("lighting_ibl"), "Diffuse IBL"), lastLightingFrame.ibl);
+		show(T(TKEY("lighting_sky"), "Sky visibility"), lastLightingFrame.skyVisibility);
+		show(T(TKEY("lighting_directional"), "Directional light"), lastLightingFrame.directional);
+		show(T(TKEY("lighting_directional_shadow"), "Directional shadow"), lastLightingFrame.directionalShadow);
+		show(T(TKEY("lighting_point"), "Point lighting"), lastLightingFrame.point);
+		show(T(TKEY("lighting_local_shadow"), "Local shadows"), lastLightingFrame.localShadow);
+		ImGui::TreePop();
+	}
+
+	const auto& pointSnapshot = globals::features::lightLimitFix.particleSnapshot;
+	ImGui::Text(T(TKEY("point_lighting_statistics"), "Point lights: %u; shadow records: %u; room boxes: %u; unsupported rooms: %u"),
+		pointSnapshot.publication.count, pointLighting.shadowCount,
+		static_cast<uint32_t>(pointSnapshot.rooms.size()), pointSnapshot.unsupportedRooms);
+
+	auto& writeTrace = ParticleShadowDiagnostics::writeTrace;
+	ImGui::BeginDisabled(writeTrace.status == ParticleShadowDiagnostics::WriteStatus::Armed || writeTrace.status == ParticleShadowDiagnostics::WriteStatus::Collecting);
+	if (ImGui::Button(T(TKEY("point_shadow_write_capture"), "Capture next local-shadow write frame"))) writeTrace.Arm();
+	ImGui::EndDisabled();
+	ImGui::Text(T(TKEY("point_shadow_write_summary"), "Write trace: status=%u (0 idle / 1 armed / 2 collecting / 3 complete); frame=%u; events=%u/64; truncated=%u"),
+		static_cast<unsigned>(writeTrace.status), writeTrace.frame, writeTrace.count, static_cast<unsigned>(writeTrace.truncated));
+	ImGui::TextWrapped(T(TKEY("point_shadow_write_help"), "One full main-shadow frame, CPU metadata only. Automatically completes at the next main-shadow entry. Expand for all bounded events; no events means no scoped local draws were observed. Addresses identify objects only within this capture."));
+	if (ImGui::TreeNode(T(TKEY("point_shadow_write_events"), "Local-shadow write events"))) {
+		static constexpr const char* kindNames[] = { "RenderEntry", "Draw", "RenderExit", "EarlyPrepass", "Consume" };
+		for (uint32_t index = 0; index < writeTrace.count; ++index) {
+			const auto& event = writeTrace.events[index];
+			ImGui::Separator();
+			ImGui::Text(T(TKEY("point_shadow_write_event"), "[%u] %s light=%p draws=%u descriptors=%u flags=%u maps=%u"),
+				index, kindNames[static_cast<unsigned>(event.kind)], reinterpret_cast<void*>(event.light.identity), event.draws,
+				event.light.descriptorCount, event.light.lightTypeFlags, event.light.shadowMapCount);
+			for (uint32_t part = 0; part < 2 && part < event.light.descriptorCount; ++part) {
+				const auto& descriptor = event.light.descriptors[part];
+				ImGui::Text(T(TKEY("point_shadow_descriptor"), "Descriptor[%u]: target=%u index=%u enabled=%u port=(%d,%d,%d,%d)"),
+					part, descriptor.target, descriptor.slice, descriptor.enabled, descriptor.port[0], descriptor.port[1], descriptor.port[2], descriptor.port[3]);
+			}
+			if (event.kind != ParticleShadowDiagnostics::WriteKind::Draw) continue;
+			const auto& depth = event.depth; const auto& texture = event.texture;
+			ImGui::Text(T(TKEY("point_shadow_write_depth"), "DSV=%p resource=%p dimension=%u format=%u array=%u first=%u count=%u mip=%u"),
+				reinterpret_cast<void*>(event.depthView), reinterpret_cast<void*>(event.resource), depth.dimension, depth.format,
+				static_cast<unsigned>(depth.arrayView), depth.firstSlice, depth.sliceCount, depth.mip);
+			ImGui::Text(T(TKEY("point_shadow_write_texture"), "Texture2D=%u size=%ux%u slices=%u format=%u mips=%u samples=%u; viewports=%u"),
+				static_cast<unsigned>(texture.texturePresent), texture.width, texture.height, texture.textureSlices,
+				texture.textureFormat, texture.textureMipLevels, texture.sampleCount, event.viewportCount);
+			for (uint32_t port = 0; port < event.viewportCount && port < event.viewports.size(); ++port) {
+				const auto& viewport = event.viewports[port];
+				ImGui::Text(T(TKEY("point_shadow_write_viewport"), "Viewport[%u]: xy=(%g,%g) size=(%g,%g) depth=(%g,%g)"),
+					port, viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height, viewport.MinDepth, viewport.MaxDepth);
+			}
+		}
+		ImGui::TreePop();
+	}
+
+	ImGui::Text(T(TKEY("point_shadow_private_snapshot"), "Private shadow snapshot: epoch=%llu; frozen records=%u; storage=%.1f MiB"),
+		static_cast<unsigned long long>(ParticleShadowRuntime::Epoch()), ParticleShadowRuntime::FrozenCount(),
+		static_cast<double>(ParticleShadowRuntime::SnapshotBytes()) / (1024.0 * 1024.0));
+	ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_help"), "If frozen records stay at zero, expand Snapshot pipeline diagnostics below. No capture button is required. Compare each attempt's own frame and epoch; legacy descriptor captures do not prove a private snapshot was published."));
+	const auto snapshotDiagnostic = ParticleShadowRuntime::GetDiagnostics();
+	const auto& completedProduction = snapshotDiagnostic.production;
+	const auto& completedConsume = snapshotDiagnostic.consume;
+	ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_summary"), "Snapshot pipeline: begin=%s; freeze=%s; consume=%s; hooks=0x%04X/0x1FFF"),
+		snapshotDiagnostic.begin.reason, completedProduction.reason, completedConsume.reason, snapshotDiagnostic.hookMask);
+	if (ImGui::TreeNode(T(TKEY("point_shadow_pipeline_details"), "Snapshot pipeline diagnostics"))) {
+		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_frames"), "Latest Begin: frame=%u epoch=%llu result=%s; completed production: frame=%u epoch=%llu begin=%s freeze=%s"),
+			snapshotDiagnostic.begin.frame, static_cast<unsigned long long>(snapshotDiagnostic.begin.epoch), snapshotDiagnostic.begin.reason,
+			completedProduction.frame, static_cast<unsigned long long>(completedProduction.epoch), completedProduction.beginReason, completedProduction.reason);
+		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_invalidation"), "First production invalidation=%s; foreign observations=%u; nested producers=%u"),
+			completedProduction.invalidation, completedProduction.foreign, completedProduction.nesting);
+		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_observations"), "Candidates=%u; observed draws=%u; target draws=%u; depth clears=%u; target clears=%u; source writes=%u; unknown command lists=%u"),
+			completedProduction.candidates, completedProduction.draws, completedProduction.targetDraws,
+			completedProduction.clears, completedProduction.targetClears, completedProduction.writes, completedProduction.unknownCommands);
+		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_proofs"), "Missing proofs=%u; invalid proofs=%u; final frozen records=%u; atlas result=%s HRESULT=0x%08X"),
+			completedProduction.proofMissing, completedProduction.proofInvalid, completedProduction.frozen,
+			completedProduction.atlasReason, static_cast<unsigned>(completedProduction.atlasResult));
+		const auto& texture = completedProduction.texture;
+		const auto& view = completedProduction.view;
+		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_texture"), "Source texture: size=%ux%u slices=%u format=%u mips=%u samples=%u quality=%u usage=%u bind=0x%X cpu=0x%X misc=0x%X"),
+			texture.Width, texture.Height, texture.ArraySize, static_cast<unsigned>(texture.Format), texture.MipLevels,
+			texture.SampleDesc.Count, texture.SampleDesc.Quality, static_cast<unsigned>(texture.Usage),
+			texture.BindFlags, texture.CPUAccessFlags, texture.MiscFlags);
+		ImGui::Text(T(TKEY("point_shadow_pipeline_view"), "Source SRV: dimension=%u format=%u"),
+			static_cast<unsigned>(view.ViewDimension), static_cast<unsigned>(view.Format));
+		if (view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY) {
+			ImGui::Text(T(TKEY("point_shadow_pipeline_view_range"), "Source SRV array: first=%u count=%u mip=%u mip levels=%u"),
+				view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize, view.Texture2DArray.MostDetailedMip, view.Texture2DArray.MipLevels);
+		}
+		const auto& makeShadow = completedProduction.makeShadow;
+		for (size_t index = 1; index < makeShadow.reasons.size(); ++index) {
+			if (makeShadow.reasons[index]) {
+				ImGui::Text(T(TKEY("point_shadow_pipeline_make_reason"), "Frozen MakeShadow %s: rejected=%u"),
+					ParticleShadowDiagnostics::Name(static_cast<ParticleShadowDiagnostics::Reason>(index)), makeShadow.reasons[index]);
+			}
+		}
+		if (makeShadow.first.present) {
+			const auto& sample = makeShadow.first;
+			ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_make_first"), "First frozen rejection: reason=%s light=%p descriptors=%u maps=%u failed part=%u radius=%g bias=%g"),
+				ParticleShadowDiagnostics::Name(sample.reason), reinterpret_cast<void*>(sample.identity),
+				sample.descriptorCount, sample.shadowMapCount, sample.failedPart, sample.radius, sample.bias);
+			for (uint32_t part = 0; part < sample.descriptorCount && part < sample.descriptors.size(); ++part) {
+				const auto& descriptor = sample.descriptors[part];
+				ImGui::Text(T(TKEY("point_shadow_descriptor"), "Descriptor[%u]: target=%u index=%u enabled=%u port=(%d,%d,%d,%d)"),
+					part, descriptor.target, descriptor.slice, descriptor.enabled, descriptor.port[0], descriptor.port[1], descriptor.port[2], descriptor.port[3]);
+			}
+		}
+		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_consume"), "Completed consume: frame=%u epoch=%llu publication epoch=%llu result=%s candidates=%u accepted=%u"),
+			completedConsume.frame, static_cast<unsigned long long>(completedConsume.epoch),
+			static_cast<unsigned long long>(completedConsume.publicationEpoch), completedConsume.reason, completedConsume.candidates, completedConsume.accepted);
+		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_hook_bits"), "Hook bits 0..12: DrawIndexed, Draw, IndexedInstanced, Instanced, Auto, indirect39, indirect40, CopyRegion, Copy, Update, Clear, Resolve, Execute. All installed = 0x1FFF. Zero source fields may mean that phase exited before metadata was read. A validation rejection may have HRESULT=0; captured means a validated GPU copy was queued, not CPU-confirmed GPU completion."));
+		ImGui::TreePop();
+	}
+	const auto& shadowDiagnostic = globals::features::lightLimitFix.particleShadowDiagnostics;
+	const auto& shadowCapture = shadowDiagnostic.capture;
+	const auto& shadowConsume = shadowDiagnostic.consume;
+	const char* runtime = REL::Module::IsVR() ? "VR" : (REL::Module::IsAE() ? "AE" : "SE");
+	ImGui::Text(T(TKEY("point_shadow_summary"), "Local shadow diagnostics (%s): capture frame=%u called=%u; consume frame=%u called=%u; current=%u"),
+		runtime, shadowCapture.frame, static_cast<unsigned>(shadowCapture.called), shadowConsume.frame,
+		static_cast<unsigned>(shadowConsume.called), globals::state->frameCount);
+	ImGui::Text(T(TKEY("point_shadow_counts"), "Active shadow entries=%u; legacy descriptor captures=%u; duplicate-invalidated=%u; consumer shadow lights=%u; accepted frozen=%u"),
+		shadowCapture.candidates, shadowCapture.captured, shadowCapture.duplicateInvalidations, shadowConsume.candidates, shadowConsume.accepted);
+	if (ImGui::TreeNode(T(TKEY("point_shadow_details"), "Local shadow diagnostic details"))) {
+		ImGui::Text(T(TKEY("point_shadow_calls"), "Calls (total capture/consume)=%llu/%llu; latest-frame capture/consume calls=%u/%u"),
+			static_cast<unsigned long long>(shadowDiagnostic.earlyCalls), static_cast<unsigned long long>(shadowDiagnostic.consumeCalls),
+			shadowCapture.callsInFrame, shadowConsume.callsInFrame);
+		for (size_t index = 1; index < shadowCapture.reasons.size(); ++index) {
+			if (shadowCapture.reasons[index] || shadowConsume.reasons[index])
+				ImGui::Text(T(TKEY("point_shadow_reason"), "%s: capture=%u consume=%u"),
+					ParticleShadowDiagnostics::Name(static_cast<ParticleShadowDiagnostics::Reason>(index)), shadowCapture.reasons[index], shadowConsume.reasons[index]);
+		}
+		auto drawSample = [&](const ParticleShadowDiagnostics::Sample& sample) {
+			if (!sample.present) return;
+			const auto& view = sample.view;
+			ImGui::Text(T(TKEY("point_shadow_view"), "View: present=%u dimension=%u format=%u mip=%u levels=%u; array=%u first=%u count=%u"),
+				static_cast<unsigned>(view.present), view.dimension, view.format, view.mip, view.viewMipLevels,
+				static_cast<unsigned>(view.arrayView), view.firstSlice, view.sliceCount);
+			if (!view.arrayView)
+				ImGui::TextUnformatted(T(TKEY("point_shadow_nonarray"), "Array fields unavailable: SRV is not Texture2DArray."));
+			ImGui::Text(T(TKEY("point_shadow_texture"), "Texture: resource=%u Texture2D=%u width=%u height=%u arraySize=%u format=%u mips=%u samples=%u"),
+				static_cast<unsigned>(view.resourcePresent), static_cast<unsigned>(view.texturePresent), view.width, view.height,
+				view.textureSlices, view.textureFormat, view.textureMipLevels, view.sampleCount);
+			if (!sample.lightPresent) {
+				ImGui::TextUnformatted(T(TKEY("point_shadow_no_light"), "No light descriptor in this failure sample."));
+				return;
+			}
+			ImGui::Text(T(TKEY("point_shadow_light"), "Light=%p; flags D/P/F=%u/%u/%u; mapCount=%u; descriptors=%u; failedPart=%u; radius=%g; bias=%g"),
+				reinterpret_cast<void*>(sample.identity), sample.lightTypeFlags & 1u, (sample.lightTypeFlags >> 1) & 1u, (sample.lightTypeFlags >> 2) & 1u,
+				sample.shadowMapCount, sample.descriptorCount, sample.failedPart, sample.radius, sample.bias);
+			for (size_t index = 0; index < sample.descriptors.size() && index < sample.descriptorCount; ++index) {
+				const auto& descriptor = sample.descriptors[index];
+				ImGui::Text(T(TKEY("point_shadow_descriptor"), "Descriptor[%u]: target=%u index=%u enabled=%u port=(%d,%d,%d,%d)"),
+					static_cast<unsigned>(index), descriptor.target, descriptor.slice, descriptor.enabled,
+					descriptor.port[0], descriptor.port[1], descriptor.port[2], descriptor.port[3]);
+			}
+		};
+		const char* noFailure = T(TKEY("point_shadow_no_failure"), "none (this invocation)");
+		ImGui::Text(T(TKEY("point_shadow_capture_sample"), "Capture first failure: %s"), shadowCapture.first.present ? ParticleShadowDiagnostics::Name(shadowCapture.first.reason) : noFailure);
+		drawSample(shadowCapture.first);
+		ImGui::Text(T(TKEY("point_shadow_consume_sample"), "Consume first failure: %s"), shadowConsume.first.present ? ParticleShadowDiagnostics::Name(shadowConsume.first.reason) : noFailure);
+		drawSample(shadowConsume.first);
+		ImGui::TreePop();
+	}
 
 	ImGui::Checkbox("Enabled", &settings.Enabled);
 	if (ImGui::IsItemHovered())
@@ -2663,12 +2775,12 @@ void GPUParticles::DrawSettings()
 	// indistinguishable from one that is not lit at all. The panel says which ones
 	// are available.
 	{
-		const char* skyVisibilityState = globals::features::skylighting.loaded
+		const char* skyVisibilityState = lastLightingFrame.skyVisibility.available
 			? T(TKEY("lighting_available"), "available")
-			: T(TKEY("lighting_missing"), "not loaded");
-		const char* shadowState = globals::features::volumetricShadows.loaded
+			: T(TKEY("lighting_input_unavailable"), "unavailable at last consumption");
+		const char* shadowState = lastLightingFrame.directionalShadow.available
 			? T(TKEY("lighting_available"), "available")
-			: T(TKEY("lighting_missing"), "not loaded");
+			: T(TKEY("lighting_input_unavailable"), "unavailable at last consumption");
 		const std::string lightingState = I18n::GetSingleton()->Format(
 			TKEY("lighting_state"),
 			{ { "skylighting", skyVisibilityState }, { "shadow", shadowState } },
@@ -4201,12 +4313,11 @@ void GPUParticles::RunShadowAnchorProbe()
 	// read, and the two are not guaranteed to be the same resource. The view
 	// pointer, its mip range and the producer's generation together say what
 	// was measured (docs/issues/camera-space-saga.md, §41).
-	winrt::com_ptr<ID3D11ShaderResourceView> shadowMapView;
-	context->PSGetShaderResources(VolumetricShadows::kSharedShadowMapShaderSlot, 1, shadowMapView.put());
+	const auto shadowMapView = ParticleLighting::CaptureDirectionalShadowMap(context);
 
-	const ShadowAvailability availability = EvaluateShadowAvailability(shadowMapView.get());
+	const ShadowAvailability availability = EvaluateShadowAvailability(shadowMapView.Get());
 	shadowAnchorDiagnostics.inputAvailability = availability;
-	shadowAnchorDiagnostics.inputView = shadowMapView.get();
+	shadowAnchorDiagnostics.inputView = shadowMapView.Get();
 	shadowAnchorDiagnostics.inputMostDetailedMip = 0;
 	shadowAnchorDiagnostics.inputMipLevels = 0;
 	shadowAnchorDiagnostics.inputViewDimension = 0;
@@ -4350,9 +4461,8 @@ void GPUParticles::ReadBackShadowAnchor()
 		// a frame or more ago, and the input may have gone away in between: a
 		// read back that arrives after that must not put an old valid reading
 		// back on the panel as if it were current.
-		winrt::com_ptr<ID3D11ShaderResourceView> shadowMapView;
-		context->PSGetShaderResources(VolumetricShadows::kSharedShadowMapShaderSlot, 1, shadowMapView.put());
-		const ShadowAvailability availability = EvaluateShadowAvailability(shadowMapView.get());
+		const auto shadowMapView = ParticleLighting::CaptureDirectionalShadowMap(context);
+		const ShadowAvailability availability = EvaluateShadowAvailability(shadowMapView.Get());
 		std::memcpy(shadowAnchorDiagnostics.values, mapped.pData, sizeof(shadowAnchorDiagnostics.values));
 		context->Unmap(anchorProbeStaging->resource.get(), 0);
 		bool finite = true;
@@ -4714,6 +4824,8 @@ void GPUParticles::EnsureDepthStates()
 
 void GPUParticles::SetupResources()
 {
+	ClearShaderCache();
+	pointLighting = {};
 	logger::info("[GPU Particles] SetupResources begin");
 	CreateParticleBuffer();
 	// The sort buffers follow the particle buffer: they are sized by the biggest
@@ -4885,6 +4997,9 @@ void GPUParticles::Reset()
 
 void GPUParticles::ClearShaderCache()
 {
+	shaderCompilationAttempted = false;
+	pointLighting.compilationAttempted = false;
+	pointLighting.shader = nullptr;
 	// Only drop the compiled shaders here. Draw() recompiles them lazily on the next
 	// frame that actually needs them, which matches how the other features treat
 	// their shader cache and keeps the caller (disk cache clearing, file watcher)
@@ -5480,6 +5595,9 @@ void GPUParticles::CreateCullingResources()
 
 void GPUParticles::CreateShaders()
 {
+	if (shaderCompilationAttempted)
+		return;
+	shaderCompilationAttempted = true;
 	try {
 	// Culling is disabled (docs/design/culling-indirect.md section 20.16): the engine / CS
 	// already removes off screen particles, so neither the extra VS variant nor CullCS.hlsl
@@ -5512,6 +5630,8 @@ void GPUParticles::CreateShaders()
 	// The features are loaded before the resources are set up, so their state is final
 	// by the time the shaders are compiled.
 	std::vector<std::pair<const char*, const char*>> lightingDefines;
+	if (globals::features::ibl.loaded)
+		lightingDefines.push_back({ "IBL", nullptr });
 	if (globals::features::screenSpaceGI.loaded)
 		lightingDefines.push_back({ "SSGI", nullptr });
 	if (globals::features::volumetricShadows.loaded)
@@ -5862,8 +5982,8 @@ void GPUParticles::Draw()
 		}
 	}
 
-	// ClearShaderCache() only releases the shader pointers, so compile them here, on
-	// the frame that actually needs them, instead of in a frame that never draws.
+	// An invalidated generation compiles lazily once. A failed generation stays
+	// disabled until explicit cache invalidation or resource setup, never recompiling per frame.
 	if (!renderVS || !renderPS || !simulateCS || !emitCS)
 		CreateShaders();
 
@@ -6482,6 +6602,7 @@ void GPUParticles::Draw()
 	// The guard owns the whole exit sequence, the shared backup included, so the
 	// engine's bindings are put back whether the pass ends normally or not.
 	GPUParticlesUtil::ScopedParticleStateBackup particleSlots(context, stateBackup);
+	ParticlePointDetail::VertexResultSlot pointResultSlot(context);
 
 	auto* profiler = globals::profiler;
 
@@ -6643,6 +6764,11 @@ void GPUParticles::Draw()
 			profiler->EndPass();
 		}
 	}
+
+	// Simulated positions are final; sort indirection later still indexes this global-slot result.
+	ParticleLighting::Frame lightingFrame(globals::state->frameCount);
+	ID3D11ShaderResourceView* pointResult = UpdatePointLighting(lightingFrame);
+	context->VSSetShaderResources(3, 1, &pointResult);
 
 	// Per emitter live counts, i.e. the number the pool actually let each emitter keep.
 	// deadCountBuffer[i] is emitter i's freelist head, so alive_i = quota_i - head_i
@@ -7127,82 +7253,10 @@ void GPUParticles::Draw()
 		// stage still gets the engine's buffer because ExponentialHeightFog.hlsli compiles
 		// references to FrameBuffer::CameraViewProj; the NoVolumetric path this pass takes never
 		// evaluates them, and the buffer belongs to the engine, so leaving it bound is harmless.
-		ID3D11Buffer* frameBuffers[] = { *globals::game::perFrame };
-		context->PSSetConstantBuffers(12, 1, frameBuffers);
-
-		// The lighting's own constant blocks: the shared data block (b5) and the
-		// feature data block (b6). The particle's pixel shader reads the SH ambient
-		// and the sun's colour out of the shared data block
-		// (Common/SharedData.hlsli: cbuffer SharedData : register(b5)) and the
-		// linear lighting and the skylighting settings out of the feature data
-		// block (cbuffer FeatureData : register(b6)).
-		//
-		// Both slots used to be left over from whatever pass ran before this one:
-		// the particle pass never bound them, so the lighting read whatever the
-		// previous pass happened to leave there. They are bound explicitly now and
-		// this pass owns them - the guards put the engine's own bindings back when
-		// the pass is done, so the pass that comes after this one still sees the
-		// bindings it expects. The deferred composite binds the very same two
-		// blocks this way (Deferred.cpp:736-737).
-		ScopedPixelConstantBufferSlot sharedDataConstantSlot(context, 5);
-		ScopedPixelConstantBufferSlot featureDataConstantSlot(context, 6);
-		if (globals::state && globals::state->sharedDataCB && globals::state->featureDataCB) {
-			ID3D11Buffer* sharedDataBuffers[] = { globals::state->sharedDataCB->CB() };
-			context->PSSetConstantBuffers(5, 1, sharedDataBuffers);
-			ID3D11Buffer* featureDataBuffers[] = { globals::state->featureDataCB->CB() };
-			context->PSSetConstantBuffers(6, 1, featureDataBuffers);
-		}
-
-		// The lighting inputs. Every one of them belongs to a feature that may not be
-		// loaded, and every one of them may be empty even when it is: the SSGI
-		// textures hold nothing while the feature has nothing to say, and the shadow
-		// map is only published when the engine rendered a shadow map.
-		//
-		// They are bound anyway - a null view is the documented way of saying "this
-		// input is not there", and the shader's own degradation paths handle it. The
-		// slots past the shared backup's sixteen (t18 and t98) are saved and put back
-		// by the guards, so the pass leaves the engine's own bindings alone.
-		//
-		// The shadow map is the one the volumetric shadow feature published in its own
-		// slot, so it is exactly the map the engine's other consumers read - and it is
-		// null when there is no map, which is the case the shader has to survive.
-		ScopedPixelResourceSlot sharedShadowMapSlot(context, VolumetricShadows::kSharedShadowMapShaderSlot);
-		ScopedPixelResourceSlot directionalShadowLightsSlot(context, kDirectionalShadowLightsShaderSlot);
-
-		// The screen space GI textures. The feature hands out four of them - the
-		// occlusion, the indirect light's Y and CoCg, and the specular GI - and only
-		// the two indirect light ones belong to the diffuse lighting now: the screen
-		// space AO describes the self occlusion of the opaque surface BEHIND the
-		// sprite, so it is that surface's number and not the particle's
-		// (docs/design/particle-lighting.md section 4.4). The tuple is indexed rather
-		// than destructured, so the ones that are not used do not have to be named.
-		auto ssgiTextures = globals::features::screenSpaceGI.GetOutputTextures();
-		ID3D11ShaderResourceView* ssgiViews[] = {
-			std::get<1>(ssgiTextures),
-			std::get<2>(ssgiTextures)
-		};
-		context->PSSetShaderResources(11, 2, ssgiViews);
-
-		// The skylighting probe grid: the sky's visibility at the particle's own
-		// position. The pixel shader declares it in slot fifty, which is outside the
-		// shared backup's sixteen, so the guard saves the engine's own binding and
-		// puts it back when the pass is done.
-		//
-		// A null view is the documented way of saying "this input is not there", and
-		// the shader's own degradation path handles it: without the probe the sky's
-		// visibility is one and the ambient is not reduced.
-		ScopedPixelResourceSlot skylightingProbeSlot(context, kSkylightingProbeShaderSlot);
-		ID3D11ShaderResourceView* skylightingProbeView = nullptr;
-		if (globals::features::skylighting.loaded && globals::features::skylighting.texProbeArray)
-			skylightingProbeView = globals::features::skylighting.texProbeArray->srv.get();
-		context->PSSetShaderResources(kSkylightingProbeShaderSlot, 1, &skylightingProbeView);
-
-		ID3D11ShaderResourceView* sharedShadowMapView = sharedShadowMapSlot.Saved();
-		context->PSSetShaderResources(VolumetricShadows::kSharedShadowMapShaderSlot, 1, &sharedShadowMapView);
-
-		ID3D11ShaderResourceView* directionalShadowLightsView =
-			globals::deferred && globals::deferred->directionalShadowLights ? globals::deferred->directionalShadowLights->srv.get() : nullptr;
-		context->PSSetShaderResources(kDirectionalShadowLightsShaderSlot, 1, &directionalShadowLightsView);
+		// Capture only now: point compute precedes the published pixel consumption window.
+		const auto lightingInputs = ParticleLighting::CapturePixelInputs(context, lightingFrame);
+		ParticleLighting::PixelBindings lightingBindings(context, lightingInputs);
+		lastLightingFrame = lightingFrame; // CPU verdicts only; COM references end with this scope.
 
 		// The per emitter data the draws read: the curves, the sprite's slice and the
 		// soft particle distances. The grouped draw has no per emitter constant buffer
@@ -7216,8 +7270,8 @@ void GPUParticles::Draw()
 		// The same answer is kept for the panel: the shadow diagnostic draws magenta
 		// when the shadow is not there, and the panel says which of the three things
 		// it needs is missing.
-		lastFrameShadowAvailability = EvaluateShadowAvailability(sharedShadowMapView);
-		UploadEmitterRenderData(lastFrameShadowAvailability == ShadowAvailability::Available ? 1.0f : 0.0f);
+		lastFrameShadowAvailability = ShadowAvailabilityOf(lightingFrame.directionalShadow);
+		UploadEmitterRenderData(lightingFrame);
 
 		// The anchor probe measures the SAME input, so the frame's answer
 		// applies to it too: with no shadow input there is nothing to measure,

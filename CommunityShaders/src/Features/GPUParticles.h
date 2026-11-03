@@ -3,6 +3,7 @@
 #include "Buffer.h"
 #include "Feature.h"
 #include "GPUParticlesDrawGate.h"
+#include "ParticleLightingFrame.h"
 #include "OverlayFeature.h"
 
 #include <algorithm>
@@ -114,6 +115,9 @@ public:
 				"Visibility comes from the engine's own culling and the depth test",
 				"Emitters can follow the player for easy testing" } };
 	}
+
+	/** @brief Whether current enabled content needs production point-shadow snapshots. */
+	bool NeedsPointShadows() const;
 
 	/**
 	 * @brief Per emitter parameters uploaded to the GPU.
@@ -1900,7 +1904,7 @@ private:
 	 * applied to the lit emitters, 0 to 1. It is 0 while the shadow map or the
 	 * directional shadow data is not there, so the shadow is not read at all then.
 	 */
-	void UploadEmitterRenderData(float a_shadowStrength);
+	void UploadEmitterRenderData(const ParticleLighting::Frame& frame);
 	/**
 	 * @brief Recreates the compact draw list and the indirect draw arguments.
 	 * @details Both are fixed size, so this only runs from SetupResources: once at
@@ -2523,6 +2527,8 @@ private:
 	static constexpr uint32_t kClipProbeWords = 4;
 	/** @brief Words in the clip probe flag buffer, written with 1 by any fragment that ran. */
 	static constexpr uint32_t kClipProbeFlagWords = 1;
+	/** @brief One main-shader compile attempt per explicit cache/resource generation. */
+	bool shaderCompilationAttempted{};
 	winrt::com_ptr<ID3D11VertexShader> renderVS;
 	/** @brief RenderVS.hlsl compiled with GPUPARTICLES_VISIBLE_LIST, draws the compact list. */
 	winrt::com_ptr<ID3D11VertexShader> renderVSCulled;
@@ -2552,6 +2558,16 @@ private:
 	winrt::com_ptr<ID3D11PixelShader> renderPSProbe;
 	/** @brief The clip probe variant of the premultiplied sprite path; see renderPSProbe. */
 	winrt::com_ptr<ID3D11PixelShader> renderPSPremultipliedProbe;
+	/** @brief Evaluate LLF once per global pool slot; failure returns a null SRV (L3a fallback). */
+	ID3D11ShaderResourceView* UpdatePointLighting(ParticleLighting::Frame& frame);
+	struct PointLightingResources
+	{
+		winrt::com_ptr<ID3D11ComputeShader> shader;
+		std::unique_ptr<Buffer> lights, shadows, rooms, results;
+		std::unique_ptr<ConstantBuffer> constants;
+		uint32_t capacity{}, roomCapacity{}, shadowCount{};
+		bool inverseSquare{}, compilationAttempted{};
+	} pointLighting;
 	winrt::com_ptr<ID3D11ComputeShader> simulateCS;
 	/** @brief EmitCS.hlsl, refills the slots the simulation retired this frame. */
 	winrt::com_ptr<ID3D11ComputeShader> emitCS;
@@ -2654,6 +2670,7 @@ private:
 	 * is the frame's answer, not a guess made when the panel is drawn.
 	 */
 	ShadowAvailability lastFrameShadowAvailability = ShadowAvailability::NoFeature;
+	ParticleLighting::Frame lastLightingFrame;
 	/**
 	 * @brief Slot count the particle and visible list buffers were last created with.
 	 * @details Settings::ParticleCapacity can change at any time (the settings slider, a hand
