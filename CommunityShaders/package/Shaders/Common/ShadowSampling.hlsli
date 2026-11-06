@@ -2,6 +2,7 @@
 #define __SHADOW_SAMPLING_DEPENDENCY_HLSL__
 
 #include "Common/Color.hlsli"
+#include "Common/GPUParticlesTransmittance.hlsli"
 #include "Common/Math.hlsli"
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
@@ -65,7 +66,9 @@ namespace ShadowSampling
 		return worldShadow;
 	}
 
-	float Get3DFilteredShadow(float3 positionWS, float3 viewDirection, float2 screenPosition, out float surfaceShadow)
+	// L4 is opt-in: other volumetric callers retain their original native-only sampling.
+	// Effect's L4-only path must not enable previously gated terrain/cloud shadows.
+	float Get3DFilteredShadow(float3 positionWS, float3 viewDirection, float2 screenPosition, out float surfaceShadow, bool consumeTransmittance = false, bool sampleNativeWorldShadow = true)
 	{
 #if defined(EFFECT)
 		float viewRayLength = min(Permutation::EffectRadius * 0.2, 256);
@@ -94,8 +97,11 @@ namespace ShadowSampling
 		for (uint i = 0; i < sampleCount; i++) {
 			float t = (float(i) + noise) * rcpSampleCount;
 			float3 sampledPositionWS = lerp(endPosition, startPosition, t);
-			float worldShadowSample = ShadowSampling::GetWorldShadow(sampledPositionWS, FrameBuffer::CameraPosAdjust.xyz);
+			float worldShadowSample = sampleNativeWorldShadow ? ShadowSampling::GetWorldShadow(sampledPositionWS, FrameBuffer::CameraPosAdjust.xyz) : 1.0;
+			// Keep the legacy native out value: the water sun samples L4 at its own surface.
 			surfaceShadow = worldShadowSample;
+			if (consumeTransmittance)
+				worldShadowSample *= GPUParticlesTransmittanceAtWorldPosition(sampledPositionWS + FrameBuffer::CameraPosAdjust.xyz);
 			worldShadow += worldShadowSample;
 		}
 

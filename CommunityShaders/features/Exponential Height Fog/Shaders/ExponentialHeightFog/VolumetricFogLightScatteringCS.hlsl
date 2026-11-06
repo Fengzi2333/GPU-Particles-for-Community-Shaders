@@ -8,6 +8,7 @@ Texture2D<float> PrevConservativeDepthTexture : register(t4);
 RWTexture3D<float4> LightScattering : register(u0);
 
 #include "Common/Random.hlsli"
+#include "Common/GPUParticlesTransmittance.hlsli"
 #include "ExponentialHeightFog/VolumetricFogCSCommon.hlsli"
 #include "IBL/IBL.hlsli"
 #if defined(TERRAIN_SHADOWS)
@@ -336,6 +337,8 @@ float4 ComputeLightScattering(uint3 coord, float3 cellOffset)
 		phase *
 		materialScatteringAndExtinction.rgb;
 
+	directionalScattering *= GPUParticlesTransmittanceAtWorldPosition(positionWS + FrameBuffer::CameraPosAdjust.xyz);
+
 	float3 skyScattering = ComputeSkyLightScattering(positionWS, viewDirection) *
 	                       materialScatteringAndExtinction.rgb;
 
@@ -354,7 +357,7 @@ float4 ComputeLightScattering(uint3 coord, float3 cellOffset)
 	return float4(max(directionalScattering + skyScattering + localScattering + emissive, 0.0f.xxx), extinction);
 }
 
-[numthreads(8, 8, 4)] void main(uint3 dispatchID : SV_DispatchThreadID) {
+[numthreads(8, 8, 2)] void main(uint3 dispatchID : SV_DispatchThreadID) {
 	if (!ExponentialHeightFog::IsInsideVolumetricGrid(dispatchID))
 		return;
 

@@ -104,6 +104,7 @@ private:
 	void EnsureVolumetricResources();
 	void ReleaseVolumetricResources();
 	void BindIntegratedLightScattering();
+	void InvalidateIntegratedLightScattering();
 	ID3D11ComputeShader* GetMaterialSetupCS();
 	ID3D11ComputeShader* GetConservativeDepthCS();
 	ID3D11ComputeShader* GetLightScatteringCS();
@@ -119,11 +120,21 @@ private:
 	winrt::com_ptr<ID3D11SamplerState> linearSampler;
 	winrt::com_ptr<ID3D11SamplerState> shadowSampler;
 	winrt::com_ptr<ID3D11ShaderResourceView> directionalShadowMap;
+	bool volumetricShadersFailed = false;
+	bool hasIntegratedLightScattering = false;
+	uint32_t integratedLightScatteringFrame = 0;
 	ID3D11ComputeShader* materialSetupCS = nullptr;
 	ID3D11ComputeShader* conservativeDepthCS = nullptr;
 	ID3D11ComputeShader* lightScatteringCS = nullptr;
 	ID3D11ComputeShader* integrationCS = nullptr;
 	DirectX::XMUINT4 currentGridSize = {};
+	// Stable scalar identity only: no Field, SRV, matrix, or COM crosses frames.
+	struct SolarHistoryKey
+	{
+		uint64_t particle = 0, assets = 0, output = 0;
+		bool requested = false, authorized = false, textureColor = false;
+		bool operator==(const SolarHistoryKey&) const = default;
+	} solarHistoryKey;
 	bool hasLightScatteringHistory = false;
 	bool hasConservativeDepthHistory = false;
 	uint32_t lastPrepassFrame = UINT32_MAX;

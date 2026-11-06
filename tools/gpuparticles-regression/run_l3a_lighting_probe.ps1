@@ -10,9 +10,9 @@ Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
 $fxc = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe'
 if (-not $CpuOnly) {
-& $fxc /nologo /T cs_5_0 /E main /D COMPUTESHADER /D IBL /D IBL_DEFERRED /D SKYLIGHTING /D SKYLIGHTING_PROBE_REGISTER=t8 /I "$cs\features\GPUParticles\Shaders" /I "$cs\features\IBL\Shaders" /I "$cs\build\ALL\aio\Shaders" /Fo "$build\l3a_lighting.bin" "$dir\l3a_lighting_probe.hlsl"
+& $fxc /nologo /T cs_5_0 /E main /D COMPUTESHADER /D IBL /D IBL_DEFERRED /D SKYLIGHTING /D SKYLIGHTING_PROBE_REGISTER=t8 /I "$cs\features\GPUParticles\Shaders" /I "$cs\features\IBL\Shaders" /I "$cs\package\Shaders" /I "$cs\build\ALL\aio\Shaders" /Fo "$build\l3a_lighting.bin" "$dir\l3a_lighting_probe.hlsl"
 if ($LASTEXITCODE -ne 0) { throw "fxc failed: $LASTEXITCODE" }
-& $fxc /nologo /T cs_5_0 /E main /D COMPUTESHADER /D IBL /D IBL_DEFERRED /I "$cs\features\GPUParticles\Shaders" /I "$cs\features\IBL\Shaders" /I "$cs\build\ALL\aio\Shaders" /Fo "$build\l3a_lighting_nosky.bin" "$dir\l3a_lighting_probe.hlsl"
+& $fxc /nologo /T cs_5_0 /E main /D COMPUTESHADER /D IBL /D IBL_DEFERRED /I "$cs\features\GPUParticles\Shaders" /I "$cs\features\IBL\Shaders" /I "$cs\package\Shaders" /I "$cs\build\ALL\aio\Shaders" /Fo "$build\l3a_lighting_nosky.bin" "$dir\l3a_lighting_probe.hlsl"
 if ($LASTEXITCODE -ne 0) { throw "no-skylighting fxc failed: $LASTEXITCODE" }
 }
 # Compile the exact dependency-free producer decision from the production header.
@@ -85,7 +85,7 @@ if (-not $CpuOnly -and -not $SkipFaultInjection) {
             if (-not $text.Contains($find)) { throw "fault target not found: $($fault.Name) in $path" }
             [IO.File]::WriteAllText($path, $text.Replace($find, $replace), (New-Object Text.UTF8Encoding($false)))
             $bin = Join-Path $build 'l3a_lighting_fault.bin'
-            & $fxc /nologo /T cs_5_0 /E main /D COMPUTESHADER /D IBL /D IBL_DEFERRED /D SKYLIGHTING /D SKYLIGHTING_PROBE_REGISTER=t8 /I "$cs\features\GPUParticles\Shaders" /I "$cs\features\IBL\Shaders" /I "$cs\build\ALL\aio\Shaders" /Fo $bin "$dir\l3a_lighting_probe.hlsl"
+            & $fxc /nologo /T cs_5_0 /E main /D COMPUTESHADER /D IBL /D IBL_DEFERRED /D SKYLIGHTING /D SKYLIGHTING_PROBE_REGISTER=t8 /I "$cs\features\GPUParticles\Shaders" /I "$cs\features\IBL\Shaders" /I "$cs\package\Shaders" /I "$cs\build\ALL\aio\Shaders" /Fo $bin "$dir\l3a_lighting_probe.hlsl"
             if ($LASTEXITCODE -ne 0) { throw "fault shader did not compile: $($fault.Name)" }
             $faultOutput = @(& "$build\l3a_lighting.exe" $bin)
             $faultExit = $LASTEXITCODE

@@ -70,6 +70,7 @@ public:
 
 	bool enableEffect = false;
 
+	bool volumetricRaysShadersFailed = false;
 	ID3D11PixelShader* raymarchVolumetricRaysPS = nullptr;
 	ID3D11PixelShader* applyVolumetricRaysPS = nullptr;
 	ID3D11ComputeShader* blurHCS = nullptr;

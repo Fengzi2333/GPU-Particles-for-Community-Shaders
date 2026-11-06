@@ -136,7 +136,7 @@
 
 > 状态快照（2026-10-25）：阶段 1 ✅ 完成；阶段 2 🟡 主体完成（Papyrus 接口后置）；阶段 3 🟡 部分完成（颜色来源、生命周期淡出、混合与组内排序已整体验收）；阶段 4 ⬜ 未开始。
 >
-> **当前优先级（用户决定，2026-10-25）**：先完善图形能力，Papyrus API 靠后。阶段编号不代表当前执行顺序；下一项具体图形 feature 尚未选定。
+> **当前优先级（用户决定，2026-11-06）**：先完善图形能力，Papyrus API靠后。[公共粒子帧生命周期1-16-4](./design/particle-frame-lifecycle.md)已获用户实机通过；[阶段B透射场生产原型1-17-0](./design/l4-transmittance-production-plan.md)已交付，离线门禁通过，用户确认Off保持原画面、室外诊断及receiver端点反应，部分恢复链/GPU耗时/VR仍待测。用户已批准并要求执行[阶段C全材质与粒子方向光消费](./design/l4-transmittance-consumption-plan.md)，默认关闭、无效场中性，不压暗环境/发光/局部光；目标1-18-0的实施、双路专项及跨任务审查已通过；最终36组、DLL、48项shader、prepare/AIO与i18n/diff门禁完成并封印，运行/源码候选包独立验收通过。交付与人工验证步骤见该计划；不代表游戏、GPU性能或VR已验收。不做F3；阶段编号不代表执行顺序。
 
 1. **MVP（范围：additive + 软粒子 + 视锥剔除）** —— ✅ **已完成**：新 Feature `GPUParticles`，跑通
    "配置声明 emitter → 发射 / 模拟（含 Dead List）→ 视锥剔除 → instanced billboard 渲染"最短闭环

@@ -13,6 +13,7 @@ function Slice-Source([string]$Start, [string]$End) {
     return $text.Substring($a, $b - $a)
 }
 $create = Slice-Source 'void GPUParticles::CreateShaders()' "`nnamespace"
+$create += Slice-Source 'void GPUParticles::CreateUpdateShaders()' 'bool GPUParticles::PrepareParticleUpdate()'
 $clear = Slice-Source 'void GPUParticles::ClearShaderCache()' 'void GPUParticles::DataLoaded()'
 $reset = Slice-Source 'void GPUParticles::Reset()' 'void GPUParticles::ClearShaderCache()'
 $setup = Slice-Source 'void GPUParticles::SetupResources()' 'CreateParticleBuffer();'
@@ -22,7 +23,17 @@ $a = $text.IndexOf('if (!renderVS || !renderPS || !simulateCS || !emitCS)', $dra
 $b = $text.IndexOf('// Frustum culling is disabled again', $a, [StringComparison]::Ordinal)
 if ($draw -lt 0 -or $a -le $draw -or $b -le $a) { throw 'Actual Draw shader-admission block missing' }
 $step = "void GPUParticles::FrameStep() {`n" + $text.Substring($a, $b - $a) + "`n++drawVisits;`n}`n"
-[IO.File]::WriteAllText((Join-Path $build 'particle_shader_retry_under_test.h'), ($create + $clear + $reset + $setup + $step), (New-Object Text.UTF8Encoding($false)))
+# Execute the actual lazy volume compile guard independently of D3D draw plumbing.
+$volumeStart = $text.IndexOf('if (!volumeRenderer.compilationAttempted)', $draw, [StringComparison]::Ordinal)
+$volumeEnd = $text.IndexOf('volumeRenderer.LoadAssets(', $volumeStart, [StringComparison]::Ordinal)
+if ($volumeStart -lt 0 -or $volumeEnd -le $volumeStart) { throw 'Actual volume compile admission block missing' }
+$volumeStep = "void GPUParticles::VolumeFrameStep() {`n" + $text.Substring($volumeStart, $volumeEnd - $volumeStart) + "`nif (volumeRenderer.vertexShader && volumeRenderer.pixelShader) ++volumeDrawVisits;`n}`n"
+$renderer = [IO.File]::ReadAllText((Join-Path $cs 'src\Features\GPUParticlesVolumeRenderer.h'))
+$clearStart = $renderer.IndexOf('void ClearShaders()', [StringComparison]::Ordinal)
+$clearEnd = $renderer.IndexOf('/// Strict', $clearStart, [StringComparison]::Ordinal)
+if ($clearStart -lt 0 -or $clearEnd -le $clearStart) { throw 'Actual volume shader clear method missing' }
+$volumeClear = $renderer.Substring($clearStart, $clearEnd - $clearStart).Replace('void ClearShaders()', 'void VolumeRenderer::ClearShaders()')
+[IO.File]::WriteAllText((Join-Path $build 'particle_shader_retry_under_test.h'), ($volumeClear + $create + $clear + $reset + $setup + $step + $volumeStep), (New-Object Text.UTF8Encoding($false)))
 $vs = 'C:\Program Files\Microsoft Visual Studio\18\Community'
 Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null

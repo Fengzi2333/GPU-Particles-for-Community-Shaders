@@ -155,5 +155,34 @@ if not exist "build\ALL\l3b-regression" mkdir "build\ALL\l3b-regression"
 "%FXC%" /nologo /T cs_5_0 /E main /D COMPUTESHADER /D INVERSE_SQUARE_LIGHTING /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3b-regression\point_isl_cs.bin" "features\GPUParticles\Shaders\GPUParticles\PointLightingCS.hlsl" >> "%LOG%" 2>&1
  echo POINT_LIGHTING_ISL_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
+rem Static volume stages: all 16 combinations of the four lighting defines.
+"%FXC%" /nologo /T vs_5_0 /E main /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_volume_vs.bin" "features\GPUParticles\Shaders\GPUParticles\VolumeVS.hlsl" >> "%LOG%" 2>&1
+echo VOLUME_VS_EXIT=%ERRORLEVEL% >> "%LOG%"
+for %%A in (0 1) do for %%B in (0 1) do for %%C in (0 1) do for %%D in (0 1) do call :CHECK_VOLUME_PS %%A%%B%%C%%D %%A %%B %%C %%D
+
+rem L4 production prototype: the shared runtime compiler now admits GS as well.
+"%FXC%" /nologo /O3 /T vs_5_0 /E main /D VSHADER /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_transmittance_delta_vs.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittanceDeltaVS.hlsl" >> "%LOG%" 2>&1
+echo TRANSMITTANCE_DELTA_VS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /O3 /T gs_5_0 /E main /D GEOMETRYSHADER /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_transmittance_delta_gs.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittanceDeltaGS.hlsl" >> "%LOG%" 2>&1
+echo TRANSMITTANCE_DELTA_GS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /O3 /T ps_5_0 /E main /D PSHADER /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_transmittance_delta_ps.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittanceDeltaPS.hlsl" >> "%LOG%" 2>&1
+echo TRANSMITTANCE_DELTA_PS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /O3 /T cs_5_0 /E main /D COMPUTESHADER /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_transmittance_prefix_cs.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittancePrefixCS.hlsl" >> "%LOG%" 2>&1
+echo TRANSMITTANCE_PREFIX_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+rem L4 session-only diagnostic PS; reuses the existing VolumeVS.
+"%FXC%" /nologo /O3 /T ps_5_0 /E main /D PSHADER /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_transmittance_diagnostic_ps.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittanceDiagnosticPS.hlsl" >> "%LOG%" 2>&1
+echo TRANSMITTANCE_DIAGNOSTIC_PS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
 echo === DONE === >> "%LOG%"
+exit /b 0
+
+:CHECK_VOLUME_PS
+set "VOLUME_DEFINES="
+if "%2" == "1" set "VOLUME_DEFINES=%VOLUME_DEFINES% /D IBL"
+if "%3" == "1" set "VOLUME_DEFINES=%VOLUME_DEFINES% /D SKYLIGHTING"
+if "%4" == "1" set "VOLUME_DEFINES=%VOLUME_DEFINES% /D SSGI"
+if "%5" == "1" set "VOLUME_DEFINES=%VOLUME_DEFINES% /D VOLUMETRIC_SHADOWS"
+"%FXC%" /nologo /T ps_5_0 /E main /D PSHADER %VOLUME_DEFINES% /I "features\GPUParticles\Shaders" /I "features\IBL\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_volume_ps_%1.bin" "features\GPUParticles\Shaders\GPUParticles\VolumePS.hlsl" >> "%LOG%" 2>&1
+echo VOLUME_PS_%1_EXIT=%ERRORLEVEL% >> "%LOG%"
 exit /b 0

@@ -97,6 +97,8 @@ cbuffer PerTechnique : register(b0)
 	shadowContribution *= sqrt(ShadowSampling::GetWorldShadow(positionWS.xyz, PosAdjust));
 #	endif
 
+	// Independent of native terrain/cloud shadow transforms; absolute sample position.
+	shadowContribution *= GPUParticlesTransmittanceAtWorldPosition(positionWS.xyz + PosAdjust);
 	float vl = shadowContribution * densityContribution * phaseContribution;
 
 	DensityRW[dispatchID.xyz] = vl;

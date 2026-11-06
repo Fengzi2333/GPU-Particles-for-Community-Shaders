@@ -9,6 +9,7 @@
 #include "Globals.h"
 #include "Menu.h"
 #include "ShaderCache.h"
+#include "Features/GPUParticles.h"
 #include "State.h"
 #include "TruePBR.h"
 #include "Util.h"
@@ -1099,6 +1100,9 @@ namespace Hooks
 						}
 					}
 				}
+				GPUParticlesTransmittance::ConsumerBindings consumerBindings(globals::d3d::context, globals::features::gpuParticles.transmittanceConsumer,
+					[](void*) { globals::features::gpuParticles.BindTransmittanceForScene(); });
+				globals::features::gpuParticles.BindTransmittanceForScene();
 				func(renderer, shader, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;

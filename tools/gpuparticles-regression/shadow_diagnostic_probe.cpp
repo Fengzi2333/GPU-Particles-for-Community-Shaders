@@ -1142,7 +1142,9 @@ int main(int argc, char** argv)
 	HRESULT anchorHR = DXGI_ERROR_WAS_STILL_DRAWING;
 	for (int attempt = 0; attempt < 10000 && anchorHR == DXGI_ERROR_WAS_STILL_DRAWING; ++attempt) {
 		anchorHR = context->Map(anchorStaging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &anchorMapped);
-		if (anchorHR == DXGI_ERROR_WAS_STILL_DRAWING) SwitchToThread();
+		// Test-only wait: SwitchToThread can burn the retry budget before WARP
+		// finishes its first anchor draw. Keep nonblocking Map and allow 10 s.
+		if (anchorHR == DXGI_ERROR_WAS_STILL_DRAWING) Sleep(1);
 	}
 	if (anchorHR != S_OK) { std::printf("anchor Map failed: %08lx\n", anchorHR); return 1; }
 	Vec4 anchorValues[7];

@@ -89,6 +89,8 @@ void SetupRenderTarget(RE::RENDER_TARGET target, D3D11_TEXTURE2D_DESC texDesc, D
 
 void Deferred::SetupResources()
 {
+	shadowMatrixSnapshot = {};
+	++shadowMatrixGeneration;
 	auto renderer = globals::game::renderer;
 
 	{
@@ -556,8 +558,22 @@ void Deferred::SetShadowCascadeParameters(T& lightData, DirectionalShadowLightDa
 	}
 }
 
+bool Deferred::QueryShadowMatrices(uint32_t frame, ShadowMatrixSnapshot& result) const
+{
+	result = {};
+	if (!globals::state || frame != globals::state->frameCount || shadowMatrixSnapshot.frame != frame ||
+		!shadowMatrixSnapshot.sun || shadowMatrixSnapshot.cascadeCount != 2 || !globals::d3d::context || !directionalShadowLights ||
+		!globals::game::smState || Util::IsInterior()) return false;
+	auto* node = globals::game::smState->shadowSceneNode[0];
+	if (!node || node->GetRuntimeData().sunShadowDirLight != shadowMatrixSnapshot.sun) return false;
+	result = shadowMatrixSnapshot;
+	return true;
+}
+
 void Deferred::CopyShadowLightData()
 {
+	shadowMatrixSnapshot = {};
+	++shadowMatrixGeneration;
 	ZoneScoped;
 	TracyD3D11Zone(globals::state->tracyCtx, "CopyShadowLightData");
 
@@ -591,8 +607,11 @@ void Deferred::CopyShadowLightData()
 	// guess dressed up as one. The GPUParticles shadow diagnostic prints it next
 	// to the frame it measured on, which is what tells "the data is stale" apart
 	// from "the data is wrong" (docs/design/lighting-parameter-audit.md).
-	if (globals::state)
+	if (globals::state) {
 		directionalShadowLightFrame = globals::state->frameCount;
+		shadowMatrixSnapshot = { dd, globals::state->frameCount,
+			std::min(sunShadowLight->GetRuntimeData().shadowmapDescriptors.size(), 2u), shadowMatrixGeneration, sunShadowLight };
+	}
 }
 
 void Deferred::ClearShaderCache()

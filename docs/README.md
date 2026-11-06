@@ -25,6 +25,9 @@
 | [depth-sorting.md](./design/depth-sorting.md) | 深度排序与 `Alpha` 混合（按相机距离分桶的 D3D11 计数排序；**每渲染组**一份，跨发射器全局排序**临时停用**，当前为每发射器排序） |
 | [culling-indirect.md](./design/culling-indirect.md) | 视锥剔除 + `DrawInstancedIndirect`（原 `PLAN §20`） |
 | [particle-lighting.md](./design/particle-lighting.md) | 当前粒子接收光照 / 阴影与 `Emissive` 自发光：**1-13-4 已完成并于 2026-10-29 用户实机验收**；L3a IBL 于 2026-10-30 实机验收完成，L3b 集群点光及局部阴影于 2026-11-03 在当前已测环境实机验收完成；L4 粒子投射阴影等仍未实现 |
+| [particle-material-inputs.md](./design/particle-material-inputs.md) | 统一材质输入1-15-1：贴图或保底、BaseColor/发光色独立来源切换、多DDS、覆盖与光学厚度分离；[离线检查已完成，实机待用户](./design/particle-material-inputs-plan.md#8-本次迁移结果与检查边界) |
+| [particle-frame-lifecycle.md](./design/particle-frame-lifecycle.md) | 粒子核心帧生命周期 1-16-4：唯一更新、早期状态发布、帧号/世代/来源和晚期消费；29 组离线回归通过，2026-11-05 用户实机回报通过；不是 L4 专用，不实现 L4/F3；[实施计划](./design/particle-frame-lifecycle-plan.md) |
+| [l4-translucent-shadowing.md](./design/l4-translucent-shadowing.md) | L4 半透明遮光设计：[阶段B生产原型](./design/l4-transmittance-production-plan.md)1-17-0已交付，离线门禁通过，用户确认Off/室外诊断和receiver端点反应；GPU耗时及部分恢复链待测。用户已批准并执行[阶段C全材质与粒子双端消费](./design/l4-transmittance-consumption-plan.md)，当前实现公共消费接口，尚无阶段C运行包；不做F3 |
 | [l3-lighting.md](./design/l3-lighting.md) | L3a IBL 已于 2026-10-30 用户实机验收完成；L3b 于 2026-11-03 在当前已测环境验收完成 |
 | [l3b-point-lighting.md](./design/l3b-point-lighting.md) | L3b 集群点光及局部阴影已于 2026-11-03 实机验收落档；合同、历史离线证据与覆盖边界 |
 | [particle-lighting-architecture.md](./design/particle-lighting-architecture.md) | 整个粒子受光五层架构；真实 include 后端与失败重试门禁已补齐，修复包随 L3b 在当前已测环境实机验收闭合 |

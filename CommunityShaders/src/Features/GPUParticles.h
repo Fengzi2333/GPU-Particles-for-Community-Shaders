@@ -3,6 +3,12 @@
 #include "Buffer.h"
 #include "Feature.h"
 #include "GPUParticlesDrawGate.h"
+#include "GPUParticlesFrameLifecycle.h"
+#include "GPUParticlesMaterial.h"
+#include "GPUParticlesVolumeRenderer.h"
+#include "GPUParticlesTransmittance.h"
+#include "GPUParticlesTransmittanceDiagnostic.h"
+#include "GPUParticlesTransmittanceConsumer.h"
 #include "ParticleLightingFrame.h"
 #include "OverlayFeature.h"
 
@@ -224,15 +230,15 @@ public:
 		 * @details x = the lit amount (0 = the sprite is self lit, which is what the
 		 * feature did before the scene lighting existed; 1 = the scene's lighting is the
 		 * only thing that decides the colour). y = the shadow strength (0 = the shadow
-		 * map is not read at all, 1 = the shadow is taken at full strength). z = the
-		 * emissive amount (how much light the particle makes itself). w is reserved.
-		 *
-		 * The lit amount is the emitter's own [Appearance] Lit key and the emissive
-		 * amount its [Appearance] Emissive key; the shadow strength is decided per
-		 * frame by the CPU, because the shadow map is only there when the volumetric
-		 * shadow feature has published one.
+		 * map is not read at all, 1 = the shadow is taken at full strength). z/w are reserved.
+		 * The lit amount is [Appearance] Lit; emission is resolved once into materialEmission.
+		 * Shadow strength is decided per frame from the published volumetric shadow input.
 		 */
 		float4 lightParams;
+		float4 materialBaseOpacity;      // offset 208: linear RGB, opacity constant
+		float4 materialEmission;         // offset 224: linear RGB, emission strength
+		float4 materialParams;           // offset 240: reference tau, numeric source flags (bits 0..5), reserved
+		uint4 materialTextureIndices;    // offset 256: base, opacity, optical depth, emission
 	};
 	STATIC_ASSERT_ALIGNAS_16(EmitterRenderData);
 	static_assert(offsetof(EmitterRenderData, sizeKeys) == 0, "sizeKeys must sit at offset 0, see GPUParticles.hlsli");
@@ -242,7 +248,11 @@ public:
 	static_assert(offsetof(EmitterRenderData, slotParams) == 160, "slotParams must sit at offset 160, see GPUParticles.hlsli");
 	static_assert(offsetof(EmitterRenderData, uvScale) == 176, "uvScale must sit at offset 176, see GPUParticles.hlsli");
 	static_assert(offsetof(EmitterRenderData, lightParams) == 192, "lightParams must sit at offset 192, see GPUParticles.hlsli");
-	static_assert(sizeof(EmitterRenderData) == 208, "EmitterRenderData must stay 208 bytes, see GPUParticles.hlsli");
+	static_assert(offsetof(EmitterRenderData, materialBaseOpacity) == 208);
+	static_assert(offsetof(EmitterRenderData, materialEmission) == 224);
+	static_assert(offsetof(EmitterRenderData, materialParams) == 240);
+	static_assert(offsetof(EmitterRenderData, materialTextureIndices) == 256);
+	static_assert(sizeof(EmitterRenderData) == 272, "EmitterRenderData must stay 272 bytes, see GPUParticles.hlsli");
 
 	/**
 	 * @brief Per particle state written by the simulation and read by the renderer.
@@ -773,8 +783,16 @@ public:
 	};
 
 	/** @brief CPU side view of one INI emitter. */
+	GPUParticlesVolume::Renderer volumeRenderer;
+	/** @brief Session-only visibility experiments and last CPU Draw attempt; never serialized. */
+	GPUParticlesVolume::VisibilityTests volumeVisibilityTests;
+	GPUParticlesVolume::VisibilityAttempt volumeVisibilityAttempt;
+
 	struct EmitterDefinition
 	{
+		/** Static density rendering; failed assets never become billboards. */
+		bool volume = false;
+		std::string volumeAsset;
 		std::string name;
 		/**
 		 * @brief File name of the INI this definition was parsed from.
@@ -797,6 +815,8 @@ public:
 		DepthTest depthTest = DepthTest::Inherit;
 		/** DDS path relative to the game Data folder, empty when the emitter has none. */
 		std::string texturePath;
+		GPUParticlesMaterial::Definition material;
+		std::array<uint32_t, 4> materialTextureIndices{ kNoTexture, kNoTexture, kNoTexture, kNoTexture };
 		/**
 		 * @brief Index of this emitter's entry in the texture registry.
 		 * @details A real per emitter index rather than "0 means the first emitter owns
@@ -845,22 +865,6 @@ public:
 		 * docs/design/particle-lighting.md.
 		 */
 		float litAmount = 0.0f;
-		/**
-		 * @brief How much light this emitter's particles make themselves, 0 to 4.
-		 * @details 0 (the default) emits nothing: the particles are only lit by the
-		 * scene, which is what they did before the lighting existed. 1 is as bright as
-		 * the particle's own colour, and more than 1 is an HDR emission - a glowing
-		 * ember.
-		 *
-		 * It is INDEPENDENT of litAmount: litAmount says how much of the SCENE's light
-		 * the particle receives, this says how much light the particle gives out. A
-		 * fire pillar is usually emissive and NOT lit, because it makes its own light
-		 * rather than standing in the sun's.
-		 *
-		 * The value comes from the emitter's own [Appearance] Emissive key; see
-		 * docs/design/particle-lighting.md.
-		 */
-		float emissive = 0.0f;
 		float3 position = float3(0.0f, 0.0f, 0.0f);
 		float radius = 0.0f;
 		float3 direction = float3(0.0f, 0.0f, 1.0f);
@@ -996,6 +1000,8 @@ public:
 	struct Settings
 	{
 		bool Enabled = true;
+		/** @brief Opt-in sunlight-only L4 scene shadows, independent of session diagnostics. */
+		bool DirectionalTransmittance = false;
 		/**
 		 * @brief Kept for the settings file only: no frustum cull runs.
 		 * @details The engine / Community Shaders already remove off screen particles,
@@ -1729,6 +1735,68 @@ public:
 	 */
 	void Draw();
 
+	/** @brief Submits the unique core update before scene drawing; no camera matrices required. */
+	void EarlyPrepass() override;
+
+	/** @brief Held read-only pool view, not a GPU completion or material/atlas readiness proof. */
+	struct FrameState
+	{
+		uint32_t frame = 0;
+		uint64_t generation = 0;
+		GPUParticlesFrame::Phase phase = GPUParticlesFrame::Phase::Early;
+		bool advanced = false;
+		uint32_t slotCount = 0;
+		winrt::com_ptr<ID3D11ShaderResourceView> particles;
+	};
+	/** @brief Render-thread-only freshness query, not a GPU fence; Early-only users reject late fallback. */
+	bool QueryFrameState(uint32_t a_frame, bool a_requireEarly, FrameState& a_result) const;
+
+	/** @brief Camera-independent physical views; requery identity each render-thread use. */
+	struct PhysicalInputs
+	{
+		uint32_t frame = 0;
+		uint64_t particleGeneration = 0, materialGeneration = 0;
+		GPUParticlesVolume::Assets::Snapshot assets;
+		winrt::com_ptr<ID3D11ShaderResourceView> materials, preparedTextures;
+		std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 4> materialTextures;
+		uint32_t emitterCount = 0;
+		bool useTextureColor = false;
+	};
+	/** @brief Rejects stale/late-only/failed preparation, clearing the caller's result. */
+	bool QueryPhysicalInputs(uint32_t a_frame, PhysicalInputs& a_result) const;
+	/** @brief Validates a previously held identity, including particle generation against owner ABA. */
+	bool IsPhysicalInputsCurrent(const PhysicalInputs& inputs) const;
+
+	/** @brief Session-only diagnostic request; scene production remains independent. */
+	void RequestTransmittance(GPUParticlesTransmittance::Mode mode);
+	/** @brief Binds a strictly current scene field or explicitly neutral VS/PS/CS slots. */
+	void BindTransmittanceForScene();
+	GPUParticlesTransmittance::Consumer transmittanceConsumer;
+	/** @brief Strict current-global-frame borrowed field, valid only within this render-thread pass. */
+	GPUParticlesTransmittance::Field QueryTransmittance(uint32_t frame) const;
+	/** @brief Builds a read-only adapter from actual current core, physical and sun/matrix identities. */
+	bool BuildTransmittanceInput(GPUParticlesTransmittance::Input& result, bool includeMetadata = true) const;
+	/** @brief Consumer-only Early production; never advances simulation. */
+	void ProduceTransmittance();
+	/** @brief Ends L4 publication on pool/definition invalidation. */
+	void InvalidateTransmittance();
+	/** @brief Releases L4 device resources after ending borrowed passes. */
+	void ResetTransmittance();
+	/** @brief Explicit L4 shader retry path used by the feature cache clear. */
+	void ClearTransmittanceShaders();
+	GPUParticlesTransmittance::Producer transmittance;
+	GPUParticlesTransmittance::Mode transmittanceMode = GPUParticlesTransmittance::Mode::Off;
+	GPUParticlesTransmittance::Configuration transmittanceConfiguration;
+	/** @brief Session-only controls and pure CPU submission facts; never queries an old Field. */
+	void DrawTransmittanceSettings();
+	/** @brief Independent late diagnostic, admitted/deduplicated by the outer post-process hook. */
+	void DrawTransmittanceDiagnostic(ID3D11RenderTargetView* target);
+	GPUParticlesTransmittance::Diagnostic transmittanceDiagnostic;
+	GPUParticlesTransmittance::SubmissionHistory transmittanceHistory;
+	int transmittanceCascade = 0, transmittanceLayer = 0;
+	float transmittanceTravelDepth = 1;
+	static_assert(GPUParticlesTransmittance::MaximumSlots == kMaxParticleCapacity);
+
 	/**
 	 * @brief Reloads every emitter INI from disk, replacing the current list.
 	 * @param a_reloadAssets True also drops and re-reads the texture / point cloud
@@ -1849,6 +1917,18 @@ public:
 	void ReleaseShadowAnchorFollow();
 
 private:
+	void EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase);
+	bool PrepareParticleUpdate();
+	void AdvanceParticles(float deltaTime);
+	void CreateUpdateShaders();
+	bool updateShaderCompilationAttempted = false;
+	void SynchronizePausedSources();
+	GPUParticlesFrame::Lifecycle frameLifecycle;
+	PerFrameData updateTiming{};
+	uint32_t updatedSlotCount = 0;
+	bool sourcesWerePaused = false;
+	bool updatePanelVisible = false;
+
 	/** @brief Recreates the structured buffer holding all particle state. */
 	void CreateParticleBuffer();
 	/**
@@ -1905,6 +1985,10 @@ private:
 	 * directional shadow data is not there, so the shadow is not read at all then.
 	 */
 	void UploadEmitterRenderData(const ParticleLighting::Frame& frame);
+	/** @brief Constructs material/curve fields without light, camera or render targets. */
+	void BuildEmitterRenderData();
+	/** @brief Prepares physical consumers after core publication; never fails the core update. */
+	void PreparePhysicalInputs();
 	/**
 	 * @brief Recreates the compact draw list and the indirect draw arguments.
 	 * @details Both are fixed size, so this only runs from SetupResources: once at
@@ -2140,6 +2224,9 @@ private:
 	 * file share a slice, exactly as they shared a texture before.
 	 */
 	eastl::unique_ptr<Texture2D> emitterTextureArray;
+	/** @brief Rebuilds four usage-specific Independent DDS pools and all slice indices. */
+	void LoadMaterialTextures();
+	std::array<eastl::unique_ptr<Texture2D>, 4> materialTextureArrays;
 
 	/** @brief One loaded point cloud, shared by every emitter that names the CSV. */
 	struct PointCloudAsset
@@ -2330,6 +2417,11 @@ private:
 	 * so the staging array has to be exactly as long as the buffer.
 	 */
 	eastl::vector<EmitterRenderData> emitterRenderDataScratch;
+	eastl::vector<EmitterRenderData> physicalMaterialScratch;
+	eastl::unique_ptr<StructuredBuffer> physicalMaterialBuffer;
+	uint32_t physicalMaterialCapacity = 0;
+	uint64_t physicalMaterialGeneration = 0;
+	PhysicalInputs physicalInputs;
 	/** @brief Number of entries the render data buffer holds; 0 when it does not exist. */
 	uint32_t renderDataCapacity = 0;
 	/**
@@ -2691,6 +2783,8 @@ private:
 	 * disagree.
 	 */
 	uint32_t bufferEmitterCount = 0;
+	/** @brief Session-only invalidation; cleared only after the entire particle pool is recreated. */
+	bool particlePoolRebuildPending = false;
 	/** @brief Slot count the simulation advanced this frame; shown in the settings UI. */
 	uint32_t lastActiveParticles = 0;
 	/**

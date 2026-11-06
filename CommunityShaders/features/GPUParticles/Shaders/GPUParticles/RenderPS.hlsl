@@ -29,6 +29,9 @@ SamplerState SampColorSampler : register(s0);
 // follow (Lighting.hlsl, Particle.hlsl). HLSL resolves a resource at its
 // declaration, so the alias has to point at a sampler that already exists.
 SamplerState GPUParticles_LinearClamp : register(s1);
+#define GPUPARTICLES_MATERIAL_SAMPLER
+#define GPUParticles_MaterialSampler GPUParticles_LinearClamp
+#include "GPUParticles/MaterialInputs.hlsli"
 
 // The lighting. The shadow map is read with the particle pass's own linear clamp
 // sampler, which is exactly what a variance shadow map wants.
@@ -268,13 +271,14 @@ float4 main(PSInput input) : SV_TARGET
 	const bool stageDiagActive = (stageDiagMode != GPUPARTICLES_STAGEDIAG_MODE_OFF) && !shadowDiagActive;
 	// The legacy diagnostics only run when no other diagnostic is running.
 	const bool legacyDiagnostics = !stageDiagActive && !shadowDiagActive;
+	const uint sources = (uint)renderData.materialParams.y;
 
 	// The sprite's own colour and its coverage, in the premultiplied representation the
 	// loader prepared: the colour is already multiplied by the alpha, and the alpha IS the
 	// coverage. One sample for both kinds of emitter, so the material below is composed
 	// the same way either way.
 	float4 sample;
-	if (renderData.slotParams.x != 0xFFFFFFFFu) {
+	if ((sources & (MATERIAL_PREPARED_BASE | MATERIAL_PREPARED_OPACITY)) != 0u && renderData.slotParams.x != 0xFFFFFFFFu) {
 		// The sprite's slice of the texture array, and the part of it the sprite
 		// covers. Every sprite is resampled to the array's slice size, so the sprite
 		// fills its slice and the UV only carries the emitter's own scale.
@@ -287,15 +291,17 @@ float4 main(PSInput input) : SV_TARGET
 		const float2 spriteUV = input.uv * renderData.uvScale.xy;
 		sample = particleTextures.Sample(GPUParticles_LinearClamp, float3(spriteUV, slice));
 	} else {
-		// Fallback for emitters without a texture: a soft radial falloff keeps
-		// the quad from reading as a hard square. The sample is premultiplied white with
-		// the falloff as its coverage, so the emitter's colour key is what the sprite is
-		// made of - exactly as it is for a textured sprite.
-		float2 centred = input.uv * 2.0 - 1.0;
-		float falloff = saturate(1.0 - dot(centred, centred));
-		falloff *= falloff;
-		sample = float4(falloff, falloff, falloff, falloff);
+		sample = 0.0f.xxxx; // No prepared sprite source; constants/radial/new DDS resolve below.
 	}
+
+	GPUParticlesMaterialInputs inputs = GPUParticles_SampleMaterial(renderData.materialBaseOpacity,
+		renderData.materialEmission, renderData.materialParams.x, renderData.materialTextureIndices, input.uv,
+		(legacyDiagnostics && (flags & GPUPARTICLES_FLAG_DIAG_BYPASS_TINT) != 0u) ? 1.0f.xxxx : input.color,
+		(flags & GPUPARTICLES_FLAG_USE_TEXTURE_COLOUR) != 0u &&
+			!(legacyDiagnostics && (flags & GPUPARTICLES_FLAG_DIAG_WHITE_RGB) != 0u), sources, sample);
+	// The historical stage oracle starts at the RESOLVED input, not at source selection.
+	// Its premultiplied reference is diagnostic bookkeeping only; normal composition uses inputs.
+	sample = float4(inputs.baseColor * inputs.opacity, inputs.opacity);
 
 	// The shadow diagnostics. They draw the scene's directional shadow instead of the
 	// material, so they come BEFORE the material is composed: the colour key, the
@@ -396,50 +402,30 @@ float4 main(PSInput input) : SV_TARGET
 
 	// The tint: the emitter's colour key curve, which the vertex shader has already scaled
 	// by the particle's own colour.
-	float4 tint = input.color;
+	float4 tint = float4(1, 1, 1, input.color.a);
 	if (legacyDiagnostics && (flags & GPUPARTICLES_FLAG_DIAG_BYPASS_TINT) != 0u) {
 		// The colour key is bypassed: the sprite keeps its own colour.
 		tint = float4(1.0, 1.0, 1.0, 1.0);
 	}
 
-	// The colour SOURCE: where the material's colour comes from.
-	//
-	// It is decided HERE, once, right before the material is composed - after the
-	// diagnostic views above, so the "sampled RGB" view still shows the sprite's own
-	// colour as it was fetched, and before the compose below, so there is ONE compose,
-	// ONE coverage and ONE blend and the fade, the fog and the blend all see the same
-	// material either way.
-	//
-	// The four inputs are the decision:
-	//
-	//   * the global switch (GPUParticles::Settings::UseTextureColor): on, the sprite's own
-	//     RGB is the colour; off, the emitter's colour key is.
-	//   * whether this emitter has a sprite at all. The procedural fallback is a white
-	//     radial falloff, so it has no colour of its own to keep and it keeps the
-	//     emitter's colour either way.
-	//   * the legacy "ignore DDS RGB" diagnostic asks for the emitter's colour, so it wins
-	//     over the switch.
-	//   * the stage diagnostic's fixed input is the diagnostic's OWN colour, so it has to
-	//     survive the selection: the emitter's colour mode would otherwise replace it with
-	//     white and the diagnostic would have nothing left to tell the stages apart with.
-	//     The tint still follows the selected source, so the colour key stage is still
-	//     measured.
-	//
-	// The alpha is never touched: the sprite's alpha is the coverage and the emitter's
-	// alpha is the fade, in both modes.
-	const bool requestedSpriteColour = (flags & GPUPARTICLES_FLAG_USE_TEXTURE_COLOUR) != 0u;
-	const bool hasSprite = renderData.slotParams.x != 0xFFFFFFFFu;
-	const bool overrideToEmitterColour = legacyDiagnostics && (flags & GPUPARTICLES_FLAG_DIAG_WHITE_RGB) != 0u;
-	const bool keepSourceColour = stageDiagActive && stageDiagInput == GPUPARTICLES_STAGEDIAG_INPUT_FIXED;
-	GPUParticles_SelectColourSource(sample, tint, requestedSpriteColour, hasSprite, overrideToEmitterColour, keepSourceColour);
+	// Source choice happened once in GPUParticles_SampleMaterial. The input below is
+	// already selected straight colour / coverage; curve RGB is not multiplied again.
+	// Historical diagnostic overrides judge this resolved input, not asset selection.
 
 	// The material: premultiplied colour, coverage in the alpha. The same for every
 	// emitter and every blend mode.
-	float4 material = GPUParticles_ComposeMaterial(sample, tint);
+	const uint inputDiagnosticMask = GPUPARTICLES_FLAG_DIAG_WHITE_RGB | GPUPARTICLES_FLAG_DIAG_IGNORE_ALPHA |
+		GPUPARTICLES_FLAG_DIAG_BYPASS_TINT;
+	if (stageDiagActive || (legacyDiagnostics && ((flags & inputDiagnosticMask) != 0u || alphaCount != 1u))) {
+		inputs.baseColor = GPUParticles_DecodePreparedColor(sample);
+		inputs.opacity = sample.a;
+	}
+	if (stageDiagActive) inputs.emission = 0.0f.xxx;
+	float4 material = 0.0f.xxxx;
 
 	// The colour key result, kept for the stage diagnostic. This is the REAL value the
 	// production path produced - the diagnostic judges it, it does not rebuild it.
-	const float4 tintStage = material;
+	float4 tintStage;
 
 	// The scene lighting. It sits between the compose and the fades: a sprite that
 	// fades out or fades into the fog has to fade from its LIT colour, and the fog
@@ -461,23 +447,16 @@ float4 main(PSInput input) : SV_TARGET
 	// whole thing, which is also what keeps the cost of the lighting off the frame of
 	// a scene that does not use it. An emitter that only emits still needs the
 	// application below, so the two conditions are separate.
-	if (!stageDiagActive && (renderData.lightParams.x > 0.0f || renderData.lightParams.z > 0.0f)) {
-		// The scene's light. It is not gathered when the emitter takes none of it:
-		// the factor is white then, and gathering it would only cost the shadow map
-		// and the probe grid reads.
-		float3 lightingFactor = float3(1.0f, 1.0f, 1.0f);
-		if (renderData.lightParams.x > 0.0f) {
-			const ParticleLightingTerms lightingTerms = GPUParticles_GatherLightingTerms(
-				input.particleCenterWS,
-				input.cameraWS,
-				input.positionCS.xy,
-				renderData.lightParams.y);
-			lightingFactor = GPUParticles_LightingFactor(lightingTerms, input.pointLighting);
-		}
-		// The emitter's own light rides along with the scene's: lightParams.z is the
-		// emissive amount, and it is added to the factor in the premultiplied colour.
-		material = GPUParticles_ApplyLighting(material, lightingFactor, renderData.lightParams.x, renderData.lightParams.z);
+	float3 lightingFactor = 1.0f.xxx;
+	if (!stageDiagActive && renderData.lightParams.x > 0.0f) {
+		const ParticleLightingTerms lightingTerms = GPUParticles_GatherLightingTerms(
+			input.particleCenterWS, input.cameraWS, input.positionCS.xy, renderData.lightParams.y);
+		lightingFactor = GPUParticles_LightingFactor(lightingTerms, input.pointLighting);
 	}
+	// The ONLY shipping compose: source resolution, lighting, independent emission, coverage.
+	material = GPUParticles_ComposeMaterialInputs(inputs, lightingFactor,
+		stageDiagActive ? 0.0f : renderData.lightParams.x, tint.a);
+	tintStage = material;
 
 	// Soft particles: fade the sprite out wherever the scene is nearer than the
 	// particle itself, so the quad blends into whatever it intersects instead of

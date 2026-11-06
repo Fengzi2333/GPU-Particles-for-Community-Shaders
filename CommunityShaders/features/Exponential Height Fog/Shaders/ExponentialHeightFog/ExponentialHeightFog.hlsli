@@ -3,6 +3,7 @@
 
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
+#include "Common/GPUParticlesTransmittance.hlsli"
 #include "ExponentialHeightFog/VolumetricFogCommon.hlsli"
 
 #if defined(DYNAMIC_CUBEMAPS)
@@ -25,7 +26,10 @@ namespace ExponentialHeightFog
 
 	bool ShouldApplyVolumetricFog()
 	{
-		return SharedData::exponentialHeightFogSettings.enabled != 0 &&
+		uint width, height, depth;
+		ExponentialHeightFogIntegratedLightScattering.GetDimensions(width, height, depth);
+		return width > 0 && height > 0 && depth > 0 &&
+		       SharedData::exponentialHeightFogSettings.enabled != 0 &&
 		       SharedData::exponentialHeightFogSettings.volumetricFogEnabled != 0 &&
 		       SharedData::exponentialHeightFogSettings.volumetricFogDistance > SharedData::exponentialHeightFogSettings.volumetricFogStartDistance + 1.0f;
 	}
@@ -139,6 +143,54 @@ namespace ExponentialHeightFog
 		return float4(combinedOpacity > 1e-4f ? combinedPremultiplied / combinedOpacity : float3(0.0f, 0.0f, 0.0f), combinedOpacity);
 	}
 
+	// Bitwise finite check also covers NaN, without fxc's X3577 range-analysis
+	// warnings when a calling root supplies statically bounded ray terms.
+	bool AnalyticalFinite(float4 values)
+	{
+		return all((asuint(values) & 0x7f800000u) != 0x7f800000u);
+	}
+
+	// Evaluate Q in the log domain: descending rays can have enormous optical
+	// depth even when the resulting transmission is safely zero. The small-F
+	// branch uses the same first-order integral Taylor convention as the old fog.
+	float AnalyticalSegmentTransmission(float density, float rayLength, float falloff, float u)
+	{
+		if (u <= 0.0f)
+			return 1.0f;
+		float scaledFalloff = falloff * u;
+		float logIntegral;
+		if (abs(scaledFalloff) <= 0.01f)
+			logIntegral = log2(u * (0.69314718056f - 0.24022650695f * scaledFalloff));
+		else if (scaledFalloff < -1.0f)
+			logIntegral = -scaledFalloff + log2(1.0f - exp2(scaledFalloff)) - log2(-falloff);
+		else
+			logIntegral = log2((1.0f - exp2(-scaledFalloff)) / falloff);
+		float logOpticalDepth = log2(density) + log2(rayLength) + logIntegral;
+		return exp2(-exp2(min(logOpticalDepth, 8.0f)));
+	}
+
+	float AnalyticalSolarTransmission(float3 cameraWS, float3 direction, float excludedLength, float rayLength, float density, float falloff)
+	{
+		if (!GPUParticlesTransmittanceIsEnabled() || rayLength <= 0.0f || density <= 0.0f ||
+			!AnalyticalFinite(float4(rayLength, density, falloff, excludedLength)) ||
+			!AnalyticalFinite(float4(cameraWS, 0.0f)) || !AnalyticalFinite(float4(direction, 0.0f)))
+			return 1.0f;
+		float loss = 0.0f;
+		float weightSum = 0.0f;
+		float previous = 1.0f;
+		[unroll] for (uint i = 0; i < 16; ++i) {
+			float next = AnalyticalSegmentTransmission(density, rayLength, falloff, float(i + 1) / 16.0f);
+			if (!AnalyticalFinite(next.xxxx))
+				return 1.0f;
+			float weight = max(0.0f, previous - next);
+			float3 samplePosition = cameraWS + (excludedLength + (float(i) + 0.5f) / 16.0f * rayLength) * direction;
+			loss += weight * (1.0f - GPUParticlesTransmittanceAtWorldPosition(samplePosition));
+			weightSum += weight;
+			previous = next;
+		}
+		return weightSum > 0.0f && AnalyticalFinite(float4(weightSum, loss, 0.0f, 0.0f)) ? 1.0f - saturate(loss / weightSum) : 1.0f;
+	}
+
 	float4 GetExponentialHeightFogInternal(float3 positionWS, float3 cameraWS, float3 fogColor, bool useScreenPosition, float4 screenPosition, bool applyVolumetricFog)
 	{
 		float fogHeightFalloff = SharedData::exponentialHeightFogSettings.fogHeightFalloff * 0.001f;
@@ -213,6 +265,7 @@ namespace ExponentialHeightFog
 			directionalInscattering = directionalLightInscattering * (1.0f - expFogFactor) * SharedData::exponentialHeightFogSettings.directionalInscatteringMultiplier;
 		}
 
+		directionalInscattering *= AnalyticalSolarTransmission(cameraWS, viewDirection, max(excludeDistance, 0.0f), rayLength, rayOriginTerms, falloff);
 		fogColor += directionalInscattering;
 		float4 analyticalFog = float4(fogColor, 1.0f - expFogFactor);
 		if (!applyVolumetricFog) {

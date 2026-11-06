@@ -31,6 +31,24 @@ if (-not (Test-Path $logs)) { New-Item -ItemType Directory -Path $logs | Out-Nul
 
 # The runner script and the name its log gets.
 $runners = @(
+	@{ Script = 'run_transmittance_scattering_probe.ps1'; Name = 'transmittance-scattering' },
+	@{ Script = 'run_transmittance_consumer_probe.ps1'; Name = 'transmittance-consumer' },
+	@{ Script = 'run_transmittance_surface_probe.ps1'; Name = 'transmittance-surface' },
+	@{ Script = 'run_transmittance_surface_probe.ps1'; Name = 'transmittance-surface-matrix'; Arguments = @('-MatrixOnly') },
+	@{ Script = 'transmittance_surface_probe_negative.ps1'; Name = 'transmittance-surface-negatives' },
+	@{ Script = 'run_transmittance_inputs_probe.ps1'; Name = 'transmittance-inputs' },
+	@{ Script = 'run_transmittance_production_probe.ps1'; Name = 'transmittance-production' },
+	@{ Script = 'run_particle_frame_lifecycle_probe.ps1'; Name = 'particle-frame-lifecycle' },
+	@{ Script = 'run_emitter_reload_probe.ps1'; Name = 'emitter-reload-lifecycle' },
+	@{ Script = 'run_volume_diagnostics_probe.ps1'; Name = 'volume-visibility-diagnostics' },
+	@{ Script = 'run_volume_camera_probe.ps1'; Name = 'volume-camera-bridge' },
+	@{ Script = 'run_volume_integration_probe.ps1'; Name = 'volume-integration' },
+	@{ Script = 'run_volume_asset_probe.ps1'; Name = 'volume-assets' },
+	@{ Script = 'run_volume_draw_probe.ps1'; Name = 'volume-draw' },
+	@{ Script = 'run_volume_sample_color_probe.ps1'; Name = 'volume-sample-color' },
+	@{ Script = 'run_material_inputs_draw_probe.ps1'; Name = 'material-inputs-real-ps-draw' },
+	@{ Script = 'run_material_inputs_probe.ps1'; Name = 'material-inputs' },
+	@{ Script = 'run_material_inputs_texture_probe.ps1'; Name = 'material-inputs-textures' },
 	@{ Script = 'run_particle_shader_runtime_probe.ps1'; Name = 'shader-runtime-includes' },
 	@{ Script = 'run_particle_shader_retry_probe.ps1'; Name = 'shader-retry-lifecycle' },
 	@{ Script = 'run_particle_lighting_frame_probe.ps1'; Name = 'lighting-frame' },
@@ -65,7 +83,9 @@ foreach ($runner in $runners) {
 	Write-Host "=== $($runner.Script) ==="
 	Write-Host ('=' * 78)
 
-	$output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $path 2>&1
+	$arguments = @()
+	if ($runner.ContainsKey('Arguments')) { $arguments = @($runner.Arguments) }
+	$output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $path @arguments 2>&1
 	$exit = $LASTEXITCODE
 
 	# The log is written in one go, so it holds the whole run and not a part of

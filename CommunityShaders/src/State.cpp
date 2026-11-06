@@ -9,6 +9,7 @@
 #include "Features/CSEditor.h"
 #include "Features/CloudShadows.h"
 #include "Features/Effects11.h"
+#include "Features/GPUParticles.h"
 #include "Features/ExponentialHeightFog.h"
 #include "Features/HDRDisplay.h"
 #include "Features/InteriorSun.h"
@@ -142,6 +143,8 @@ void State::Draw()
 
 		updateShader = false;
 	}
+	// Called after the engine dirty-state flush, including the cache-disabled neutral path.
+	globals::features::gpuParticles.BindTransmittanceForScene();
 }
 
 void State::Debug()

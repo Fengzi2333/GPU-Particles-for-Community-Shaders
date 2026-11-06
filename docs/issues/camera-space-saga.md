@@ -1472,3 +1472,97 @@ VSM mip1 mean .282183/.181216/.514328、variance .001859/.002486/.001866；Raw V
 本次闭环的关键已证缺陷是 sampler 漏设 `MaxLOD`，使 cascade 0 的坐标采到 cascade 1 的 moments；覆盖回退、ESRAM 缺失降级及诊断有效性同时加固。用户回报是整包复测结果，不代表每项边界降级都被单独实机触发验证，也不提供新的逐帧数值或性能结论。
 
 验收仅覆盖当前接收光照、接收阴影与 `Emissive` 自发光；不等同于粒子投射阴影、粒子作为光源照亮环境、IBL / 集群点光或 3D 射线路径已完成。功能边界见[粒子光照设计](../design/particle-lighting.md)。
+
+---
+
+## 42. Volume 相机桥接错误
+
+日期：2026-11-04；修复版本：1-16-1。状态：相机数学缺陷已离线复现并修正；用户随后回报实机仍不可见，因此它不是已证明的唯一根因。后续隔离测试见 [Volume 可见性隔离测试](#43-volume-可见性隔离测试)。
+
+### 现象与排除项
+
+用户回报 cloud08 的 `.vdb.gpvol` 能读取，但云不可见；CS 面板为 `1 slots，alive 1`。指定部署配置仅作只读检查，确认 RenderMode=Volume、Size=500、四个颜色键均为 255 RGBA、Opacity=1、OpticalDepth=4。未修改 MO2 配置或读取游戏运行日志。
+
+原样例 SpawnRate=0 通过 Burst Count=1、Cycles=1 在首次有效模拟时发出一颗；MaxParticles=1、Life=3600，改 SpawnRate=256 也不会在槽位被占用期间持续生成新云。面板已有存活粒子，因此不能把问题归为未发射或粒子池没有槽位。
+
+### 根因
+
+`ToMatrix` 原样复制引擎矩阵。生产 RenderVS 的 `row_major` 只规定存储，实际数学使用列向量：普通路径 `clip = P × V × relativeWorld`，地形选择器路径 `clip = VP × relativeWorld`。VolumePS 使用行向量 `clipRow × volumeInverseClip`。
+
+1-16-0 构造了 `inverse(V × P)` 并直接上传，误把存储规则当成隐式转置，还忽略了地形 VP 选择器。所需矩阵应为 `transpose(inverse(F))`，其中 F 为实际选中的 `P × V` 或 `VP`。错误会把反投影射线送往错误位置，足以导致已存活的云被错过；这仍不是实机唯一原因已被逐项排除的证明。
+
+旧 VolumePS 离屏回归直接提供人工逆矩阵，覆盖了积分/深度等后端，却没有验证游戏侧 C++ 构造链，因此漏掉此缺陷。
+
+### 处置与证据
+
+- 仅修正工作区 Volume 的前向矩阵选择、逆矩阵转置和有限性 guard；不改旧 Sprite 投影、发射逻辑、材质或用户配置。奇异/非有限的选中矩阵仍不画 Volume。
+- 新增 [相机桥接 runner](../../tools/gpuparticles-regression/run_volume_camera_probe.ps1)：逐次提取实际 C++ 构造块及生产 `VolumeUnproject`，GPU wrapper 调用实际 RenderVS 的主函数，再调用实际反投影；另用独立标量列乘核对前向结果，避免两端错误互相抵消。
+- 108 次 GPU dispatch，覆盖对称/非对称/反向深度透视、旋转、非零眼睛位置、普通 V/P 与独立 VP 选择、奇异与非有限输入。旧生产代码为 **777 checks / 325 failed**；最小修复后同一回归为 **777 / 0**，未放宽 0.02 世界单位的往返容差。
+- 独立审查 Spec/Quality 均通过；完整发布门禁与哈希记录随 1-16-1 交付，不把离线通过写成实机已恢复。
+
+用户应退出游戏后更新 DLL 与 feature 版本文件，再用原 cloud08 配置复测 `alive 1` 时的可见性、转动相机及场景深度遮挡；无需重转 VDB 或继续提高 SpawnRate。设计回链：[静态体积接入合同](../design/l4-translucent-shadowing.md#静态体积接入的实现约束)。
+
+## 43. Volume 可见性隔离测试
+
+### 现象与调查边界
+
+1-16-1 后用户仍看不到 cloud08，且明确排除出生位置问题（包括世界原点测试）。`slots=1 / alive=1` 的统计发生在渲染前，只证明粒子槽位已占用，不证明 Volume draw 已提交或像素非零。此次不修改发射配置、不重转缓存，不把诊断绕过作为正式修复。
+
+### 三条待证路径
+
+- Sprite 的 MAIN RTV/DSV 兼容性检查在模拟之后、Volume 之前；失败时原实现返回整个 `Draw()`，连带跳过独立 Volume pass。
+- Volume 额外要求 CPU 相机镜像有效且本次 resolve 成功；普通 Sprite 允许 GPU 回读或上一有效帧回退。因此相机回退成功不等于 Volume 闸门通过。
+- Volume 按目标像素直接读取场景深度。深度缺失、格式不支持、像素网格不一致或场景截断均可令 DepthTest=On 的实例没有积分区间。
+
+以上均为源码支持的条件性路径，尚不是实机根因结论。现有离屏 Volume PS 回归手动绑定资源和状态，没有覆盖整个游戏调用环境。
+
+### 隔离原则与实机判定
+
+1-16-2 在 `GPUParticles → Debug → Volume visibility tests` 提供三个独立的会话内开关：`Bypass sprite depth compatibility gate`（绕过 Sprite 深度兼容闸门）、`Relax volume camera gate`（放宽 Volume 相机闸门）、`Disable volume scene-depth clipping`（禁用 Volume 场景深度裁剪）。全部默认关闭、不保存到 JSON、不改 INI；正常路径保持不变。即使测试开启，也不得绑定不兼容的 RTV/DSV，不得用单位矩阵伪造相机，不得绕过奇异/非有限矩阵检查。第一个测试遇到不兼容时跳过 Sprite 实际绘制，仅允许 Volume 继续，避免 Sprite 意外穿墙。
+
+用户按同一场景依次记录全关、只开 1、只开 2、只开 3，单项无效后再测试组合。记录“是否出现云”及 GUI 最新尝试状态；若多项必须同时开启才出现，说明可能有多个关口共同阻断。状态里的 `-1` 表示尚未执行到该关口，`0` 表示否/失败，`1` 表示是/通过；`frame / age` 标明最近一次 CPU 尝试的新鲜度。切换开关立即清掉旧状态并等待新尝试。若第一个测试开启后 `mismatch=1`、Renderer 从未到达变为提交，即证明该测试确实绕过了原提前退出；若第三个测试使云出现，只能先归入深度相关路径，还需区分缺失、网格不一致与真实遮挡。CPU 的 `Draw submitted` 只表示发出了绘制命令，不代表 GPU 命中正密度或最终像素可见。全部开启仍不可见时，不可宣称三个根因全部排除，需先核对状态是否表明相关绕过实际生效。
+
+### 离线证据（1-16-2）
+
+- [诊断回归 runner](../../tools/gpuparticles-regression/run_volume_diagnostics_probe.ps1) 执行实际生产 mismatch 分支、两条 Sprite 提交语句、Draw 入口状态重置、无相机早退及 GUI 等待/frame-age 分支，覆盖 8 种开关组合与无 Volume 边界。仅在生成的测试副本中删除入口 reset，负对照明确报出旧 Submitted 未清除；恢复后通过，不修改生产文件。
+- 全部 27 组回归退出 0；相机生产构造回归为 777 项、108 次 GPU dispatch、0 失败，包含奇异矩阵和 NaN。未把显式 Inf 输入写成已动态测试。
+- 主构建 `TASK_BUILD_EXIT=0`；43 项 shader 校验退出值均为 0；`PREPARE_SHADERS_EXIT=0`、`AIO_BUILD_EXIT=0`。保留既有 Fog/Emit X4000 警告，不声称整个回归输出零警告。
+- 19 个新增翻译键提取后共 2551 键，extract/check/orphans/sort 与 `git diff --check` 通过；生产逻辑和补充测试独立审查通过。
+- 工作区和 AIO 的 27 个 GPUParticles shader 文件均与 1-16-0 包逐字节相同。诊断增量包仅 DLL、feature 版本文件、英文翻译和许可证，不含 emitter 配置、密度缓存或 shader 变更；ZIP CRC 与输入字节匹配检查通过。
+
+这些检查证明诊断开关可构建且通过离线回归，不证明云体实机已恢复可见。用户后续确认短寿命重新发射后位置与深度裁剪均正常，故不修改深度裁剪；最终原因与重载处置见 [同容量重载遗留旧粒子](#44-同容量重载遗留旧粒子)。实机由用户执行；不代为部署、启动游戏或读取范围外运行日志。设计回链：[静态体积接入合同](../design/l4-translucent-shadowing.md#静态体积接入的实现约束)。
+
+## 44. 同容量重载遗留旧粒子
+
+### 现象与实机证据
+
+2026-11-05，用户提供工作区截图：cloud08 绑定的 World source 为 `(78.42, -189.71, 192.29)`，particle 仍为 `(0,0,0)`，并确认点击过 Reload Emitters。用户随后将 Life 从 3600 改为 1，旧槽位到期释放、重新发射后，云的位置正常，场景深度裁剪无需关闭。这一回报闭合了“长寿命旧粒子占满唯一槽位”的原因；不再把关闭深度裁剪当作修复。
+
+### 根因
+
+Reload Emitters 仅调用 `LoadEmitters(true)`，替换 CPU 定义并重载资产；Draw 原先仅比较总槽数及发射器数量。两者不变时，GPU 粒子、freelist 和已占用槽位保持不变。CPU 的 burst/emitter 时间线已重置，但旧粒子仍占满 MaxParticles=1 的池，新 Burst 申请不到槽位。因此“按过 Reload”不等于“已重新生成”。同总槽数的发射器配额交换也不能仅靠尺寸比较判断池布局仍可用。
+
+此前建议用 Reload 确保重新生成不准确；正确的判定应包括 GPU 池世代，而不仅是 CPU 定义已读取。旧粒子最初为什么出生在原点未由这项修复证明；本次修复目标是让用户明确重载后能够从当前源重新开始。
+
+### 处置边界（1-16-3）
+
+- 发射器定义重载使粒子池失效，在下一安全 Draw 入口、任何发射/模拟/绘制之前重建池和 freelist。成功后清除一次性标记，正常后续帧不得反复重建；零发射器/零槽位的成功清空也同步完成失效处理。
+- 重载会清空所有发射器现有粒子并重启发射时间线，不仅影响 Volume。节点绑定规格和源覆盖设置保留；容量变化仍先重新执行 FCFS 分配，避免用旧 quota 写小缓冲。
+- 重建失败时跳过当帧发射、模拟与绘制并保留待重建状态，不继续使用新定义配旧缓冲或部分创建的资源。
+- 不修改 shader、深度裁剪、材质、VDB 缓存、样例寿命或世界空间粒子的运动语义；不把已有粒子改为实时跟随节点。三个诊断开关仍默认关闭且只在本次会话有效。
+
+### 离线回归证据
+
+- [重载回归 runner](../../tools/gpuparticles-regression/run_emitter_reload_probe.ps1) 提取生产 Load/Draw/ComputeTotalSlots/FCFS/池初始化与成功提交路径。旧代码成功编译后，在“同数量、同槽数必须重建旧满池”断言失败；修复后通过。永久负对照仅改构建副本，不回退生产源。
+- 覆盖同尺寸重载、首发、正常帧仅重建一次、连续重载合并、同总数配额交换、容量缩小及无 pending 扩容、空列表/非空零配额、禁用延期、失败停止与成功重试、SetupResources 成功清标记。
+- WARP 编译并执行未修改的生产 EmitCS：旧满池拒绝发射，使用生产初始化得到的 freelist 重置后，首次发射为非零世界源 `(78.42,-189.71,192.29)`。节点绑定只动态验证到实际生产恢复调用边界，真实引擎节点解析仍属用户实机验收，不把桩函数恒真断言当作证明。
+- 全部 28 组回归退出 0；主构建 `TASK_BUILD_EXIT=0`；43 项 shader 校验退出值均为 0；`PREPARE_SHADERS_EXIT=0`、`AIO_BUILD_EXIT=0`。保留既有 Fog/Emit X4000 警告。生产重载状态机、测试和英文键的独立只读审查通过；英文源提取后为 2553 键，extract/check/orphans/sort 与 `git diff --check` 通过。
+- AIO 的 DLL、feature 版本与英文翻译均与当前输入逐字节匹配；27 个 GPUParticles shader 文件与 1-16-0 包保持一致。增量包只含 DLL、版本文件、英文源与许可证，ZIP CRC/输入字节检查通过，不覆盖 emitter 配置和密度缓存。单独 DLL 构建不保证版本/翻译同步，必须在完整 AIO 更新后打包。
+
+### 用户验收
+
+2026-11-05 用户回报“reload后粒子重建确认”，1-16-3 重载行为在当前已测环境验收闭合；此前 Life=1 实机回报已确认正常深度裁剪无需修改。GPU 耗时和其他场景覆盖不据此扩为已验收。
+
+复测步骤：把 cloud08 恢复为长寿命（例如 Life=3600），关闭三个 Volume visibility tests，指定明确的非零源/节点，点击 Reload Emitters。应观察到旧云清掉、新粒子的 particle 坐标与当前源相符，深度遮挡正常；再次改变源并重载也应生效，无需等待旧粒子自然死亡或提高 SpawnRate。节点运动后已有世界空间粒子不追随，下一次重载/新发射才使用新源位置。实机仍由用户执行。
+
+设计回链：[静态体积接入合同](../design/l4-translucent-shadowing.md#静态体积接入的实现约束)。

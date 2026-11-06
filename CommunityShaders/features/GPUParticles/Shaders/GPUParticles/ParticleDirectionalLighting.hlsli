@@ -24,6 +24,7 @@ float GPUParticles_EvaluateDirectionalShadow(float3 a_particleCenterWS, float a_
 		float detailedShadow = 1.0f;
 		const float3 positionRelative = a_particleCenterWS - FrameBuffer::CameraPosAdjust.xyz;
 		shadow = ShadowSampling::GetLightingShadow(positionRelative, detailedShadow);
+		shadow *= GPUParticlesTransmittanceAtWorldPosition(a_particleCenterWS);
 	}
 	return shadow;
 }

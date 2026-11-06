@@ -516,8 +516,8 @@ float3 GetLightingColor(float3 msPosition, float3 worldPosition, float2 screenPo
 
 	const bool inWorld = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld);
 
-	if (inWorld && ShadowSampling::HasDirectionalShadows())
-		dirShadow = ShadowSampling::Get3DFilteredShadow(worldPosition.xyz, viewDirection, screenPosition, unusedSurfaceShadow);
+	if (inWorld && (ShadowSampling::HasDirectionalShadows() || GPUParticlesTransmittanceIsEnabled()))
+		dirShadow = ShadowSampling::Get3DFilteredShadow(worldPosition.xyz, viewDirection, screenPosition, unusedSurfaceShadow, true, ShadowSampling::HasDirectionalShadows());
 
 	shadowVariance = 1.0 - sqrt(saturate(fwidth(dirShadow)));
 
@@ -592,7 +592,7 @@ float3 GetLightingShadow(float3 color, float3 worldPosition, float2 screenPositi
 		for (uint i = 0; i < sampleCount; i++) {
 			float t = (float(i) + noise) * rcpSampleCount;
 			float3 samplePositionWS = lerp(startPosition, endPosition, t);
-			shadow += ShadowSampling::GetWorldShadow(samplePositionWS, FrameBuffer::CameraPosAdjust.xyz);
+			shadow += ShadowSampling::GetWorldShadow(samplePositionWS, FrameBuffer::CameraPosAdjust.xyz) * GPUParticlesTransmittanceAtWorldPosition(samplePositionWS + FrameBuffer::CameraPosAdjust.xyz);
 		}
 		shadow *= rcpSampleCount;
 	}

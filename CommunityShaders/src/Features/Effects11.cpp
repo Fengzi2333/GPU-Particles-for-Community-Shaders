@@ -13,6 +13,41 @@
 #include "CloudShadows.h"
 #include "Deferred.h"
 #include "IBL.h"
+#include "GPUParticles.h"
+
+namespace
+{
+	// The post-FX backup does not own these shared high slots. Preserve them
+	// explicitly, including null/foreign state, independently of its coverage.
+	class ScopedVolumetricRaysBindings
+	{
+		ID3D11DeviceContext* context;
+		winrt::com_ptr<ID3D11Buffer> shared[3];
+		winrt::com_ptr<ID3D11ShaderResourceView> shadows[2];
+		winrt::com_ptr<ID3D11SamplerState> sampler;
+	public:
+		explicit ScopedVolumetricRaysBindings(ID3D11DeviceContext* value) : context(value)
+		{
+			context->PSGetConstantBuffers(5, 1, shared[0].put());
+			context->PSGetConstantBuffers(6, 1, shared[1].put());
+			context->PSGetConstantBuffers(12, 1, shared[2].put());
+			context->PSGetShaderResources(60, 1, shadows[0].put());
+			context->PSGetShaderResources(25, 1, shadows[1].put());
+			context->PSGetSamplers(0, 1, sampler.put());
+		}
+		~ScopedVolumetricRaysBindings()
+		{
+			ID3D11Buffer* buffers[]{ shared[0].get(), shared[1].get(), shared[2].get() };
+			context->PSSetConstantBuffers(5, 2, buffers);
+			context->PSSetConstantBuffers(12, 1, &buffers[2]);
+			ID3D11ShaderResourceView* views[]{ shadows[0].get(), shadows[1].get() };
+			context->PSSetShaderResources(60, 1, &views[0]);
+			context->PSSetShaderResources(25, 1, &views[1]);
+			auto* state = sampler.get();
+			context->PSSetSamplers(0, 1, &state);
+		}
+	};
+}
 #include "ShaderCache.h"
 #include "State.h"
 #include "TerrainShadows.h"
@@ -184,12 +219,14 @@ void Effects11::LoadRaindropTexture()
 
 void Effects11::SetupResources()
 {
+	volumetricRaysShadersFailed = false;
 	// Initialize() -> Apply() already loads the raindrop texture; do not load it again here.
 	EffectManager::GetSingleton().Initialize();
 }
 
 void Effects11::ClearShaderCache()
 {
+	volumetricRaysShadersFailed = false;
 	if (raymarchVolumetricRaysPS) {
 		raymarchVolumetricRaysPS->Release();
 		raymarchVolumetricRaysPS = nullptr;
@@ -643,6 +680,9 @@ void Effects11::DrawVolumetricRays()
 	if (!effectManager.IsInitialized() || !effectManager.copyVertexShader)
 		return;
 
+	if (volumetricRaysShadersFailed)
+		return;
+
 	if (!raymarchVolumetricRaysPS) {
 		std::vector<std::pair<const char*, const char*>> defines;
 		if (globals::features::cloudShadows.loaded)
@@ -651,30 +691,42 @@ void Effects11::DrawVolumetricRays()
 			defines.push_back({ "TERRAIN_SHADOWS", nullptr });
 
 		raymarchVolumetricRaysPS = static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\Effects11\\RaymarchVolumetricRaysPS.hlsl", defines, "ps_5_0"));
-		if (!raymarchVolumetricRaysPS)
+		if (!raymarchVolumetricRaysPS) {
+			volumetricRaysShadersFailed = true;
 			return;
+		}
 	}
 
 	if (!applyVolumetricRaysPS) {
 		std::vector<std::pair<const char*, const char*>> defines;
 		if (globals::features::ibl.loaded)
 			defines.push_back({ "IBL", nullptr });
+		if (globals::features::cloudShadows.loaded)
+			defines.push_back({ "CLOUD_SHADOWS", nullptr });
+		if (globals::features::terrainShadows.loaded)
+			defines.push_back({ "TERRAIN_SHADOWS", nullptr });
 
 		applyVolumetricRaysPS = static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\Effects11\\ApplyVolumetricRaysPS.hlsl", defines, "ps_5_0"));
-		if (!applyVolumetricRaysPS)
+		if (!applyVolumetricRaysPS) {
+			volumetricRaysShadersFailed = true;
 			return;
+		}
 	}
 
 	if (!blurHCS) {
 		blurHCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ISVolumetricLightingBlurHCS.hlsl", {}, "cs_5_0"));
-		if (!blurHCS)
+		if (!blurHCS) {
+			volumetricRaysShadersFailed = true;
 			return;
+		}
 	}
 
 	if (!blurVCS) {
 		blurVCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ISVolumetricLightingBlurVCS.hlsl", {}, "cs_5_0"));
-		if (!blurVCS)
+		if (!blurVCS) {
+			volumetricRaysShadersFailed = true;
 			return;
+		}
 	}
 
 	if (!additiveBlendState) {
@@ -760,6 +812,7 @@ void Effects11::DrawVolumetricRays()
 
 	Effects11Util::D3D11ScopedPostFxBackup stateBackup;
 	stateBackup.Save(context);
+	ScopedVolumetricRaysBindings sharedBindings(context);
 
 	ID3D11SamplerState* sampler = Deferred::GetSingleton()->linearSampler;
 	D3D11_VIEWPORT viewport{ 0, 0, resolution.x, resolution.y, 0, 1 };
@@ -887,6 +940,21 @@ void Effects11::DrawVolumetricRays()
 		}
 		context->PSSetShaderResources(0, 16, srvs);
 		context->PSSetSamplers(0, 1, &sampler);
+
+		auto& particles = globals::features::gpuParticles;
+		GPUParticlesTransmittance::ConsumerBindings consumerGuard(context, particles.transmittanceConsumer,
+			[](void*) { globals::features::gpuParticles.BindTransmittanceForScene(); });
+		particles.BindTransmittanceForScene();
+		ID3D11Buffer* sharedBuffers[]{ globals::state->sharedDataCB->CB(), globals::state->featureDataCB->CB() };
+		context->PSSetConstantBuffers(5, 2, sharedBuffers);
+		ID3D11Buffer* frameBuffer = *globals::game::perFrame.get();
+		context->PSSetConstantBuffers(12, 1, &frameBuffer);
+		auto& terrain = globals::features::terrainShadows;
+		auto& clouds = globals::features::cloudShadows;
+		ID3D11ShaderResourceView* terrainView = terrain.loaded && terrain.texShadowHeight ? terrain.texShadowHeight->srv.get() : nullptr;
+		ID3D11ShaderResourceView* cloudView = clouds.loaded && clouds.texCubemapCloudOccCopy ? clouds.texCubemapCloudOccCopy->srv.get() : nullptr;
+		context->PSSetShaderResources(60, 1, &terrainView);
+		context->PSSetShaderResources(25, 1, &cloudView);
 
 		// Half-res dimensions for the bilateral upsample.
 		ID3D11Buffer* psCB = vlBlurCB->CB();

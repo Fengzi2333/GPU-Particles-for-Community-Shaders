@@ -5,6 +5,7 @@
 #include "Effects11/SettingManager.h"
 #include "Features/CloudShadows.h"
 #include "Globals.h"
+#include "GPUParticles.h"
 #include "Features/IBL.h"
 #include "Features/LightLimitFix.h"
 #include "Features/Skylighting.h"
@@ -184,6 +185,7 @@ void ExponentialHeightFog::DrawSettings()
 
 void ExponentialHeightFog::SetupResources()
 {
+	ClearShaderCache();
 	D3D11_SAMPLER_DESC samplerDesc = {};
 	samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
 	samplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -205,6 +207,12 @@ void ExponentialHeightFog::SetupResources()
 
 void ExponentialHeightFog::ClearShaderCache()
 {
+	volumetricShadersFailed = false;
+	InvalidateIntegratedLightScattering();
+	solarHistoryKey = {};
+	hasLightScatteringHistory = false;
+	hasConservativeDepthHistory = false;
+	lastPrepassFrame = UINT32_MAX;
 	if (materialSetupCS) {
 		materialSetupCS->Release();
 		materialSetupCS = nullptr;
@@ -259,6 +267,11 @@ void ExponentialHeightFog::EnsureVolumetricResources()
 	if (vBufferA && currentGridSize.x == gridSize.x && currentGridSize.y == gridSize.y && currentGridSize.z == gridSize.z)
 		return;
 
+	solarHistoryKey = {};
+	hasLightScatteringHistory = false;
+	hasConservativeDepthHistory = false;
+	lastPrepassFrame = UINT32_MAX;
+	InvalidateIntegratedLightScattering();
 	currentGridSize = gridSize;
 
 	D3D11_TEXTURE3D_DESC texDesc{};
@@ -330,6 +343,7 @@ void ExponentialHeightFog::EnsureVolumetricResources()
 
 void ExponentialHeightFog::ReleaseVolumetricResources()
 {
+	InvalidateIntegratedLightScattering();
 	vBufferA.reset();
 	conservativeDepth.reset();
 	conservativeDepthHistory.reset();
@@ -337,6 +351,7 @@ void ExponentialHeightFog::ReleaseVolumetricResources()
 	lightScatteringHistory.reset();
 	integratedLightScattering.reset();
 	currentGridSize = {};
+	solarHistoryKey = {};
 	hasLightScatteringHistory = false;
 	hasConservativeDepthHistory = false;
 	lastPrepassFrame = UINT32_MAX;
@@ -344,29 +359,42 @@ void ExponentialHeightFog::ReleaseVolumetricResources()
 	globals::d3d::context->PSSetShaderResources(19, 1, &nullSRV);
 }
 
+void ExponentialHeightFog::InvalidateIntegratedLightScattering()
+{
+	hasIntegratedLightScattering = false;
+	BindIntegratedLightScattering();
+}
+
 void ExponentialHeightFog::BindIntegratedLightScattering()
 {
-	ID3D11ShaderResourceView* srv = integratedLightScattering ? integratedLightScattering->srv.get() : nullptr;
-	globals::d3d::context->PSSetShaderResources(19, 1, &srv);
+	auto context = globals::d3d::context;
+	if (!context)
+		return;
+	ID3D11ShaderResourceView* srv = hasIntegratedLightScattering && globals::state && integratedLightScatteringFrame == globals::state->frameCount && integratedLightScattering ? integratedLightScattering->srv.get() : nullptr;
+	context->PSSetShaderResources(19, 1, &srv);
 }
 
 ID3D11ComputeShader* ExponentialHeightFog::GetMaterialSetupCS()
 {
-	if (!materialSetupCS)
+	if (!materialSetupCS && !volumetricShadersFailed) {
 		materialSetupCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ExponentialHeightFog\\VolumetricFogMaterialCS.hlsl", {}, "cs_5_0"));
+		volumetricShadersFailed = !materialSetupCS;
+	}
 	return materialSetupCS;
 }
 
 ID3D11ComputeShader* ExponentialHeightFog::GetConservativeDepthCS()
 {
-	if (!conservativeDepthCS)
+	if (!conservativeDepthCS && !volumetricShadersFailed) {
 		conservativeDepthCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ExponentialHeightFog\\VolumetricFogConservativeDepthCS.hlsl", {}, "cs_5_0"));
+		volumetricShadersFailed = !conservativeDepthCS;
+	}
 	return conservativeDepthCS;
 }
 
 ID3D11ComputeShader* ExponentialHeightFog::GetLightScatteringCS()
 {
-	if (!lightScatteringCS) {
+	if (!lightScatteringCS && !volumetricShadersFailed) {
 		std::vector<std::pair<const char*, const char*>> defines;
 		if (globals::features::lightLimitFix.loaded) {
 			defines.emplace_back("LIGHT_LIMIT_FIX", "");
@@ -378,19 +406,24 @@ ID3D11ComputeShader* ExponentialHeightFog::GetLightScatteringCS()
 			defines.emplace_back("CLOUD_SHADOWS", "");
 		}
 		lightScatteringCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ExponentialHeightFog\\VolumetricFogLightScatteringCS.hlsl", defines, "cs_5_0"));
+		volumetricShadersFailed = !lightScatteringCS;
 	}
 	return lightScatteringCS;
 }
 
 ID3D11ComputeShader* ExponentialHeightFog::GetIntegrationCS()
 {
-	if (!integrationCS)
+	if (!integrationCS && !volumetricShadersFailed) {
 		integrationCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ExponentialHeightFog\\VolumetricFogIntegrationCS.hlsl", {}, "cs_5_0"));
+		volumetricShadersFailed = !integrationCS;
+	}
 	return integrationCS;
 }
 
 void ExponentialHeightFog::Prepass()
 {
+	// Publication is valid only after this frame's integration dispatch succeeds.
+	InvalidateIntegratedLightScattering();
 	if (!settings.enabled || !settings.volumetricFogEnabled || settings.volumetricFogExtinctionScale <= 0.0f) {
 		ReleaseVolumetricResources();
 		return;
@@ -399,6 +432,8 @@ void ExponentialHeightFog::Prepass()
 	EnsureVolumetricResources();
 
 	if (settings.fogDensity <= 0.0f) {
+		InvalidateIntegratedLightScattering();
+		solarHistoryKey = {};
 		hasLightScatteringHistory = false;
 		hasConservativeDepthHistory = false;
 		lastPrepassFrame = UINT32_MAX;
@@ -414,6 +449,16 @@ void ExponentialHeightFog::Prepass()
 		lightLimitFix.lightIndexList &&
 		lightLimitFix.lightGrid;
 	auto* depthSrv = Util::GetCurrentSceneDepthSRV(true);
+	// A failed shader must not publish a history frame or retain its eligibility.
+	if (!GetMaterialSetupCS() || !GetLightScatteringCS() || !GetIntegrationCS() || (depthSrv && !GetConservativeDepthCS())) {
+		InvalidateIntegratedLightScattering();
+		solarHistoryKey = {};
+		hasLightScatteringHistory = false;
+		hasConservativeDepthHistory = false;
+		lastPrepassFrame = UINT32_MAX;
+		BindIntegratedLightScattering();
+		return;
+	}
 	auto& ibl = globals::features::ibl;
 	auto& skylighting = globals::features::skylighting;
 	const bool hasIBL = ibl.loaded &&
@@ -424,7 +469,7 @@ void ExponentialHeightFog::Prepass()
 	const bool hasSkylighting = skylighting.loaded && skylighting.texProbeArray;
 
 	const bool temporalReprojection = Util::GetTemporal();
-	const bool temporalHistoryValid =
+	bool temporalHistoryValid =
 		temporalReprojection &&
 		hasLightScatteringHistory &&
 		lastPrepassFrame != UINT32_MAX &&
@@ -536,6 +581,34 @@ void ExponentialHeightFog::Prepass()
 	}
 
 	{
+		auto& particles = globals::features::gpuParticles;
+		GPUParticlesTransmittance::ConsumerBindings consumerGuard(context, particles.transmittanceConsumer,
+			[](void*) { globals::features::gpuParticles.BindTransmittanceForScene(); });
+		particles.BindTransmittanceForScene();
+		SolarHistoryKey currentSolarKey{};
+		currentSolarKey.requested = particles.settings.DirectionalTransmittance;
+		{
+			// CPU context getter, NOT GPU readback. Query alone is not authority:
+			// scene gates and consumer CreateBuffer/Map failures must be observed.
+			winrt::com_ptr<ID3D11ShaderResourceView> authorizedView;
+			context->CSGetShaderResources(126, 1, authorizedView.put());
+			currentSolarKey.authorized = authorizedView != nullptr;
+			if (currentSolarKey.authorized) {
+				const auto field = particles.QueryTransmittance(globals::state->frameCount);
+				currentSolarKey.particle = field.identity.particle;
+				currentSolarKey.assets = field.identity.assets;
+				currentSolarKey.output = field.outputGeneration;
+				currentSolarKey.textureColor = field.identity.textureColor;
+			}
+		}
+		// Do NOT include per-frame material/light submission counters. Continuous
+		// authorized frames retain the user's original weight, including motion tails.
+		temporalHistoryValid = temporalHistoryValid && currentSolarKey == solarHistoryKey;
+		solarHistoryKey = currentSolarKey;
+		cb.historyParameters.x = temporalHistoryValid ? std::clamp(settings.volumetricHistoryWeight, 0.0f, 0.99f) : 0.0f;
+		if (!temporalHistoryValid)
+			cb.gridSizeAndFlags.w &= ~16u;
+		volumetricFogCB->Update(cb);
 		ID3D11ShaderResourceView* srvs[5]{
 			vBufferA->srv.get(),
 			directionalShadowMap.get(),
@@ -554,7 +627,8 @@ void ExponentialHeightFog::Prepass()
 		context->CSSetShaderResources(98, 1, &directionalShadowLightData);
 		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
 		context->CSSetShader(GetLightScatteringCS(), nullptr, 0);
-		context->Dispatch(groupX, groupY, groupZ);
+		const uint32_t scatteringGroupZ = (currentGridSize.z + 1) / 2;
+		context->Dispatch(groupX, groupY, scatteringGroupZ);
 		uavs[0] = nullptr;
 		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
 	}
@@ -599,6 +673,8 @@ void ExponentialHeightFog::Prepass()
 	}
 
 	lastPrepassFrame = globals::state->frameCount;
+	integratedLightScatteringFrame = globals::state->frameCount;
+	hasIntegratedLightScattering = true;
 	BindIntegratedLightScattering();
 }
 

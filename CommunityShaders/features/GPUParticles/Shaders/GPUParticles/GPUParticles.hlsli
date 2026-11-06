@@ -52,9 +52,12 @@ struct EmitterRenderData
 	float4 uvScale;       // x, y = the sprite's size relative to the texture array slice
 	// The lighting. x = the lit amount (0 = the sprite is self lit, 1 = the scene's
 	// lighting decides its colour), y = the shadow strength (0 = the shadow map is
-	// not read at all), z = the emissive amount (how much light the particle makes
-	// itself) and w is reserved.
+	// not read at all), z/w reserved. Emission is resolved in materialEmission.
 	float4 lightParams;
+	float4 materialBaseOpacity;   // offset 208: linear RGB, opacity
+	float4 materialEmission;      // offset 224: linear RGB, strength
+	float4 materialParams;        // offset 240: reference tau, numeric source flags (bits 0..5), reserved
+	uint4 materialTextureIndices; // offset 256: base, opacity, optical depth, emission; stride 272
 };
 
 struct EmitterData

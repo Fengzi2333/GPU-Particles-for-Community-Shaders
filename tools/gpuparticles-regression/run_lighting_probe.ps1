@@ -101,7 +101,7 @@ function Build-ProbeShader {
 	# 'Stop'. The exit code is what says whether the compile worked, so it is checked
 	# by hand.
 	$ErrorActionPreference = 'Continue'
-	& $fxc /nologo /T cs_5_0 /E main @defines /I "$shaderRoot" /I (Join-Path $csRoot 'build\ALL\aio\Shaders') /Fo "$OutputPath" "$dir\lighting_probe.hlsl"
+	& $fxc /nologo /T cs_5_0 /E main @defines /I "$shaderRoot" /I (Join-Path $csRoot 'package\Shaders') /I (Join-Path $csRoot 'build\ALL\aio\Shaders') /Fo "$OutputPath" "$dir\lighting_probe.hlsl"
 	$fxcExit = $LASTEXITCODE
 	$ErrorActionPreference = 'Stop'
 	if ($fxcExit -ne 0) { throw "fxc failed ($fxcExit)" }

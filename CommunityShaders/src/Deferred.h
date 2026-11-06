@@ -31,6 +31,21 @@ public:
 		float2 StartSplitDistances;
 	};
 	STATIC_ASSERT_ALIGNAS_16(DirectionalShadowLightData);
+	static_assert(sizeof(DirectionalShadowLightData) == 272);
+	static_assert(offsetof(DirectionalShadowLightData, InvShadowProj) == 128);
+	static_assert(offsetof(DirectionalShadowLightData, EndSplitDistances) == 256);
+	static_assert(offsetof(DirectionalShadowLightData, StartSplitDistances) == 264);
+
+	/** @brief Held CPU copy of exactly the two-cascade bytes successfully uploaded to t98. */
+	struct ShadowMatrixSnapshot
+	{
+		DirectionalShadowLightData data{};
+		uint32_t frame = 0, cascadeCount = 0;
+		uint64_t generation = 0;
+		const void* sun = nullptr;
+	};
+	/** @brief Render-thread query; rejects stale frame, absent/replaced sun, interior or failed producer. */
+	bool QueryShadowMatrices(uint32_t frame, ShadowMatrixSnapshot& result) const;
 
 	/** @brief Creates render targets, samplers, and the directional shadow structured buffer. */
 	void SetupResources();
@@ -108,6 +123,8 @@ public:
 	ID3D11SamplerState* pointSampler = nullptr;
 
 private:
+	ShadowMatrixSnapshot shadowMatrixSnapshot;
+	uint64_t shadowMatrixGeneration = 0;
 	template <typename T>
 	void SetShadowCascadeParameters(T& lightData, DirectionalShadowLightData& dd);
 
