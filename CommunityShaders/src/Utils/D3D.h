@@ -1,5 +1,7 @@
 #pragma once
 #include <array>
+#include <cstdint>
+#include <vector>
 #include <d3d11.h>
 #include <winrt/base.h>
 
@@ -46,9 +48,11 @@ namespace Util
 	 * @param Defines Preprocessor macro name/value pairs to pass to the compiler.
 	 * @param ProgramType Shader model target (e.g. "ps_5_0", "vs_5_0", "cs_5_0").
 	 * @param Program Entry point function name (defaults to "main").
+	 * @param bytecodeIdentity Optional FNV-1a identity of the actual compiled DXBC (zero on failure).
+	 * @param bytecode Optional request-only copy of the compiled DXBC; cleared before compilation. Null adds no copy/allocation.
 	 * @return The compiled shader object, or nullptr on failure.
 	 */
-	ID3D11DeviceChild* CompileShader(const wchar_t* FilePath, const std::vector<std::pair<const char*, const char*>>& Defines, const char* ProgramType, const char* Program = "main");
+	ID3D11DeviceChild* CompileShader(const wchar_t* FilePath, const std::vector<std::pair<const char*, const char*>>& Defines, const char* ProgramType, const char* Program = "main", uint64_t* bytecodeIdentity = nullptr, std::vector<uint8_t>* bytecode = nullptr);
 
 	/**
 	 * @brief Apply an alpha-blended highlight tint to a texture via CPU staging copy.

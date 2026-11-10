@@ -1,3 +1,14 @@
+#ifdef GPUPARTICLES_TRANSMITTANCE_CALIBRATION
+StructuredBuffer<uint4> calibrationOriginal : register(t0);
+cbuffer CalibrationParameters : register(b4) { uint4 calibrationMode; uint4 calibrationStamp; };
+float4 main(float4 position : SV_POSITION) : SV_TARGET
+{
+ // Enforce the measurement ROI in PS too; never rely on viewport/guard-band clipping alone.
+ if(any(position.xy<0.0f)||any(position.xy>=1.0f))discard;
+ float value=calibrationMode.x==0 ? 0.0f : calibrationMode.x==1 ? 1.0f : calibrationMode.x==2 ? 3.552713678800500929355621337890625e-15f : asfloat(calibrationOriginal[0].x);
+ return float4(value.xxx,1);
+}
+#else
 #include "GPUParticles/TransmittanceCommon.hlsli"
 Texture2DArray<float> diagnosticPrefix : register(t0);
 cbuffer TransmittanceDiagnostic : register(b4)
@@ -30,3 +41,4 @@ float4 main(float4 position : SV_POSITION) : SV_TARGET
  }
  return float4(value.xxx, 1);
 }
+#endif

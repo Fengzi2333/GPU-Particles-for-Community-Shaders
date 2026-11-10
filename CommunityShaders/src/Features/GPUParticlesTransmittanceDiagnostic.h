@@ -1,6 +1,7 @@
 #pragma once
 #include "GPUParticlesTransmittanceBindings.h"
 #include "GPUParticlesTransmittanceData.h"
+#include "GPUParticlesTransmittanceCapture.h"
 #include "Utils/D3D.h"
 #include <cstddef>
 #include <stdexcept>
@@ -75,7 +76,7 @@ namespace GPUParticlesTransmittance
 		bool Failed() const { return failed; }
 		/** @brief Draws an already strictly queried current field into the existing main target, restoring all touched state. */
 		bool Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
-			const Field& field, Mode mode, uint32_t cascade, uint32_t layer, float travelDepth, const D3D11_VIEWPORT& viewport)
+			const Field& field, Mode mode, uint32_t cascade, uint32_t layer, float travelDepth, const D3D11_VIEWPORT& viewport, Capture* capture = nullptr)
 		{
 			if (!device || !context || !target || !field || mode == Mode::Off || uint32_t(mode) > uint32_t(Mode::Transmittance) ||
 				!field.configuration.Bytes() || cascade >= 2 || layer >= field.configuration.layers ||
@@ -108,6 +109,7 @@ namespace GPUParticlesTransmittance
 				context->DSSetShader(nullptr, nullptr, 0);
 				context->GSSetShader(nullptr, nullptr, 0);
 				context->PSSetShader(pixel.Get(), nullptr, 0);
+				if (capture) capture->ObserveDiagnostic(context, field, mode, cascade, layer, travelDepth);
 				context->Draw(3, 0);
 				return true;
 			} catch (...) { failed = true; return false; }

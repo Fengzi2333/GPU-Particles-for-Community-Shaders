@@ -1,6 +1,7 @@
 #pragma once
 #include "GPUParticlesTransmittanceBindings.h"
 #include "GPUParticlesTransmittanceData.h"
+#include "GPUParticlesTransmittanceCapture.h"
 #include "Utils/D3D.h"
 #include <cstring>
 #include <stdexcept>
@@ -31,6 +32,7 @@ namespace GPUParticlesTransmittance
 		Light publishedLight;
 		Constants publishedConstants;
 		uint64_t generation = 0;
+		std::array<uint64_t, 4> compiledDXBC{};
 		uint32_t rangeCapacity = 0;
 		bool published = false, compilationAttempted = false, allocationFailed = false;
 		const char* reason = "off";
@@ -49,6 +51,7 @@ namespace GPUParticlesTransmittance
 		void ReleaseTextures(ID3D11DeviceContext* context)
 		{
 			Invalidate();
+			if (scratch || prefix) capture.Invalidate("production textures released/replaced");
 			if (context)
 				Bindings::Detach(context, { scratch.Get(), prefix.Get() });
 			scratchTarget.Reset();
@@ -164,10 +167,10 @@ namespace GPUParticlesTransmittance
 			if (compilationAttempted)
 				return;
 			compilationAttempted = true;
-			vertex.Attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceDeltaVS.hlsl", {}, "vs_5_0")));
-			geometry.Attach(static_cast<ID3D11GeometryShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceDeltaGS.hlsl", {}, "gs_5_0")));
-			pixel.Attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceDeltaPS.hlsl", {}, "ps_5_0")));
-			compute.Attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittancePrefixCS.hlsl", {}, "cs_5_0")));
+			vertex.Attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceDeltaVS.hlsl", {}, "vs_5_0", "main", &compiledDXBC[0])));
+			geometry.Attach(static_cast<ID3D11GeometryShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceDeltaGS.hlsl", {}, "gs_5_0", "main", &compiledDXBC[1])));
+			pixel.Attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceDeltaPS.hlsl", {}, "ps_5_0", "main", &compiledDXBC[2])));
+			compute.Attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittancePrefixCS.hlsl", {}, "cs_5_0", "main", &compiledDXBC[3])));
 			if (vertex)
 				Util::SetResourceName(vertex.Get(), "GPUParticles::TransmittanceDeltaVS");
 			if (geometry)
@@ -179,6 +182,8 @@ namespace GPUParticlesTransmittance
 		}
 
 	public:
+		/** @brief Session-only manual evidence; inactive path submits no diagnostic commands. */
+		Capture capture;
 		/** @brief Revokes publication without retrying a latched resource or shader failure. */
 		void Invalidate()
 		{
@@ -190,6 +195,7 @@ namespace GPUParticlesTransmittance
 		/** @brief Explicit shader-cache recovery; no per-frame retry loop. */
 		void ClearShaders()
 		{
+			capture.Invalidate("explicit shader cache clear");
 			Invalidate();
 			vertex.Reset();
 			geometry.Reset();
@@ -262,6 +268,7 @@ namespace GPUParticlesTransmittance
 				reason = "resource failure latched";
 				return false;
 			}
+			capture.Begin(device, context, input, configuration, ranges, generation, prefixView.Get(), compiledDXBC);
 			try {
 				Bindings saved(context, { scratch.Get(), prefix.Get() });
 				Upload(context, rangeBuffer.Get(), ranges.data(), ranges.size() * sizeof(Range));
@@ -284,6 +291,7 @@ namespace GPUParticlesTransmittance
 				for (uint32_t start = 0; start < ranges.back().end; start += BatchSlots) {
 					if (!current()) {
 						reason = "inputs changed during batches";
+						capture.AbortProduction(input.identity.frame, reason);
 						return false;
 					}
 					const uint32_t count = std::min(BatchSlots, ranges.back().end - start);
@@ -312,8 +320,11 @@ namespace GPUParticlesTransmittance
 					context->PSSetShaderResources(20, 4, &v[5]);
 					auto* sm = sampler.Get();
 					context->PSSetSamplers(1, 1, &sm);
+					capture.BeforeDraw(device, context, input, ranges, rangeView.Get(), frameBuffer.Get(), constants, start / BatchSlots, vertex.Get(), geometry.Get(), pixel.Get());
 					context->DrawInstanced(1, count * configuration.layers * 2, 0, 0);
+					capture.AfterDraw(context, start / BatchSlots);
 					context->OMSetRenderTargets(0, nullptr, nullptr);
+					capture.Delta(context, scratchView.Get(), start / BatchSlots);
 					auto* delta = scratchView.Get();
 					auto* output = prefixOutput.Get();
 					context->CSSetShaderResources(0, 1, &delta);
@@ -323,13 +334,17 @@ namespace GPUParticlesTransmittance
 					context->CSSetShaderResources(0, 1, &empty);
 					Bindings::UnbindOutputs(context);
 				}
+				capture.Finish(context, prefixView.Get());
+				capture.Calibrate(device, context, scratchView.Get());
 				publishedConstants = constants;
 			} catch (...) {
 				reason = "upload/submission failure";
+				capture.AbortProduction(input.identity.frame, reason);
 				return false;
 			}
 			if (!current()) {
 				reason = "inputs changed before publication";
+				capture.AbortProduction(input.identity.frame, reason);
 				return false;
 			}
 			publishedIdentity = input.identity;

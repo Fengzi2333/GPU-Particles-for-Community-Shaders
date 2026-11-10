@@ -141,8 +141,10 @@ namespace Util
 		}
 	};
 
-	ID3D11DeviceChild* CompileShader(const wchar_t* FilePath, const std::vector<std::pair<const char*, const char*>>& Defines, const char* ProgramType, const char* Program)
+	ID3D11DeviceChild* CompileShader(const wchar_t* FilePath, const std::vector<std::pair<const char*, const char*>>& Defines, const char* ProgramType, const char* Program, uint64_t* bytecodeIdentity, std::vector<uint8_t>* bytecode)
 	{
+		if (bytecode) bytecode->clear();
+		if (bytecodeIdentity) *bytecodeIdentity = 0;
 		auto device = globals::d3d::device;
 
 		CustomInclude include;
@@ -215,6 +217,16 @@ namespace Util
 		if (FAILED(D3DCompileFromFile(FilePath, macros.data(), &include, Program, ProgramType, flags, 0, &shaderBlob, &shaderErrors))) {
 			logger::warn("Shader compilation failed:\n\n{}", shaderErrors ? static_cast<char*>(shaderErrors->GetBufferPointer()) : "Unknown error");
 			return nullptr;
+		}
+		if (bytecode) {
+			const auto* bytes = static_cast<const uint8_t*>(shaderBlob->GetBufferPointer());
+			bytecode->assign(bytes, bytes + shaderBlob->GetBufferSize());
+		}
+		if (bytecodeIdentity) {
+			uint64_t hash = 14695981039346656037ull;
+			const auto* bytes = static_cast<const unsigned char*>(shaderBlob->GetBufferPointer());
+			for (size_t i = 0; i < shaderBlob->GetBufferSize(); ++i) { hash ^= bytes[i]; hash *= 1099511628211ull; }
+			*bytecodeIdentity = hash;
 		}
 		if (shaderErrors)
 			logger::debug("Shader logs:\n{}", static_cast<char*>(shaderErrors->GetBufferPointer()));

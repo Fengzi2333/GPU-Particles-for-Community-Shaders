@@ -169,6 +169,19 @@ echo TRANSMITTANCE_DELTA_GS_EXIT=%ERRORLEVEL% >> "%LOG%"
 echo TRANSMITTANCE_DELTA_PS_EXIT=%ERRORLEVEL% >> "%LOG%"
 "%FXC%" /nologo /O3 /T cs_5_0 /E main /D COMPUTESHADER /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_transmittance_prefix_cs.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittancePrefixCS.hlsl" >> "%LOG%" 2>&1
 echo TRANSMITTANCE_PREFIX_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+rem Temporary capture is a define variant, not a new stage/version.
+"%FXC%" /nologo /O3 /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_TRANSMITTANCE_CAPTURE=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_transmittance_capture_cs.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittancePrefixCS.hlsl" >> "%LOG%" 2>&1
+echo TRANSMITTANCE_CAPTURE_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /O3 /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_TRANSMITTANCE_CAPTURE=1 /D GPUPARTICLES_TRANSMITTANCE_CAPTURE_DENSITY=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_capture_density.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittancePrefixCS.hlsl" >> "%LOG%" 2>&1
+echo TRANSMITTANCE_CAPTURE_DENSITY_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /O3 /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_TRANSMITTANCE_CAPTURE=1 /D GPUPARTICLES_TRANSMITTANCE_CAPTURE_PIXEL=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_capture_pixel.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittancePrefixCS.hlsl" >> "%LOG%" 2>&1
+echo TRANSMITTANCE_CAPTURE_PIXEL_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /O3 /T ps_5_0 /E main /D PSHADER /D GPUPARTICLES_TRANSMITTANCE_CALIBRATION=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_capture_calibration.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittanceDiagnosticPS.hlsl" >> "%LOG%" 2>&1
+echo TRANSMITTANCE_CALIBRATION_PS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /O3 /T ps_5_0 /E main /D PSHADER /D GPUPARTICLES_TRANSMITTANCE_REPLAY=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_replay_ps.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittanceDeltaPS.hlsl" >> "%LOG%" 2>&1
+echo TRANSMITTANCE_REPLAY_PS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /O3 /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_TRANSMITTANCE_CAPTURE=1 /D GPUPARTICLES_TRANSMITTANCE_CAPTURE_REPLAY=1 /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_replay_reduction.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittancePrefixCS.hlsl" >> "%LOG%" 2>&1
+echo TRANSMITTANCE_REPLAY_REDUCTION_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
 rem L4 session-only diagnostic PS; reuses the existing VolumeVS.
 "%FXC%" /nologo /O3 /T ps_5_0 /E main /D PSHADER /I "features\GPUParticles\Shaders" /I "build\ALL\aio\Shaders" /Fo "build\ALL\l3a-regression\gp_transmittance_diagnostic_ps.bin" "features\GPUParticles\Shaders\GPUParticles\TransmittanceDiagnosticPS.hlsl" >> "%LOG%" 2>&1

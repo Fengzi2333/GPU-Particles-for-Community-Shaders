@@ -1,3 +1,6 @@
+#ifdef GPUPARTICLES_TRANSMITTANCE_CAPTURE
+#include "GPUParticles/TransmittanceCapture.hlsli"
+#else
 #include "GPUParticles/TransmittanceCommon.hlsli"
 Texture2DArray<float> batchDelta:register(t0);
 RWTexture2DArray<float> globalPrefix:register(u0);
@@ -11,3 +14,4 @@ RWTexture2DArray<float> globalPrefix:register(u0);
   globalPrefix[coord]=globalPrefix[coord]+batchPrefix;
  }
 }
+#endif

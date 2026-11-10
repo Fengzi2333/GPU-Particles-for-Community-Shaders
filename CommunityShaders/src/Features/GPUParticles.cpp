@@ -6431,6 +6431,7 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 
 void GPUParticles::InvalidateTransmittance()
 {
+	transmittance.capture.Invalidate("explicit reload/reset/input invalidation");
 	transmittanceConsumer.Invalidate(globals::d3d::context);
 	transmittance.Invalidate();
 	transmittanceHistory.status = !settings.DirectionalTransmittance && transmittanceMode == GPUParticlesTransmittance::Mode::Off ?
@@ -6565,6 +6566,18 @@ void GPUParticles::DrawTransmittanceSettings()
 	using namespace GPUParticlesTransmittance;
 	if (ImGui::Checkbox(T(TKEY("directional_transmittance"), "Directional transmittance shadows (L4)"), &settings.DirectionalTransmittance)) InvalidateTransmittance();
 	if (!ImGui::TreeNode(T(TKEY("transmittance_heading"), "Experimental L4 production diagnostics"))) return;
+	static_assert(sizeof(Capture::Particle) == sizeof(ParticleData) && offsetof(Capture::Particle, emitter) == offsetof(ParticleData, emitterIndex));
+	static_assert(sizeof(Capture::Material) == sizeof(EmitterRenderData) && offsetof(Capture::Material, parameters) == offsetof(EmitterRenderData, materialParams));
+	if (ImGui::Button(T(TKEY("transmittance_capture_once"), "Sample once (temporary L4 capture)")))
+		transmittance.capture.Request(globals::state ? globals::state->frameCount : 0);
+	ImGui::SameLine();
+	if (ImGui::Button(T(TKEY("transmittance_capture_copy"), "Copy capture report")))
+		ImGui::SetClipboardText(transmittance.capture.Report().c_str());
+	ImGui::TextWrapped(T(TKEY("transmittance_capture_help"), "One request at a time. Sample once, allow a few frames, then copy the report. Pending/NotReady/Timeout/Error are not empty fields. Historical evidence is not current GPU readiness; reload/reset invalidates it. Limits: 8 batches, 64 layers per cascade, 512x512; at most 8 input slots. Density, R32 calibration and paired PS replay have independent completion states and never reclassify the observed production field. Replay supports one active volume without inherited predication; its diagnostic variant is not an instruction trace of the original shader."));
+	const char* captureStates[]{ T(TKEY("capture_idle"), "Idle"), T(TKEY("capture_pending"), "Pending"), T(TKEY("capture_not_ready"), "NotReady"),
+		T(TKEY("capture_timeout"), "Timeout"), T(TKEY("capture_error"), "Error"), T(TKEY("capture_invalidated"), "Invalidated"),
+		T(TKEY("capture_unsupported"), "Unsupported"), T(TKEY("capture_empty"), "CompletedEmpty"), T(TKEY("capture_nonzero"), "CompletedNonzero") };
+	ImGui::Text(T(TKEY("transmittance_capture_status"), "Capture status: %s (L4CAP-20261109d)"), captureStates[uint32_t(transmittance.capture.GetStatus())]);
 	const char* modes[]{ T(TKEY("transmittance_off"), "Off"), T(TKEY("transmittance_delta"), "Delta tau"),
 		T(TKEY("transmittance_prefix"), "Cumulative tau"), T(TKEY("transmittance_t"), "Transmittance T") };
 	int mode = int(transmittanceMode);
@@ -6605,7 +6618,7 @@ void GPUParticles::DrawTransmittanceSettings()
 		static_cast<unsigned long long>(bytes));
 	if (transmittanceDiagnostic.Failed()) ImGui::TextWrapped(T(TKEY("transmittance_diagnostic_failed"), "Diagnostic shader/resource/upload failure latched; clear shader cache or rebuild resources. Production remains independent."));
 	ImGui::TextWrapped(T(TKEY("transmittance_mapping"), "Light-space replacement only. T is grayscale 0..1. Tau views use min(tau,80)/(1+min(tau,80)), not raw tau; Delta is the difference of complete prefixes. Receiver 0 is the light front, 1 the back, also for reversed Z."));
-	ImGui::TextWrapped(T(TKEY("transmittance_boundary"), "CPU facts survive Present (normally age 1), not GPU completion or timing. Scene shadows are sunlight-only; diagnostics are independent. No live particle readback. Profiler zones require a profiling build. Finite depth bins can smear thin fronts and separated media."));
+	ImGui::TextWrapped(T(TKEY("transmittance_boundary"), "CPU facts survive Present (normally age 1), not GPU completion or timing. Scene shadows are sunlight-only; diagnostics are independent. No automatic particle readback; the temporary one-shot requires a manual request. Profiler zones require a profiling build. Finite depth bins can smear thin fronts and separated media."));
 	ImGui::TreePop();
 }
 
@@ -6621,7 +6634,7 @@ void GPUParticles::DrawTransmittanceDiagnostic(ID3D11RenderTargetView* target)
 	const auto& captured = drawGate.Viewport();
 	const D3D11_VIEWPORT viewport{ captured.x, captured.y, captured.width, captured.height, captured.minDepth, captured.maxDepth };
 	transmittanceDiagnostic.Draw(globals::d3d::device, globals::d3d::context, target, field, transmittanceMode,
-		uint32_t(transmittanceCascade), uint32_t(transmittanceLayer), transmittanceTravelDepth, viewport);
+		uint32_t(transmittanceCascade), uint32_t(transmittanceLayer), transmittanceTravelDepth, viewport, &transmittance.capture);
 }
 
 void GPUParticles::EarlyPrepass()
@@ -6634,6 +6647,7 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 	auto* state = globals::state;
 	if (!state)
 		return;
+	transmittance.capture.Poll(globals::d3d::context, state->frameCount);
 	if (!frameLifecycle.TryBegin(state->frameCount, a_phase))
 		return;
 	// Consume the GUI pulse once even if the late display entry rejects this frame.
