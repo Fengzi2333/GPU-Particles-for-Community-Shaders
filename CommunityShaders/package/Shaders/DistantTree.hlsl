@@ -210,7 +210,7 @@ PS_OUTPUT main(PS_INPUT input)
 
 	float llDirLightMult = (SharedData::linearLightingSettings.enableLinearLighting && !SharedData::linearLightingSettings.isDirLightLinear) ? SharedData::linearLightingSettings.dirLightMult : 1.0f;
 	float3 diffuseColor = Color::DirectionalLight(SharedData::DirLightColor.xyz / max(llDirLightMult, 1e-5), SharedData::linearLightingSettings.isDirLightLinear) * dirShadow * 0.5 * llDirLightMult * Color::VanillaNormalization();
-	diffuseColor *= GPUParticlesTransmittanceAtWorldPosition(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);
+	diffuseColor *= ShadowSampling::GetVolumeTransmittance(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);
 
 #			if defined(EXP_HEIGHT_FOG)
 	if (SharedData::exponentialHeightFogSettings.enabled) {
@@ -251,7 +251,7 @@ PS_OUTPUT main(PS_INPUT input)
 
 	float llDirLightMult = (SharedData::linearLightingSettings.enableLinearLighting && !SharedData::linearLightingSettings.isDirLightLinear) ? SharedData::linearLightingSettings.dirLightMult : 1.0f;
 	float3 diffuseColor = Color::DirectionalLight(SharedData::DirLightColor.xyz / max(llDirLightMult, 1e-5), SharedData::linearLightingSettings.isDirLightLinear) * dirShadow * 0.5 * llDirLightMult * Color::VanillaNormalization();
-	diffuseColor *= GPUParticlesTransmittanceAtWorldPosition(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);
+	diffuseColor *= ShadowSampling::GetVolumeTransmittance(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);
 
 #			if defined(EXP_HEIGHT_FOG)
 	if (SharedData::exponentialHeightFogSettings.enabled) {

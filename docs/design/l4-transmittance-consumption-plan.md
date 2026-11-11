@@ -20,7 +20,7 @@
 - C++场景绑定与HLSL保留槽固定t126/b13，现有源码未发现占用；实施前再扫描所有适用stage及动态绑定。消费覆盖VS/PS/CS实际需要的stage；自定义pass必须RAII恢复。
 - 绝对世界坐标进入生产矩阵。CS材质相机相对坐标必须加该pass实际CameraPosAdjust一次；不能用主相机覆盖反射/其他视图偏移。
 - 只乘方向直射分量一次，包含该材质实际太阳漫反射、镜面/透射；不乘最终framebuffer，不乘环境/IBL/发光/局部光。不改原生阴影/VSM深度。
-- 级联重叠混合T而非先平均tau；实际覆盖外返回中性，禁止把越界坐标clamp到边缘形成拖尾。32层重建误差约.19893/.0872309仍单列，不宣称任意接收点精确前方T=1或完整体积自阴影。
+- 单级联采用 texel-center 对齐的四邻点光学厚度双线性重建，再一次 exp；详见[生产重建约定](l4-transmittance-production-plan.md#22-分层与查询)。跨级联仍混合 T，不混 tau。近、远级联各自用固定 4 XY texel／1 depth bin 的 smoothstep 边带：`farFade = lerp(1, farT, farWeight)`，near 有效时输出 `lerp(farFade, nearT, nearWeight)`，否则输出 farFade；无效场按中性处理。因此非嵌套的 near-only、far-only 及最外覆盖退出也连续退场；满权重端点直接返回原 T，避免 `lerp(1, tinyT, 1)` 的浮点抵消，内部值不变。实际覆盖外返回中性，禁止把越界 receiver clamp 到边缘形成拖尾；域内邻点索引的 clamp 不等于扩域。边带会减弱阴影，不补回域外投影，不提高 32 层的物理精度；层内近似误差仍单列，不宣称任意接收点精确前方 T=1 或完整体积自阴影。
 - 范围含Lighting各适用分支、草/树/LOD、Effect、水和引擎Particle等实际太阳路径；天空/纯自发光/环境复合等没有独立太阳直射分量的路径应有证据列为不适用，不能静默漏掉适用路径。GPUParticles Sprite/Volume保持既有粒子中心受光粒度。
 - 不做F3、局部灯光投影、流体/碰撞、跨Sprite/Volume互排或精细体积自阴影；不改默认emitter/资源预算/OpticalDepth默认值。
 - 用户字符串T/TKEY；资源Util::SetResourceName；目标feature版本1-18-0，CMake VERSION不改；CRLF/LF保持。
@@ -98,6 +98,24 @@
 - EHF解析雾只对原排除距离之后的有效解析段计算16段太阳损失率。段权重使用原高度指数积分对应的Q(u_j)−Q(u_{j+1})，查询段中点T，仅缩放directionalInscattering，不改opacity、环境/动态cubemap、局部光或emissive。F接近0走Taylor/稳定极限；零长度/零权重/新计算非有限回退原太阳项。原volumetricEndDistance排除不变，避免和froxel段重复。
 - EHF froxel源项乘T，不给已积分最终颜色再乘T。用户于2026-11-06明确选择**保留原时间降噪，接受动态阴影可能拖尾**：正常连续有效帧沿用原historyWeight/采样设置；开启/关闭L4、重载/重建、场失效及不连续帧时撤销相关雾历史，恢复后第一帧重新建立。只保存纯CPU历史资格键，不缓存旧Field/COM，不新建历史纹理。不可把每帧变化的frame/material/light提交计数当重置键，否则等于暗中持续关闭降噪；使用稳定资源/核心/资产身份与实际授权状态。此前持续停历史草案已被此用户决定取代。当前透射查询仍严格同帧；颜色历史响应滞后是明确接受的时间滤波边界，不能宣称性能不变。
 - Sky背景太阳盘与云边缘艺术项明确不作为有限场景接收点；DeferredComposite/SSS不重复衰减。
+
+## CS 公共阴影入口收敛（行为不变重构）
+
+用户已确认优先复用 CS 的方向。本轮只收敛消费接口，不改变体积场生产、投影覆盖、重建或视觉质量契约；不将 API 迁移作为截图硬边修复。
+
+**公共接口：**现有 `Common/ShadowSampling.hlsli` 提供 `ShadowSampling::GetVolumeTransmittance(float3 positionAbsoluteWS)`、`GetWorldShadowWithVolume(float3 positionWS, float3 offset)` 和 `GetLightingShadowWithVolume(float3 positionWS, float3 positionAbsoluteWS, out float detailedShadow)`；两个 `positionWS` 参数沿用 CS 相机相对坐标，`positionAbsoluteWS` 为原始绝对位置。
+
+**接口边界：**上述 T-only 查询及 World/Lighting 组合均为显式 opt-in；已有 `GetWorldShadow`、`GetLightingShadow` 继续 native-only。T-only 适配必须使用绝对世界位置，底层仍复用现有 `GPUParticlesTransmittanceAtWorldPosition`，不复制任何 τ 查询数学。World 组合保留相对位置与本 pass 的 offset；Lighting 组合须同时保留 native 的相对位置和原始绝对位置，不能为粒子中心先减后加相机偏移后再作为 T 的输入。`detailedShadow` 与 3D 路径 `surfaceShadow` 保持 native-only。
+
+**最小实施步骤：**
+
+1. 冻结八个待迁移 shader/include，以及 L4 两公共查询、生产/发布/绑定、producer shader 和散射路径的 SHA。先用真实 WARP 表面夹具记录当前行为，并以可编译负对照验证测试能拒绝错误偏移、漏 T、双乘 T、环境污染、错误原生门控和水面采样点。
+2. 新增公共薄适配，先写针对真实资源和字面期望的接口测试（T=1/.5/.25、无效场、native On/Off、相机大偏移、极小 T）；确认旧版缺失接口或故障行为的 RED，再实现。禁止仅用函数名/源码字符串断言通过。
+3. 迁移 Lighting、三路 Grass、两路 DistantTree、Effect、Water、引擎 Particle 和 GPU 粒子共享方向受光。相邻的 native×T 才使用组合函数；存在条件或运算隔离的分支使用公共 T-only 适配，避免移动原乘法位置、激活原先关闭的 native 路径。`Get3DFilteredShadow` 保留两个 bool、逐采样点位置和 native-only 输出。
+4. Effects11、EHF、引擎体积光继续使用当前轻量 T-only 查询、专用积分及 native 的平方/开平方处理，不为了统一命名修改其权重、IBL或时间降噪。C++、t126/b13、32 MiB 场/128 MiB atlas、GS→PS float4、版本和 stage 集合均不变。
+5. 在新私有证据目录执行 baseline/candidate 数值对照、接口字面期望、实际编译 mutation 拒绝和全部根 shader 编译。producer/完整场及受保护源码保持；消费数值沿用现有容差，不声称消费 DXBC 必须逐位相同。不得新增 Query/X4714 等诊断；既有诊断单独披露。独立复审后精确复制八个改动 shader 并核对 AIO 与 ZIP；标准门禁受阻时明确报告，不能把替代流程写成标准 build/prepare 成功。
+
+**验收：**L4 Off 保留 native 行为；L4 On 仅在太阳项乘一次 T，T=.5 不变成 .25 或 sqrt(.5)；VSM feature Off 不得禁用 L4；环境/IBL/局部光不变；Water/Effect native 门控、输出与原样本位置不变；失效场中性且不恢复旧发布；旧 τ 数学、预算与粒子中心受光不变。实机/性能仍交用户执行，纯接口重构不要求用户单独进行一轮长重编。
 
 ## 用户实机验收草案（正式包交付后执行）
 

@@ -106,6 +106,18 @@ tools\cs-fetch-submodules.bat rem 按固定 commit 钉住拉取 extern/Streamlin
 
 **feature 版本**：`[Info]` 里 `Version` 走语义化版本；`Alpha=True` / `Beta=True` / `Unreleased=True` 三旗标。`CommunityShaders\CMakeLists.txt` 与 `CommunityShaders\tools\feature_version_audit.py` 的旗标正则**必须保持同步**（两边都是行锚定）。
 
+### 4.1 优先复用 Community Shaders（项目长期原则）
+
+- **先查 CS，后写自研实现**：新增或修改图形能力前，核对当前 fork 的 feature、公共 shader/include、资源绑定、帧生命周期和 `Utils`；已满足需求的能力直接复用，需要扩展时优先在现有公共入口增加窄适配，不并行复制一套投影、光照、过滤或状态管理系统。
+- **复用以语义和契约兼容为前提**：明确区分“上游已有”“本 fork 扩展”“需要适配”“不能替代”，不能因名称相近就直接套用。必须保留坐标空间、开关门控、资源身份、失效中性值及各 pass 的采样/积分语义。
+- **自研仅补缺口**：无法复用时写明缺失能力及最小扩展边界；跨消费者的共同逻辑集中在 CS 公共接口，feature 只拥有自身特有数据和生产算法，不在每个材质重复实现。
+- **L4 的不可替代部分**：保留真实密度的体积消光、按接收深度重建的 τ 前缀和 `T = exp(-τ)`。CS 的不透明深度/VSM moments、天气云 cubemap 不等价于局部三维介质，禁止为了接入方便降级成不透明代理或把 τ/T 塞进深度矩。
+- **L4 的消费接入原则**：复用现有太阳矩阵来源与 CS 阴影/受光链路；新增显式 opt-in 的公共组合入口，旧入口默认 native-only。太阳直射只乘一次 T，环境/IBL/发光/局部光不受影响；保留水面与体积路径分离、散射专用权重及 EHF 已接受的时间降噪，不把 T 隐式加入 `GetWorldShadow()`。
+- **重构不偷换质量目标**：接口收敛不等于硬边修复或真实软阴影，不借重构擅自改投影覆盖、分辨率、质量参数或预算。新增过滤须独立验证介质语义、边界和成本；移植 CS 的过滤骨架不等于其深度算法可直接复用。
+- **验收依据**：以实际 shader 数值、生产/消费回归、故障负对照和资源/字节码保护检查证明兼容；不以源码字符串或“调用了 CS 函数”代替行为验证。必要的实机与 GPU 性能由用户执行，不提前声称通过。
+
+具体 L4 契约见[透射场生产设计](docs/design/l4-transmittance-production-plan.md)与[消费接入设计](docs/design/l4-transmittance-consumption-plan.md)；CS 能力事实见[能力对照](docs/reference/CS-feature-map.md)。
+
 ## 5. 架构：GPUParticles 本体
 
 代码：`src/Features/GPUParticles.{h,cpp}`（C++ 侧约 90KB + 240KB）

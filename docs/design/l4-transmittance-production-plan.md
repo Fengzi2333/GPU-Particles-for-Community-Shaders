@@ -100,7 +100,9 @@ float tau = min(limitScaled, previous + fraction * max(0, current - previous)) *
 float transmittance = exp(-tau);
 ```
 
-previous≥limitScaled 可直接返回 exp(-80)。数值下限约 1.8e-35；不是配置 OpticalDepth 上限或质量档。正常输入出现沿层下降须判回归失败，不能依靠 max 防御掩盖。Δτ 诊断从相邻完整前缀之差重建，不能把只剩最后一批的 scratch 当作总 Δτ；已不透明区域的微小 Δτ 低位可能丢失，须如实标记。
+上述代码说明单个 XY texel 的层内重建；公共查询实际使用 `uv * dimensions - 0.5` 对齐 texel center，对四邻点重建的未截断光学厚度做双线性加权，最后只取一次 exp，不平均 T。仅合法 receiver 域内的邻点索引可 clamp；先校验所有正权重 tap 的有限非负前缀，零权重 tap 不参与。累加时先乘 XY 权重和层内 fraction，正贡献达到最终 limitScaled 即返回 exp(-80)，不得先截断各 tap（极大 τ × 微小权重也必须保留正确贡献）。
+
+数值下限约 1.8e-35；不是配置 OpticalDepth 上限或质量档。正常输入出现沿层下降须判回归失败，不能依靠 max 防御掩盖。Δτ 诊断从相邻完整前缀之差重建，不能把只剩最后一批的 scratch 当作总 Δτ；已不透明区域的微小 Δτ 低位可能丢失，须如实标记。
 
 查询约定：T=exp(-τ_before)。区间起点之前的累计值来自前一层，当前层只按接收深度的局部比例计入，不把整层 Δτ 一次性加到层前半段。s=0 为 1，s=1 为全部积分。XY/Z 越界、无有效级联/新鲜发布返回 1，不 clamp 到边缘。过滤方式在本原型固定为先获得明确的光学厚度值再取 exp；不混称“平均透射率”。
 

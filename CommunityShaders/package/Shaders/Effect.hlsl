@@ -592,7 +592,7 @@ float3 GetLightingShadow(float3 color, float3 worldPosition, float2 screenPositi
 		for (uint i = 0; i < sampleCount; i++) {
 			float t = (float(i) + noise) * rcpSampleCount;
 			float3 samplePositionWS = lerp(startPosition, endPosition, t);
-			shadow += ShadowSampling::GetWorldShadow(samplePositionWS, FrameBuffer::CameraPosAdjust.xyz) * GPUParticlesTransmittanceAtWorldPosition(samplePositionWS + FrameBuffer::CameraPosAdjust.xyz);
+			shadow += ShadowSampling::GetWorldShadowWithVolume(samplePositionWS, FrameBuffer::CameraPosAdjust.xyz);
 		}
 		shadow *= rcpSampleCount;
 	}

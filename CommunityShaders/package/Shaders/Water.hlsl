@@ -962,7 +962,7 @@ float3 GetSunColor(float3 normal, float3 viewDirection, float3 worldPosition)
 		sunColor *= ExponentialHeightFog::GetSunlightFogAttenuation(worldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz);
 	}
 #				endif
-	return reflectionMul * sunColor * GPUParticlesTransmittanceAtWorldPosition(worldPosition + FrameBuffer::CameraPosAdjust.xyz);
+	return reflectionMul * sunColor * ShadowSampling::GetVolumeTransmittance(worldPosition + FrameBuffer::CameraPosAdjust.xyz);
 #			endif
 }
 #		endif

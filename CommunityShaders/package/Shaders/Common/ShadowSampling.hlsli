@@ -66,6 +66,18 @@ namespace ShadowSampling
 		return worldShadow;
 	}
 
+	/** Query volume transmittance at an absolute world-space receiver; invalid fields are neutral. */
+	float GetVolumeTransmittance(float3 positionAbsoluteWS)
+	{
+		return GPUParticlesTransmittanceAtWorldPosition(positionAbsoluteWS);
+	}
+
+	/** Explicitly compose native world shadow and volume T using this pass's relative position and offset. */
+	float GetWorldShadowWithVolume(float3 positionWS, float3 offset)
+	{
+		return GetWorldShadow(positionWS, offset) * GetVolumeTransmittance(positionWS + offset);
+	}
+
 	// L4 is opt-in: other volumetric callers retain their original native-only sampling.
 	// Effect's L4-only path must not enable previously gated terrain/cloud shadows.
 	float Get3DFilteredShadow(float3 positionWS, float3 viewDirection, float2 screenPosition, out float surfaceShadow, bool consumeTransmittance = false, bool sampleNativeWorldShadow = true)
@@ -101,7 +113,7 @@ namespace ShadowSampling
 			// Keep the legacy native out value: the water sun samples L4 at its own surface.
 			surfaceShadow = worldShadowSample;
 			if (consumeTransmittance)
-				worldShadowSample *= GPUParticlesTransmittanceAtWorldPosition(sampledPositionWS + FrameBuffer::CameraPosAdjust.xyz);
+				worldShadowSample *= GetVolumeTransmittance(sampledPositionWS + FrameBuffer::CameraPosAdjust.xyz);
 			worldShadow += worldShadowSample;
 		}
 
@@ -138,6 +150,12 @@ namespace ShadowSampling
 		detailedShadow = 1.0;
 		return 1.0;
 #endif
+	}
+
+	/** Compose native relative-space lighting shadow with T at the original absolute receiver; detailedShadow stays native-only. */
+	float GetLightingShadowWithVolume(float3 positionWS, float3 positionAbsoluteWS, out float detailedShadow)
+	{
+		return GetLightingShadow(positionWS, detailedShadow) * GetVolumeTransmittance(positionAbsoluteWS);
 	}
 
 	float3 GetRawAmbientLighting()

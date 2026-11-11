@@ -338,8 +338,7 @@ if (SharedData::enbSettings.EnableRain) {
 	positionWS.xyz = positionWS.xyz / positionWS.w;
 
 	float unusedDetailedShadow;
-	float3 dirLightColor = SharedData::DirLightColor.xyz * ShadowSampling::GetLightingShadow(positionWS.xyz, unusedDetailedShadow);
-	dirLightColor *= GPUParticlesTransmittanceAtWorldPosition(positionWS.xyz + FrameBuffer::CameraPosAdjust.xyz);
+	float3 dirLightColor = SharedData::DirLightColor.xyz * ShadowSampling::GetLightingShadowWithVolume(positionWS.xyz, positionWS.xyz + FrameBuffer::CameraPosAdjust.xyz, unusedDetailedShadow);
 	float3 ambientColor = max(0, SharedData::GetAmbient(float3(0, 0, 1)));
 #	if defined(IBL)
 	if (SharedData::iblSettings.EnableIBL) {

@@ -25,6 +25,12 @@ bool GPUParticlesTransmittanceProject(float3 positionAbsoluteWS, uint cascade, o
  uvDepth = clip.xyz / clip.w;
  return all(isfinite(uvDepth)) && all(uvDepth >= 0) && all(uvDepth <= 1);
 }
+// Fixed 4 XY texels / 1 depth bin: finite coverage fades toward neutral, including isolated cascades.
+float GPUParticlesTransmittanceEdgeWeight(float3 uvDepth)
+{
+ float3 edge = min(uvDepth, 1 - uvDepth) * float3(GPUParticlesTransmittanceConfiguration.xy / 4.0f, GPUParticlesTransmittanceConfiguration.z);
+ return smoothstep(0, 1, min(edge.x, min(edge.y, edge.z)));
+}
 float GPUParticlesTransmittanceAtWorldPosition(float3 positionAbsoluteWS)
 {
  if(!GPUParticlesTransmittanceIsEnabled() || !all(isfinite(positionAbsoluteWS))) return 1;
@@ -33,12 +39,14 @@ float GPUParticlesTransmittanceAtWorldPosition(float3 positionAbsoluteWS)
  bool farValid = GPUParticlesTransmittanceProject(positionAbsoluteWS, 1, farUV);
  if(!nearValid && !farValid) return 1;
  float farT = farValid ? GPUParticlesTransmittanceQuery(GPUParticlesTransmittancePrefix, GPUParticlesTransmittanceConfiguration, GPUParticlesTransmittanceSourceDepth, farUV, 1) : 1;
- if(!nearValid) return farT;
+ float farWeight = farValid ? GPUParticlesTransmittanceEdgeWeight(farUV) : 0;
+ // lerp(1, tinyT, 1) can cancel tinyT to zero; preserve full-weight endpoints explicitly.
+ float farFade = farWeight >= 1 ? farT : lerp(1, farT, farWeight);
+ if(!nearValid) return farFade;
  float nearT = GPUParticlesTransmittanceQuery(GPUParticlesTransmittancePrefix, GPUParticlesTransmittanceConfiguration, GPUParticlesTransmittanceSourceDepth, nearUV, 0);
- if(!farValid) return nearT;
- // Fixed 4 XY texels / 1 depth bin; interpolate T, never optical depth.
- float3 edge = min(nearUV, 1 - nearUV) * float3(GPUParticlesTransmittanceConfiguration.xy / 4.0f, GPUParticlesTransmittanceConfiguration.z);
- float weight = smoothstep(0, 1, min(edge.x, min(edge.y, edge.z)));
- return lerp(farT, nearT, weight);
+ float nearWeight = GPUParticlesTransmittanceEdgeWeight(nearUV);
+ if(nearWeight >= 1) return nearT;
+ // Across cascades interpolate T, never optical depth; full-weight interiors retain the original T.
+ return lerp(farFade, nearT, nearWeight);
 }
 #endif

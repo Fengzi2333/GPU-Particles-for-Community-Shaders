@@ -15,19 +15,41 @@ float GPUParticlesTransmittanceQuery(Texture2DArray<float> prefix, uint4 configu
  uint width, height, slices;
  prefix.GetDimensions(width, height, slices);
  if(width != configuration.x || height != configuration.y || slices != configuration.z * 2) return 1;
- uint2 pixel = min(uint2(uvDepth.xy * configuration.xy), configuration.xy - 1);
+ // Center-aligned bilinear optical depth; clamp taps only after receiver-domain validation.
+ float2 texel = uvDepth.xy * configuration.xy - 0.5f;
+ int2 base = int2(floor(texel));
+ float2 blend = frac(texel);
+ float4 weights = float4((1 - blend.x) * (1 - blend.y), blend.x * (1 - blend.y),
+                         (1 - blend.x) * blend.y, blend.x * blend.y);
  float s = sourceDepth[cascade] == 0 ? uvDepth.z : 1 - uvDepth.z;
  float layerDepth = s * configuration.z;
  uint layer = min(uint(layerDepth), configuration.z - 1);
  float fraction = layerDepth - layer;
  uint slice = cascade * configuration.z + layer;
- float previous = layer == 0 ? 0 : prefix.Load(int4(pixel, slice - 1, 0));
- float current = prefix.Load(int4(pixel, slice, 0));
- if(!isfinite(previous) || !isfinite(current) || previous < 0 || current < 0) return 1;
+ float4 previous = 0, current = 0;
+ // Validate every contributing tap before any saturation early-out. Zero-weight taps do not participate.
+ [unroll] for(uint tap = 0; tap < 4; ++tap) {
+  previous[tap] = current[tap] = 0;
+  if(weights[tap] > 0) {
+   int2 pixel = clamp(base + int2(tap & 1, tap >> 1), int2(0, 0), int2(configuration.xy) - 1);
+   previous[tap] = layer == 0 ? 0 : prefix.Load(int4(pixel, slice - 1, 0));
+   current[tap] = prefix.Load(int4(pixel, slice, 0));
+   if(!isfinite(previous[tap]) || !isfinite(current[tap]) || previous[tap] < 0 || current[tap] < 0) return 1;
+  }
+ }
  const float limitScaled = 80.0f * GPUParticlesTransmittanceTauScale;
- if(previous >= limitScaled) return exp(-80.0f);
- float scaled = previous + fraction * max(0, current - previous);
- if(scaled >= limitScaled) return exp(-80.0f);
+ float scaled = 0;
+ [unroll] for(uint accumulationTap = 0; accumulationTap < 4; ++accumulationTap) {
+  if(weights[accumulationTap] > 0) {
+   // Keep the original per-layer reconstruction. Weight before capping, including huge finite tau.
+   float contribution = weights[accumulationTap] * previous[accumulationTap];
+   if(contribution >= limitScaled - scaled) return exp(-80.0f);
+   scaled += contribution;
+   contribution = (weights[accumulationTap] * fraction) * max(0, current[accumulationTap] - previous[accumulationTap]);
+   if(contribution >= limitScaled - scaled) return exp(-80.0f);
+   scaled += contribution;
+  }
+ }
  return saturate(exp(-scaled * 281474976710656.0f));
 }
 #endif
