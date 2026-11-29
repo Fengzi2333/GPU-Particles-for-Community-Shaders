@@ -1,7 +1,37 @@
+param([string]$BuildDirectory = '', [switch]$CompileOnly)
 $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cs = (Resolve-Path (Join-Path $dir '..\..\CommunityShaders')).Path
-$build = Join-Path $cs 'build\ALL\emitter-reload-tests'
+# Validate before any output creation, without following a reparse ancestor.
+function ResolveFixtureBuildDirectory([string]$SourceRoot, [string]$Requested, [string]$DefaultName) {
+    $workspace = [IO.Path]::GetFullPath((Split-Path -Parent $SourceRoot)).TrimEnd([char[]]'\/')
+    $root = [IO.Path]::GetFullPath((Join-Path $SourceRoot 'build\ALL')).TrimEnd([char[]]'\/')
+    $candidate = if ($Requested) { $Requested } else { Join-Path $root $DefaultName }
+    if (![IO.Path]::IsPathRooted($candidate)) { $candidate = Join-Path (Get-Location).Path $candidate }
+    $candidate = [IO.Path]::GetFullPath($candidate).TrimEnd([char[]]'\/')
+    if (!$candidate.StartsWith($root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Fixture BuildDirectory must be a child of CommunityShaders/build/ALL'
+    }
+    $parts = $candidate.Substring($workspace.Length + 1).Split([char[]]'\/', [StringSplitOptions]::RemoveEmptyEntries)
+    # Reject Win32 aliases/streams rather than validating one spelling then writing another.
+    foreach ($part in $parts) {
+        if ($part -match '[:*?\[\]]|[. ]$') { throw 'Fixture BuildDirectory contains an ambiguous path component' }
+    }
+    $cursor = $workspace
+    $ancestors = @($cursor)
+    foreach ($part in $parts) { $cursor = Join-Path $cursor $part; $ancestors += $cursor }
+    foreach ($ancestor in $ancestors) {
+        try { $entry = Get-Item -LiteralPath $ancestor -Force -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { break }
+        if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Fixture BuildDirectory has a reparse ancestor; refusing to follow its target'
+        }
+        if (!$entry.PSIsContainer) { throw 'Fixture BuildDirectory has a non-directory ancestor' }
+    }
+    return $candidate
+}
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (ResolveFixtureBuildDirectory $cs $BuildDirectory 'emitter-reload-tests')
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $text = [IO.File]::ReadAllText("$cs\src\Features\GPUParticles.cpp")
 function Slice([string]$Start, [string]$End, [int]$Offset = 0) {
@@ -16,7 +46,9 @@ $load += Slice 'const uint32_t capacity = GetParticleCapacity();' 'logger::info(
 # Execute the real post-load binding and asset-resolution callsites; only their
 # engine/I/O implementations are stubbed, not their presence or ordering here.
 $load += Slice '// Re-resolve the panel''s node attachments against the definitions that were just built.' 'std::string GPUParticles::NormalizeAssetPath('
-$draw = Slice 'if (!loaded || !settings.Enabled)' 'if (emitters.empty() || !particleBuffer' ($text.IndexOf('bool GPUParticles::PrepareParticleUpdate()'))
+# Task2 moved the main-buffer gate below Ribbon preparation. Preserve the entire
+# existing resource-rebuild prefix plus its new optional preparation callsite.
+$draw = Slice 'if (!loaded || !settings.Enabled)' 'if (emitters.empty() || !emitterCB' ($text.IndexOf('bool GPUParticles::PrepareParticleUpdate()'))
 $draw = $draw.Replace('return false;', 'return;')
 # Resource-preparation unit only; full Early/Ensure/DrawForPostProcess is executed by particle_frame_lifecycle_probe.
 $draw = "void GPUParticles::PrepareUpdateResources() {`n$draw`n++continued;`n}`n"
@@ -45,6 +77,12 @@ Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
 Push-Location $build
 try {
+    if ($CompileOnly) {
+        & cl.exe /nologo /EHsc /std:c++20 /W4 /WX /I "$build" "$dir\emitter_reload_probe.cpp" /Fe:emitter-reload.exe /link d3d11.lib d3dcompiler.lib
+        if ($LASTEXITCODE -ne 0) { throw 'Emitter reload syntax fixture compilation failed (not behavior RED)' }
+        Write-Output 'EMITTER_RELOAD_COMPILE_ONLY=PASS (no behavior executed)'
+        exit 0
+    }
     # Persistent negative control removes only the new Draw admission term in a
     # generated fixture. Never rewrite or roll back production sources.
     $negative = $fixture.Replace('particlePoolRebuildPending || ', '')

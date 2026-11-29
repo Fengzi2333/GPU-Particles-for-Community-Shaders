@@ -26,15 +26,7 @@ namespace LightLimitFix
 
 		z = max(z, SharedData::CameraData.y);
 
-		uint clusterZ = log(z / SharedData::CameraData.y) * clusterSize.z / log(SharedData::CameraData.x / SharedData::CameraData.y);
-		uint3 cluster = uint3(uint2(uv * clusterSize.xy), clusterZ);
-
-		// Bounds validation to prevent out-of-range cluster indices
-		if (any(cluster >= clusterSize))
-			return false;
-
-		clusterIndex = cluster.x + (clusterSize.x * cluster.y) + (clusterSize.x * clusterSize.y * cluster.z);
-		return true;
+		return TryGetLogarithmicClusterIndex(uv, z, SharedData::CameraData.y, SharedData::CameraData.x, clusterSize, clusterIndex);
 	}
 
 	bool IsLightIgnored(Light light)

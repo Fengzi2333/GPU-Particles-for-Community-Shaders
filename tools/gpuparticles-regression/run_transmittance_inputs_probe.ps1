@@ -2,7 +2,8 @@ param([switch]$ExpectRed)
 $ErrorActionPreference='Stop'
 $dir=Split-Path -Parent $MyInvocation.MyCommand.Path
 $cs=(Resolve-Path "$dir\..\..\CommunityShaders").Path
-$build="$cs\build\ALL\l4-input-tests"
+. "$dir\legacy_regression_paths.ps1"
+$build=Resolve-LegacyRegressionBuildDirectory "$cs\build\ALL\l4-input-tests"
 New-Item -ItemType Directory -Force $build | Out-Null
 if($ExpectRed){
  $encoding=New-Object Text.UTF8Encoding($false)
@@ -57,7 +58,9 @@ int main(){try{Ptr<ID3D11Device> device;Ptr<ID3D11DeviceContext> context;HR(D3D1
 # Reuse the existing production lifecycle extraction and all its assertions, not a model scheduler.
 $runner=[IO.File]::ReadAllText("$dir\run_particle_frame_lifecycle_probe.ps1")
 $runner=$runner.Replace("$"+'dir = Split-Path -Parent $MyInvocation.MyCommand.Path',"$"+"dir = '$dir'")
-$runner=$runner.Replace("'build\ALL\particle-frame-tests'","'build\ALL\l4-input-tests'")
+$buildAnchor="ResolveFixtureBuildDirectory `$cs `$BuildDirectory 'particle-frame-tests'"
+if (!$runner.Contains($buildAnchor)) { throw 'Lifecycle BuildDirectory contract changed' }
+$runner=$runner.Replace($buildAnchor, "ResolveFixtureBuildDirectory `$cs '$build' 'particle-frame-tests'")
 $runner=$runner.Replace('"$dir\particle_frame_lifecycle_probe.cpp"','"$dir\transmittance_inputs_probe.cpp"')
 # Only the positive executable is needed here; original runner retains all fault controls.
 $a=$runner.IndexOf('    # Persist executable fault-injection controls.')
@@ -77,6 +80,9 @@ $members+=@'
     bool QueryPhysicalInputs(uint32_t,PhysicalInputs&)const;
     bool IsPhysicalInputsCurrent(const PhysicalInputs&)const;
     void UploadEmitterRenderData(const ParticleLighting::Frame&);
+#ifndef TRANSMITTANCE_PRODUCTION_PROBE
+    GPUParticlesTransmittance::Mode transmittanceMode=GPUParticlesTransmittance::Mode::Off;
+#endif
     bool EmitterOccluded(const EmitterDefinition&)const{return true;}
     static constexpr uint32_t kNoTexture=UINT32_MAX;
     std::vector<EmitterRenderData> emitterRenderDataScratch,physicalMaterialScratch;
@@ -90,15 +96,32 @@ $members+=@'
 '@
 [IO.File]::WriteAllText("$build\inputs_members.h",$members,$encoding)
 $fixtureHost=[IO.File]::ReadAllText("$dir\particle_frame_lifecycle_probe.cpp")
-$fixtureHost=$fixtureHost.Replace('struct GPUParticles {',"#include `"inputs_support.h`"`r`nstruct GPUParticles {")
+$fixtureHost=$fixtureHost.Replace('struct GPUParticles : LegacyTransmittanceHost::NativeBoundary {',"#include `"inputs_support.h`"`r`nstruct GPUParticles : LegacyTransmittanceHost::NativeBoundary {")
 $fixtureHost=$fixtureHost.Replace('struct float4 {float x=0,y=0,z=0,w=0;};','struct float4 {float x=0,y=0,z=0,w=0; float4()=default; float4(float a,float b,float c,float d):x(a),y(b),z(c),w(d){} };')
 $fixtureHost=$fixtureHost.Replace('struct float4x4 {float values[16]{};};',"#include <DirectXMath.h>`r`nusing float4x4=DirectX::XMFLOAT4X4;")
-$fixtureHost=$fixtureHost.Replace('T* get()const', 'void copy_from(T* p){if(p)p->AddRef();this->Attach(p);} T* get()const')
-$fixtureHost=$fixtureHost.Replace('template<class...T> void error(T&&...){}','template<class...T> void error(T&&...){} template<class...T> void warn(T&&...){}')
-$fixtureHost=$fixtureHost.Replace('struct {bool Enabled=true;}settings;','struct {bool Enabled=true;float Scale=2;bool UseTextureColor=true;}settings;')
-$fixtureHost=$fixtureHost.Replace('struct EmitterDefinition {',@'
-struct EmitterDefinition {
-        bool volume=false; std::string volumeAsset="Volumes/inputs.vdb";
+# Production headers own winrt::com_ptr; retain the old host's out-parameter
+# syntax with a fixture-local adapter, not a competing definition of that type.
+$pointerAdapter=@'
+#include <winrt/base.h>
+template<class T> struct LegacyTransmittancePtr : winrt::com_ptr<T> {
+    using Base=winrt::com_ptr<T>;
+    using Base::operator=;
+    T* Get() const noexcept { return this->get(); }
+    void Reset() noexcept { Base::operator=(nullptr); }
+    T** operator&() noexcept { Reset(); return this->put(); }
+    template<class U> HRESULT As(U** out) const noexcept {
+        return this->get()->QueryInterface(__uuidof(U), reinterpret_cast<void**>(out));
+    }
+};
+template<class T> using Ptr=LegacyTransmittancePtr<T>;
+'@
+$pointerAnchor='(?m)^namespace winrt \{ template<class T> struct com_ptr[^\r\n]+\r?\n^template<class T> using Ptr=winrt::com_ptr<T>;'
+if($fixtureHost -notmatch $pointerAnchor){throw 'Lifecycle COM adapter anchor missing'}
+$fixtureHost=[regex]::Replace($fixtureHost,$pointerAnchor,$pointerAdapter)
+$fixtureHost=$fixtureHost.Replace('struct {bool Enabled=true;}settings;','struct {bool Enabled=true;float Scale=2;bool UseTextureColor=true;bool DirectionalTransmittance=false,FollowPlayer=false;}settings;')
+$fixtureHost=$fixtureHost.Replace('struct EmitterDefinition : LegacyTransmittanceHost::EmitterBoundary {',@'
+struct EmitterDefinition : LegacyTransmittanceHost::EmitterBoundary {
+        bool volume=false,castShadows=false; std::string volumeAsset="Volumes/inputs.vdb";
         float sizeKeys[4]{1,2,3,4}; float4 colorKeys[4]{{.1f,.2f,.3f,.4f},{.2f,.3f,.4f,.5f},{.3f,.4f,.5f,.6f},{.4f,.5f,.6f,.7f}};
         uint32_t textureIndex=UINT32_MAX;float softness=3,softenNearFade=4,litAmount=.5f;float2 uvScale{2,3};
         GPUParticlesMaterial::Definition material;
@@ -108,12 +131,13 @@ struct EmitterDefinition {
 New-Item -ItemType Directory -Force "$build\Utils" | Out-Null
 [IO.File]::WriteAllText("$build\Utils\D3D.h",@'
 #pragma once
-namespace Util { template<class T>void SetResourceName(T*,const char*){} }
+namespace Util { template<class T,class... Args>void SetResourceName(T*,const char*,Args&&...){} }
 '@,$encoding)
 [IO.File]::WriteAllText("$build\inputs_support.h",@'
 #pragma once
 #include "GPUParticlesMaterial.h"
 #include "GPUParticlesVolumeRenderer.h"
+#include "GPUParticlesTransmittanceData.h"
 namespace eastl {using std::make_unique;}
 struct Texture2D {Ptr<ID3D11ShaderResourceView> srv;};
 namespace ParticleLighting {struct Frame { struct {bool available=false;}directionalShadow;float EffectiveLit(float v)const{return v;}};}
@@ -170,7 +194,7 @@ $negative=@'
         $mutated=$originalFixture;$support=$originalSupport;$density=$originalDensity
         switch($mode){
             'late' {$mutated=$mutated.Replace('emitterRenderDataScratch = physicalMaterialScratch;','BuildEmitterRenderData();');$expected='late supplements only lightParams; physical material bytes identical'}
-            'early' {$mutated=$mutated.Replace("`t`tPreparePhysicalInputs();","`t`t(void)0;");$expected='Early alone must publish density/material inputs without Draw'}
+            'early' {$mutated=$mutated.Replace("`tPreparePhysicalInputs();","`t(void)0;");$expected='Early alone must publish density/material inputs without Draw'}
             'consumer' {$mutated=$mutated.Replace('// Consumer preparation failure cannot revoke','frameLifecycle.Fail(); // injected consumer failure revokes');$expected='consumer upload failure preserves successful core publication'}
             'shadow' {$support=$support.Replace('shadowMatrixSnapshot = {};','/* injected omitted invalidation */');$expected='actual failed Map revokes previous same-frame shadow snapshot'}
             'physical' {$density=$density.Replace('return max(0,density)*','return 2*max(0,density)*');$expected='real owner atlas/material SRVs execute shared affine/density/sigma helper'}

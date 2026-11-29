@@ -4,6 +4,7 @@
 #include "ShaderCache.h"
 #include "State.h"
 #include "Utils/Format.h"
+#include "Utils/ShaderBytecodeCache.h"
 #include <DDSTextureLoader.h>
 #include <DirectXTex.h>
 #include <d3dcompiler.h>
@@ -24,6 +25,68 @@ namespace Util
 		if (renderer)
 			return renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV;
 		return nullptr;
+	}
+
+	namespace
+	{
+		SceneDepthPublicationResult GatherCurrentSceneDepthPublicationResources(SceneDepthPublicationResources& resources)
+		{
+			auto* renderer = globals::game::renderer;
+			if (!renderer)
+				return { SceneDepthPublicationError::MissingResource, E_POINTER, false };
+			auto& terrainBlending = globals::features::terrainBlending;
+			auto& mainDepth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+			auto& postPrepassDepth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
+			resources.device = globals::d3d::device;
+			resources.context = globals::d3d::context;
+			resources.mainDepthTexture = mainDepth.texture;
+			resources.postPrepassDepthTexture = postPrepassDepth.texture;
+			// TB can substitute both public depthSRV fields. Only its original backups identify the native resources.
+			resources.originalMainDepthShaderResourceView = terrainBlending.loaded ? terrainBlending.depthSRVBackup : mainDepth.depthSRV;
+			resources.originalPostPrepassDepthShaderResourceView = terrainBlending.loaded ? terrainBlending.prepassSRVBackup : postPrepassDepth.depthSRV;
+			resources.terrainBlendingActive = terrainBlending.loaded && terrainBlending.settings.Enabled;
+			if (resources.terrainBlendingActive) {
+				if (terrainBlending.blendedDepthTexture) {
+					resources.blendedDepthTexture = terrainBlending.blendedDepthTexture->resource.get();
+					resources.blendedDepthShaderResourceView = terrainBlending.blendedDepthTexture->srv.get();
+					resources.blendedDepthUnorderedAccessView = terrainBlending.blendedDepthTexture->uav.get();
+				}
+				if (terrainBlending.blendedDepthTexture16) {
+					resources.blendedDepthTexture16 = terrainBlending.blendedDepthTexture16->resource.get();
+					resources.blendedDepthShaderResourceView16 = terrainBlending.blendedDepthTexture16->srv.get();
+					resources.blendedDepthUnorderedAccessView16 = terrainBlending.blendedDepthTexture16->uav.get();
+				}
+				resources.finalSceneDepthPublicationShader = terrainBlending.finalSceneDepthPublicationShader.get();
+			} else if (postPrepassDepth.depthSRV != resources.originalPostPrepassDepthShaderResourceView) {
+				// Do not silently publish to a resource which the unchanged scene entry point will not select.
+				return { SceneDepthPublicationError::ResourceViewMismatch, E_INVALIDARG, false };
+			}
+			return {};
+		}
+	}
+
+	SceneDepthPublicationResult PrepareCurrentSceneDepthPublication(SceneDepthPublication& publication)
+	{
+		publication.Invalidate();
+		SceneDepthPublicationResources resources;
+		auto result = GatherCurrentSceneDepthPublicationResources(resources);
+		if (!result) return result;
+		result = SceneDepthPublication::ValidateResources(resources, false);
+		if (!result) return result;
+		if (resources.terrainBlendingActive)
+			resources.finalSceneDepthPublicationShader = globals::features::terrainBlending.GetFinalSceneDepthPublicationShader();
+		return publication.Prepare(resources);
+	}
+
+	SceneDepthPublicationResult PublishCurrentSceneDepthPublication(SceneDepthPublication& publication)
+	{
+		SceneDepthPublicationResources resources;
+		auto result = GatherCurrentSceneDepthPublicationResources(resources);
+		if (!result) {
+			publication.Invalidate();
+			return result;
+		}
+		return publication.Publish(resources);
 	}
 
 	ID3D11ShaderResourceView* GetSRVFromRTV(const ID3D11RenderTargetView* a_rtv)
@@ -206,18 +269,19 @@ namespace Util
 		if (globals::shaderCache->IsDiskCache())
 			flags |= D3DCOMPILE_SKIP_VALIDATION;
 
-		ID3DBlob* shaderBlob;
-		ID3DBlob* shaderErrors;
-
 		if (!std::filesystem::exists(FilePath)) {
 			logger::error("Failed to compile shader; {} does not exist", str);
 			return nullptr;
 		}
 		logger::debug("Compiling {} with {}", str, DefinesToString(macros));
-		if (FAILED(D3DCompileFromFile(FilePath, macros.data(), &include, Program, ProgramType, flags, 0, &shaderBlob, &shaderErrors))) {
+		auto compilation = ShaderBytecodeCache::Compile(FilePath, macros.data(), Program, ProgramType, flags, include, globals::shaderCache->IsDiskCache());
+		auto* shaderBlob = compilation.bytecode.get();
+		auto* shaderErrors = compilation.diagnostics.get();
+		if (FAILED(compilation.result) || !shaderBlob) {
 			logger::warn("Shader compilation failed:\n\n{}", shaderErrors ? static_cast<char*>(shaderErrors->GetBufferPointer()) : "Unknown error");
 			return nullptr;
 		}
+		logger::info("[Shader Bytecode Cache] {} {} ({}, {})", compilation.cacheHit ? "HIT" : "COMPILED", str, ProgramType, compilation.cacheReason);
 		if (bytecode) {
 			const auto* bytes = static_cast<const uint8_t*>(shaderBlob->GetBufferPointer());
 			bytecode->assign(bytes, bytes + shaderBlob->GetBufferSize());

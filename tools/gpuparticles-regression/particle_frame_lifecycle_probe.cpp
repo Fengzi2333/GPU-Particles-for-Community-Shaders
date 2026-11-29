@@ -7,21 +7,30 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include "GPUParticlesFrameLifecycle.h"
 #include "GPUParticlesUpdateBindings.h"
 #include "GPUParticlesDrawGate.h"
+#include "GPUParticlesCross.h"
+#include "GPUParticlesRibbon.h"
+#include "GPUParticlesRibbonBindings.h"
+#include <optional>
+#include "GPUParticlesShadowRoute.h"
+#include "legacy_regression_mesh_boundary.h"
 #define TKEY(key) key
 static const char* T(const char*, const char* text){return text;}
-namespace ImGui {inline std::string last;template<class... Args>void Text(const char* format,Args...args){char text[1024];std::snprintf(text,sizeof(text),format,args...);last=text;}inline void TextWrapped(const char*){}}
+namespace ImGui {inline std::string last;template<class... Args>void Text(const char* format,Args...args){char text[1024];std::snprintf(text,sizeof(text),format,args...);last=text;}inline void TextWrapped(const char*){}template<class... Args>void TextWrapped(const char*,Args&&...){} }
 using uint = uint32_t;
 struct float2 { float x=0,y=0; float2()=default; float2(float x,float y):x(x),y(y){} };
 struct float3 { float x=0,y=0,z=0; float3()=default; float3(float x,float y,float z):x(x),y(y),z(z){} float3 operator-(const float3& v) const {return {x-v.x,y-v.y,z-v.z};} float Length()const{return std::sqrt(x*x+y*y+z*z);} };
@@ -30,9 +39,12 @@ struct uint4 {uint x=0,y=0,z=0,w=0;};
 struct float4x4 {float values[16]{};};
 namespace winrt { template<class T> struct com_ptr : Microsoft::WRL::ComPtr<T> { using Base=Microsoft::WRL::ComPtr<T>; using Base::operator=; T* get()const{return this->Get();} void attach(T* p){this->Attach(p);} }; }
 template<class T> using Ptr=winrt::com_ptr<T>;
-static void Check(bool condition,const char* message){if(!condition)throw std::runtime_error(message);}
+static unsigned assertions=0,unexpectedCrossCalls=0,crossShaderVisits=0,crossSnapshotVisits=0,capturePollVisits=0;
+static unsigned unexpectedRibbonCalls=0,ribbonPrepareVisits=0,ribbonPublishVisits=0,ribbonInvalidateVisits=0,ribbonQueryVisits=0;
+[[noreturn]] static void RejectRibbon(){++unexpectedRibbonCalls;throw std::runtime_error("Ribbon-only operation outside Billboard fixture scope");}
+static void Check(bool condition,const char* message){++assertions;if(!condition)throw std::runtime_error(message);}
 static void HR(HRESULT hr){if(FAILED(hr))throw std::runtime_error("D3D failure "+std::to_string(static_cast<unsigned>(hr)));}
-namespace logger { inline unsigned diagnosticLogs=0;template<class...T> void info(const char* format,T&&...){if(std::strstr(format,"DIAGE"))++diagnosticLogs;} template<class...T> void error(T&&...){} }
+namespace logger { inline unsigned diagnosticLogs=0;template<class...T> void info(const char* format,T&&...){if(std::strstr(format,"DIAGE"))++diagnosticLogs;} template<class...T> void error(T&&...){} template<class...T> void warn(T&&...){} }
 struct State {uint32_t frameCount=1;bool menu=false;bool IsMainOrLoadingMenuOpen()const{return menu;}};
 struct UI {bool paused=false;bool GameIsPaused()const{return paused;}};
 struct Menu {bool IsEnabled=false;};
@@ -40,12 +52,26 @@ struct Profiler {unsigned emits=0,simulates=0;void BeginPass(const char* n){if(s
 namespace globals {inline State storage;inline State* state=&storage;inline Menu menuStorage;inline Menu* menu=&menuStorage;inline Profiler profilerStorage;inline Profiler* profiler=&profilerStorage;namespace d3d{inline ID3D11Device* device=nullptr;inline ID3D11DeviceContext* context=nullptr;} namespace game{inline UI uiStorage;inline UI* ui=&uiStorage;inline float dt=0.25f;inline float* deltaTime=&dt;struct Renderer{bool main=true;struct Texture{void GetDesc(D3D11_TEXTURE2D_DESC* d){*d={};d->Width=d->Height=1024;}}texture;struct Target{void* RTV=nullptr;Texture* texture=nullptr;};struct Runtime{Target renderTargets[1];}runtime;Runtime& GetRuntimeData(){runtime.renderTargets[0]={main?this:nullptr,main?&texture:nullptr};return runtime;}}rendererStorage;inline Renderer* renderer=&rendererStorage;}}
 namespace RE {enum RENDER_TARGET {MainTarget=0};enum RENDER_TARGETS {kMAIN=0};struct NiPoint3{float x=0,y=0,z=0;};struct Node {struct {NiPoint3 translate;}world;struct Name{const char* c_str()const{return "node";}}name;struct RTTI{const char* GetName()const{return "node";}};const RTTI* GetRTTI()const{static RTTI v;return &v;}};struct Main{inline static bool camera=true;static void* WorldRootCamera(){return camera?&camera:nullptr;}};}
 struct Buffer {Ptr<ID3D11Buffer> resource;Ptr<ID3D11ShaderResourceView> srv;Ptr<ID3D11UnorderedAccessView> uav;};
-struct ConstantBuffer {Ptr<ID3D11Buffer> resource;bool fail=false;unsigned uploads=0,failAt=0;ID3D11Buffer* CB(){return resource.get();}template<class T>void Update(const T& value){if(fail||(failAt&&uploads+1==failAt))throw std::runtime_error("injected upload failure");++uploads;globals::d3d::context->UpdateSubresource(resource.get(),0,nullptr,&value,0,0);}};
+// These helpers are reachable only with Ribbon active; record even caught mistakes.
+namespace RibbonProduction {
+    inline ID3D11Resource* Resource(const std::unique_ptr<Buffer>&){RejectRibbon();}
+    inline void Unbind(ID3D11DeviceContext*){RejectRibbon();}
+}
+struct ConstantBuffer {ConstantBuffer()=default;ConstantBuffer(D3D11_BUFFER_DESC,const char*);Ptr<ID3D11Buffer> resource;bool fail=false;unsigned uploads=0,failAt=0;ID3D11Buffer* CB(){return resource.get();}template<class T>void Update(const T& value){if(fail||(failAt&&uploads+1==failAt))throw std::runtime_error("injected upload failure");++uploads;globals::d3d::context->UpdateSubresource(resource.get(),0,nullptr,&value,0,0);}};
+#include "legacy_transmittance_host_support.h"
+inline ConstantBuffer::ConstantBuffer(D3D11_BUFFER_DESC,const char*){LegacyTransmittanceHost::RejectNative();}
+template<class T> D3D11_BUFFER_DESC ConstantBufferDesc(){LegacyTransmittanceHost::RejectNative();}
 namespace Util {inline bool failCompute=false;inline unsigned compileCalls=0;ID3D11DeviceChild* CompileShader(const wchar_t* path,int,const char*) {++compileCalls;if(failCompute)return nullptr;const wchar_t* file=std::wcsstr(path,L"Simulate")?L"SimulateCS.hlsl":L"EmitCS.hlsl";Ptr<ID3DBlob> blob,errors;auto hr=D3DCompileFromFile(file,nullptr,D3D_COMPILE_STANDARD_FILE_INCLUDE,"main","cs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&blob,&errors);if(errors)std::cerr<<(const char*)errors->GetBufferPointer();HR(hr);ID3D11ComputeShader* shader=nullptr;HR(globals::d3d::device->CreateComputeShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&shader));return shader;}}
-struct GPUParticles {
+struct GPUParticles : LegacyTransmittanceHost::NativeBoundary {
     static constexpr uint32_t kThreadGroupSize = 64;
 #include "particle_frame_types.h"
-    struct EmitterDefinition {
+    enum class RenderMode { Billboard, Volume, CrossBillboard, Ribbon, Mesh };
+    enum class BlendMode { Additive, Premultiplied, Alpha, Opaque };
+    struct EmitterDefinition : LegacyTransmittanceHost::EmitterBoundary {
+        RenderMode renderMode=RenderMode::Billboard;
+        BlendMode blendMode=BlendMode::Additive;
+        GPUParticlesRibbon::Config ribbon;
+        uint32_t ribbonDense=UINT32_MAX;
         uint32_t maxParticles=8,quota=8,slotBase=0,pendingManualBursts=0,burstCount=1,lastSpawnCount=0,maxSpawnPerFrame=8;
         int burstCycles=0,burstsFired=0;float burstTimer=0,burstInterval=1,spawnRate=0,spawnRateDistance=0,emissionAccumulator=0;
         bool emitterInitialized=false;float3 previousWorldPosition{},origin{10,20,30};
@@ -57,9 +83,65 @@ struct GPUParticles {
     struct {bool Enabled=true;}settings;
     GPUParticlesFrame::Lifecycle frameLifecycle;PerFrameData updateTiming{};uint32_t updatedSlotCount=0,frameIndex=0,bufferCapacity=8,bufferEmitterCount=1,poolLimit=8;
     std::vector<EmitterDefinition> emitters{EmitterDefinition{}};
+#include "legacy_regression_mesh_members.h"
     std::unique_ptr<Buffer>particleBuffer,deadListBuffer,deadCountBuffer;
     std::unique_ptr<ConstantBuffer>emitterCB,perFrameCB;
     Ptr<ID3D11ComputeShader>simulateCS,emitCS;
+    // Optional subsystem boundary only: these tests keep every emitter Billboard.
+    // Shared Cross metadata is real; Cross GPU production is tested independently.
+    bool crossAvailable=false;
+    std::unique_ptr<Buffer> crossStateBuffer;
+    std::unique_ptr<ConstantBuffer> crossEmitterCB;
+    std::vector<GPUParticlesCross::EmitterData> crossSnapshot;
+    Ptr<ID3D11ComputeShader> crossEmitCS,crossSimulateCS;
+    void ObserveNoCross()const{
+        if(crossAvailable||crossStateBuffer||std::any_of(emitters.begin(),emitters.end(),[](const auto& e){return e.renderMode==RenderMode::CrossBillboard;})){
+            ++unexpectedCrossCalls;throw std::runtime_error("Cross subsystem outside Billboard fixture scope");
+        }
+    }
+    void CreateCrossShaders(){++crossShaderVisits;ObserveNoCross();}
+    void BuildCrossSnapshot(){++crossSnapshotVisits;ObserveNoCross();}
+#ifndef TRANSMITTANCE_PRODUCTION_PROBE
+    bool CrossReady()const{++unexpectedCrossCalls;throw std::runtime_error("Billboard must not query Cross readiness");}
+#else
+    // Real cache clearing queries optional readiness unconditionally; no Cross is owned.
+    bool CrossReady()const{ObserveNoCross();return false;}
+#endif
+    uint64_t crossSnapshotGeneration=0;
+    bool crossSnapshotValid=false,crossShaderCompilationAttempted=false;
+    Ptr<ID3D11VertexShader> crossRenderVS,crossRenderVSSorted;
+    // Empty optional state only; no Ribbon allocation, emission, history or publication
+    // is emulated. Dedicated ribbon_producer_runtime exercises the real subsystem.
+    struct RibbonFlow {GPUParticlesRibbon::EmitterData data;};
+    struct {
+        bool available=false;
+        std::vector<RibbonFlow> flows;
+        std::unique_ptr<Buffer> slots,streams,receipts,endpoints,segments,counters;
+        Ptr<ID3D11ComputeShader> emit;
+    } ribbonRuntime;
+    // Only these flags are touched by the extracted Draw prefix. No owning
+    // consumer members or consumer methods are extracted/emulated here.
+    struct {bool ready=false,pointReady=false;} ribbonConsumer;
+    void ObserveNoRibbon()const{
+        if(ribbonConsumer.ready||ribbonConsumer.pointReady||ribbonRuntime.available||!ribbonRuntime.flows.empty()||ribbonRuntime.slots||ribbonRuntime.streams||
+            ribbonRuntime.receipts||ribbonRuntime.endpoints||ribbonRuntime.segments||ribbonRuntime.counters||ribbonRuntime.emit||
+            std::any_of(emitters.begin(),emitters.end(),[](const auto& e){return e.renderMode==RenderMode::Ribbon;}))RejectRibbon();
+    }
+    void PrepareRibbonResources(){++ribbonPrepareVisits;ObserveNoRibbon();}
+    void PublishRibbonFrame(bool){++ribbonPublishVisits;ObserveNoRibbon();}
+    void InvalidateRibbon(bool){++ribbonInvalidateVisits;ObserveNoRibbon();}
+    void AdvanceRibbonSources(float,bool){RejectRibbon();}
+    bool BeginRibbonBirths(EmitterDefinition&,uint64_t,uint32_t&){RejectRibbon();}
+    void FinishRibbonChain(EmitterDefinition&){RejectRibbon();}
+    // Production Draw may ask this after old publication fails. Billboard-only
+    // fixtures have no Ribbon publication: never manufacture a fallback success.
+    bool QueryRibbonFrameState(uint32_t,RibbonFrameState& result)const{
+        ++ribbonQueryVisits;ObserveNoRibbon();result={};return false;
+    }
+    // Observe the real callsite, without inventing L4 capture/readback behavior.
+#ifndef TRANSMITTANCE_PRODUCTION_PROBE
+    struct {struct {void Poll(ID3D11DeviceContext* context,uint32_t frame){++capturePollVisits;Check(context&&frame==globals::state->frameCount,"capture polling receives current context/frame");}}capture;}transmittance;
+#endif
     bool updatePanelVisible=false,countReadbackRequested=false;unsigned readbackVisits=0;
     GPUParticlesUtil::PostProcessDrawGate drawGate;
     RE::RENDER_TARGET lastPostProcessTarget=RE::MainTarget;bool lastPostProcessTargetReady=false;
@@ -70,6 +152,12 @@ struct GPUParticles {
     struct {bool valid=false;uint32_t frame=0;}volumeVisibilityAttempt;
     void CreateShaders(){};
     uint32_t GetParticleCapacity()const{return poolLimit;}
+    uint32_t quotaCapacity=0;
+    void AdmitFixtureRanges(){
+        quotaCapacity=GetParticleCapacity();
+        uint32_t admitted=0;
+        for(auto& e:emitters){e.slotBase=admitted;e.quota=std::min(e.maxParticles,quotaCapacity-admitted);admitted+=e.quota;}
+    }
     uint32_t ComputeTotalSlots()const;
     void LoadEmitters(bool);
     void CreateParticleBuffer();
@@ -77,14 +165,22 @@ struct GPUParticles {
     void BuildRenderGroups(){++groups;}
     bool PrepareParticleUpdate();void AdvanceParticles(float);void SynchronizePausedSources();
     void EnsureUpdatedForFrame(GPUParticlesFrame::Phase);void EarlyPrepass();void Draw();
+    std::optional<uint32_t> earlyConsumersFrame;
+    std::shared_ptr<LegacyTransmittanceHost::AbsentSunShadow> meshSunShadow;
+    void RetireMeshSunShadowDiagnostics() noexcept { if(meshSunShadow) std::terminate(); }
+    std::atomic<bool> shaderCacheClearRequested{};
+#ifndef TRANSMITTANCE_PRODUCTION_PROBE
+    void ApplyShaderCacheClear(){throw std::runtime_error("Shader cache clearing is covered by the production probe");}
+#endif
+    unsigned physicalPrepares=0,transmittanceProduces=0;
 #ifndef TRANSMITTANCE_INPUTS_PROBE
     struct {} physicalInputs;
-    void PreparePhysicalInputs(){} // Consumer excluded here; dedicated inputs probe extracts its real body.
+    void PreparePhysicalInputs(){++physicalPrepares;} // The real body runs in the dedicated inputs probe.
 #else
 #include "inputs_members.h"
 #endif
 #ifndef TRANSMITTANCE_PRODUCTION_PROBE
-    void ProduceTransmittance(){} // L4 executes in its dedicated production extraction probe.
+    void ProduceTransmittance(){++transmittanceProduces;} // Actual L4 executes in its dedicated production probe.
     void InvalidateTransmittance(){}
     void DrawTransmittanceDiagnostic(void*){} // Independent consumer executed by dedicated production probe.
 #endif
@@ -92,6 +188,7 @@ struct GPUParticles {
     uint32_t ComputeSpawnCount(EmitterDefinition&,float,float,uint32_t)const;
     uint32_t UpdateBurst(EmitterDefinition&,float)const;
     float3 ResolveWorldOrigin(const EmitterDefinition& e)const{return e.origin;}
+    RE::ObjectRefHandle NativeEmitterSource(const EmitterDefinition&)const{LegacyTransmittanceHost::RejectNative();}
     static const char* NodeSourceName(int){return "fixture";}
     EmitterData BuildEmitterData(const EmitterDefinition& e,const float3& origin,uint32_t index,uint32_t slot,uint32_t count)const{
         Check(groups>0,"production groups must precede BuildEmitterData");EmitterData data{};
@@ -108,8 +205,8 @@ static std::unique_ptr<Buffer> MakeBuffer(const void* data,UINT stride,UINT coun
 static std::unique_ptr<ConstantBuffer> MakeCB(UINT bytes){auto value=std::make_unique<ConstantBuffer>();D3D11_BUFFER_DESC d{};d.ByteWidth=bytes;d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;HR(globals::d3d::device->CreateBuffer(&d,nullptr,&value->resource));return value;}
 void GPUParticles::CreateParticleBuffer(){
     frameLifecycle.Invalidate();particlePoolRebuildPending=true;if(failCreate)throw std::runtime_error("injected create failure");++rebuilds;
-    bufferCapacity=ComputeTotalSlots();bufferEmitterCount=static_cast<uint32_t>(emitters.size());
-    if(bufferCapacity){std::vector<ParticleData> particles(bufferCapacity);std::vector<uint32_t> free(bufferCapacity),heads(emitters.size());uint32_t base=0;for(size_t e=0;e<emitters.size();++e){auto& definition=emitters[e];definition.quota=std::min(definition.maxParticles,bufferCapacity-base);definition.slotBase=base;heads[e]=definition.quota;for(uint32_t i=0;i<definition.quota;++i)free[base+i]=i;base+=definition.quota;}particleBuffer=MakeBuffer(particles.data(),sizeof(ParticleData),bufferCapacity);deadListBuffer=MakeBuffer(free.data(),4,bufferCapacity);deadCountBuffer=MakeBuffer(heads.data(),4,static_cast<UINT>(heads.size()));}else{particleBuffer.reset();deadListBuffer.reset();deadCountBuffer.reset();}
+    AdmitFixtureRanges();bufferCapacity=ComputeTotalSlots();bufferEmitterCount=static_cast<uint32_t>(emitters.size());
+    if(bufferCapacity){std::vector<ParticleData> particles(bufferCapacity);std::vector<uint32_t> free(bufferCapacity),heads(emitters.size());for(size_t e=0;e<emitters.size();++e){const auto& definition=emitters[e];heads[e]=definition.quota;for(uint32_t i=0;i<definition.quota;++i)free[definition.slotBase+i]=i;}particleBuffer=MakeBuffer(particles.data(),sizeof(ParticleData),bufferCapacity);deadListBuffer=MakeBuffer(free.data(),4,bufferCapacity);deadCountBuffer=MakeBuffer(heads.data(),4,static_cast<UINT>(heads.size()));}else{particleBuffer.reset();deadListBuffer.reset();deadCountBuffer.reset();}
     particlePoolRebuildPending=false;
 }
 #include "particle_frame_under_test.h"
@@ -122,9 +219,18 @@ static void Next(){++globals::state->frameCount;}
 static void PureLifecycle(){using namespace GPUParticlesFrame;Lifecycle p;p.Publish(1,true);Check(!p.IsReady(1,false),"publish without attempt rejected");Check(p.TryBegin(1,Phase::Early),"initial attempt");p.Publish(2,true);Check(!p.IsReady(2,false),"mismatched publish rejected");p.Invalidate();p.Publish(1,true);Check(p.IsReady(1,true),"prepare invalidation can publish new generation");Check(!p.TryBegin(1,Phase::Early)&&!p.TryBegin(1,Phase::LateFallback),"once attempt gate");Check(!p.IsReady(2,false),"stale frame rejected");auto generation=p.Generation();p.Invalidate();Check(p.Generation()!=generation&&!p.IsReady(1,false),"invalidation revokes publication");Check(!p.TryBegin(1,Phase::LateFallback),"invalidate keeps attempt gate");Check(p.TryBegin(2,Phase::LateFallback),"next frame recovers");p.Publish(2,false);Check(p.IsReady(2,false)&&!p.IsReady(2,true)&&!p.Advanced(),"late frozen publication is not Early");Check(!p.TryBegin(2,Phase::Early),"late cannot upgrade to Early");Check(p.TryBegin(3,Phase::Early),"new attempt");p.Fail();p.Publish(3,true);Check(!p.IsReady(3,false)&&!p.TryBegin(3,Phase::LateFallback),"failure cannot publish or retry");std::cout<<"PASS: pure lifecycle all branches\n";}
 static void Production(){
     GPUParticles p;Init(p);p.emitters[0].pendingManualBursts=1;p.renderPS=false;globals::game::renderer->main=false;
-    p.EarlyPrepass();Check(Ready(p,true),"production early entry must update before late render admission");auto emit=globals::profiler->emits,sim=globals::profiler->simulates;
+    // The native shadow producer calls the same core method before the old EarlyPrepass boundary.
+    p.EnsureUpdatedForFrame(GPUParticlesFrame::Phase::Early);
+    Check(Ready(p,true)&&!p.earlyConsumersFrame&&p.physicalPrepares==0&&p.transmittanceProduces==0,"pre-sun core publication cannot run the post-shadow consumers");
+    auto emit=globals::profiler->emits,sim=globals::profiler->simulates;
     Check(emit>0&&sim>0&&p.emitters[0].pendingManualBursts==0,"real Emit/Simulate consumes burst");
-    p.EarlyPrepass();p.Draw();Check(globals::profiler->emits==emit&&globals::profiler->simulates==sim,"Early Early Late must not dispatch twice");Check(p.frameIndex==1&&p.perFrameCB->uploads==1,"unique core attempt uploads timing and advances simulation frameIndex once");
+    p.EarlyPrepass();p.EarlyPrepass();p.Draw();Check(globals::profiler->emits==emit&&globals::profiler->simulates==sim,"pre-sun Early Early Late must not dispatch twice");Check(p.frameIndex==1&&p.perFrameCB->uploads==1,"unique core attempt uploads timing and advances simulation frameIndex once");
+#ifndef TRANSMITTANCE_INPUTS_PROBE
+    Check(p.physicalPrepares==1&&p.transmittanceProduces==1&&p.earlyConsumersFrame==globals::state->frameCount,"post-shadow boundary publishes physical and L4 exactly once");
+#else
+    // The derived hosts execute the real physical/L4 paths and check their publication identities separately.
+    Check(p.earlyConsumersFrame==globals::state->frameCount,"post-shadow boundary recorded the current frame");
+#endif
     auto values=ReadParticles(p);unsigned alive=0;for(auto& v:values)if(v.maxLife>0){++alive;Check(v.life>=.125f&&v.life<=.625f&&std::abs(v.position.x-10.5f)<.0001f,"real simulation position/life advance once");}Check(alive==1,"burst emits one live particle only");
     Next();p.EarlyPrepass();auto nextValues=ReadParticles(p);for(size_t i=0;i<values.size();++i)if(values[i].maxLife>0)Check(std::abs(nextValues[i].life-values[i].life-.25f)<.0001f&&std::abs(nextValues[i].position.x-values[i].position.x-.5f)<.0001f,"unchanged real SimulateCS integrates lifetime and position by one dt");sim=globals::profiler->simulates;
     GPUParticles::FrameState held;Check(p.QueryFrameState(globals::state->frameCount,true,held)&&held.particles&&held.slotCount==8&&held.advanced,"held readonly publication metadata");
@@ -195,4 +301,4 @@ static void Bindings(){
     Next();p.EarlyPrepass();Check(Ready(p,true)&&globals::profiler->simulates==simulated+3,"partial failure next frame resumes both emitters exactly once");checkRestored();
     c->ClearState();std::cout<<"PASS: WARP non-default CS/class instance, b0/b1, t0, all u0..2 views + APPEND/COUNTER counts 3/5/7, six-stage high-slot aliases; normal/manual throw and real second-emitter failure; partial dispatch fail-closed/once/next-frame recovery\n";
 }
-int main(){try{PureLifecycle();Ptr<ID3D11Device> device;Ptr<ID3D11DeviceContext> context;HR(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_DEBUG,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context));globals::d3d::device=device.get();globals::d3d::context=context.get();Production();context->ClearState();PresentPanel();context->ClearState();OuterEntryAndPulse();context->ClearState();Bindings();std::cout<<"PARTICLE_FRAME_LIFECYCLE=PASS\n";return 0;}catch(const std::exception& e){std::cout<<"FAIL: "<<e.what()<<'\n';return 1;}}
+int main(){try{PureLifecycle();Ptr<ID3D11Device> device;Ptr<ID3D11DeviceContext> context;HR(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_DEBUG,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context));globals::d3d::device=device.get();globals::d3d::context=context.get();Production();context->ClearState();PresentPanel();context->ClearState();OuterEntryAndPulse();context->ClearState();Bindings();Check(unexpectedCrossCalls==0&&crossShaderVisits>0&&crossSnapshotVisits>0&&capturePollVisits>0,"Billboard production reaches optional boundaries without entering Cross-only functions");std::cout<<"ASSERTIONS="<<assertions<<"; UNEXPECTED_CROSS_CALLS="<<unexpectedCrossCalls<<"; CROSS_SHADER_VISITS="<<crossShaderVisits<<"; CROSS_SNAPSHOT_VISITS="<<crossSnapshotVisits<<"; CAPTURE_POLL_VISITS="<<capturePollVisits<<'\n';Check(unexpectedRibbonCalls==0&&ribbonPrepareVisits>0&&ribbonPublishVisits>0&&ribbonInvalidateVisits>0&&ribbonQueryVisits>0,"Billboard retains optional Ribbon gates without entering Ribbon-only operations");std::cout<<"FINAL_ASSERTIONS="<<assertions<<"; UNEXPECTED_RIBBON_CALLS="<<unexpectedRibbonCalls<<"; RIBBON_PREPARE_VISITS="<<ribbonPrepareVisits<<"; RIBBON_PUBLISH_VISITS="<<ribbonPublishVisits<<"; RIBBON_INVALIDATE_VISITS="<<ribbonInvalidateVisits<<"; RIBBON_QUERY_VISITS="<<ribbonQueryVisits<<'\n';Check(LegacyRegressionMesh::forbiddenOperations==0&&LegacyRegressionMesh::resourceVisits>0&&LegacyRegressionMesh::frameVisits>0&&LegacyRegressionMesh::assetVisits>0&&LegacyRegressionMesh::readinessVisits==0,"Billboard lifecycle keeps Mesh absent and never queries/executes Mesh production");Check(LegacyRegressionMesh::motionVisits==0&&LegacyRegressionMesh::surfaceVisits==0,"Billboard lifecycle never enters native Mesh motion/surface operations");std::cout<<"LEGACY_MESH_BOUNDARY=PASS (inert fake only; not Mesh coverage)\n";std::cout<<"PARTICLE_FRAME_LIFECYCLE=PASS\n";return 0;}catch(const std::exception& e){std::cout<<"FAIL: "<<e.what()<<'\n';return 1;}}

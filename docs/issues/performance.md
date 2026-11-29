@@ -505,3 +505,26 @@ CPU/GPU 并行被彻底打掉。
 3. 勾 `Measure On Screen` 后关掉菜单：全屏测量行停止出现；
 4. 勾 `Clip Probe` 后关掉菜单：不再有 clip probe 的 `DIAGV` 行；
 5. 面板上的 `particle (...)` 读数在两次测量之间**不再**翻成 `n/a`。
+
+## 22. 主 Shader 队列仍因版本变化全量重编（2026-11-20）
+
+**现象**：用户安装 `1-21-1` 后看到约3473项 Shader 重新编译。授权只读的本次启动日志明确记录 `Installed 1-21-1 but 1-21-0 in Disk Cache`，随后 `feature validation failed`、`Deleted disk cache`。此前已经实现公共 `Util::CompileShader` 的内容指纹缓存和离线增量 FXC 校验，不能把“存在旧全清规则”解释成“已达到用户要求的增量行为”。
+
+**根因**：增量缓存改造未覆盖主 CS 的 `SShaderCache::CompileShader`；Lighting 等仍走裸 DXBC／mtime 路径。启动校验又把任一 feature 版本差异视为整个目录失效，删除 `Data/ShaderCache`，连新增 `CustomShaders` 也一并清空。`Info.ini` 原先要等前台编译结束或转后台才保存，早退时可能再次因元信息缺失清掉已完成工作。
+
+**处置**：主队列复用公共依赖指纹缓存，保留原 include 查找、宏／flags、strip、去重与统计；缓存命中恢复 include 监听依赖。feature／插件版本与 `Info.ini` 只作为诊断信息，不自动全盘删除；快照前移至启动队列前保存，实际条目仍各自校验完整编译输入。文件监听器的广域失效改为清内存而非清盘；手动清缓存保留。首次面对没有依赖记录的旧裸 DXBC 不盲信，可能需要重建一次，之后仅版本号改变必须复用安全条目。
+
+**独立审查补充**：[首轮审查](../../CommunityShaders/build/ALL/main-shader-cache-20261120/review01/review.json)复现两个热重载缺口：同一 HLSL 的 warm 变体覆盖其他驻留变体的条件 include，以及 ACP936／中文安装路径下 UTF-8 缓存依赖与既有 watcher 编码不匹配。已改为保守合并各变体依赖，并在恢复边界转回原 `path.string()` 编码；修前证据保留，最终状态必须以修后新完整轮及独立复审为准。
+
+**终态证据**：本轮证据根为 `CommunityShaders/build/ALL/main-shader-cache-20261120/`。工作开始前冻结实际脏工作树，不用 HEAD 覆盖已有改动。
+
+- [修后 Release](../../CommunityShaders/build/ALL/mesh-cs-integration/20261118-1537/project-compile/run09-main-shader-cache-watcher/result.json)：真实 `TASK_BUILD_EXIT=0`，398项输入稳定，日志未见C++ warning／error。首版run08的原生构建也成功，但外层对空`$LASTEXITCODE`的误判保留为[包装器裁定](../../CommunityShaders/build/ALL/main-shader-cache-20261120/build-adjudication.json)，不把外层失败当作产品编译RED。
+- [最终主队列完整回归 frozen05](../../CommunityShaders/build/ALL/main-shader-cache-20261120/probe-worker/frozen05/run-summary.json)：1070条正例／0失败、73次实际逻辑编译（含旧参考与受控miss）；[原933条断言](../../CommunityShaders/build/ALL/main-shader-cache-20261120/probe-worker/frozen05/original-oracle-retention.json)全部在本轮重跑保留，8个host均`/W4 /WX`编译成功。五个成功编译负例均被指定原断言拒绝；两个新增热重载负例还先证明条目已落盘／B确实零编译暖命中等前置成立，不拼接frozen02／04的PASS。
+- [真实Lighting版本单独更新日志](../../CommunityShaders/build/ALL/main-shader-cache-20261120/probe-worker/frozen05/real-version.stdout.txt)：VS／PS均零实际编译、使用磁盘条目，两个D3DCompiler导出均0调用；新冷／暖与旧直接编译的stripped DXBC／反射一致。源／include来自当前AIO逐字节复制，但宏注册、全局／RE状态与生命周期仍为受控夹具；不冒称真实TruePBR场景或完整游戏启动已通过。
+- [独立修后复审](../../CommunityShaders/build/ALL/main-shader-cache-20261120/review02/review.json)：ACP65001及局部manifest ACP936／中文路径共126断言／0失败，修前同断言分别失败7／15项；执行真实提取的`UpdateCache`，改A的include后A重编一次，未变B保持零编译命中，登记异常时COM正常释放。Clear为驻留状态／调用记录夹具，不替代真实efsw投递或GPU对象释放验收。
+- [原共享／自定义入口回归](../../CommunityShaders/build/ALL/shader-cache-improvement/runtime-main-queue-compat01/run-summary.json)：949断言／0失败，原生产接线、跨进程与真实编译器DLL身份等矩阵完整执行；共享实现与该轮最终输入仍相同。
+- [匹配AIO／prepare／addon](../../CommunityShaders/build/ALL/main-shader-cache-20261120/stage01/result.json)：三阶段退出0，628项构建／Shader／INI输入稳定，自动部署OFF；最终运行包／七文件源码修复快照的身份与逐项字节／SHA以[归档清单](../../CommunityShaders/build/ALL/main-shader-cache-20261120/archive01/package-result.json)为准。保留feature版本`1-21-1`，只修缓存、不修改HLSL；源码快照需已有匹配源码树，不是独立工程。
+
+不拿历史725／2377项或旧完整37＋8门禁冒充本轮全量重跑。未修改MO2／游戏文件、未清现场缓存、未启动游戏；首次迁移无依赖记录的旧裸缓存仍可能冷编译一次，本补丁不保证首次冷编译耗时。尚无新的实机启动耗时、性能、原Mesh斑驳或VR结论。
+
+设计合同回链：[主 Shader 队列与公共编译入口的缓存合同](../design/tech-design.md#556-主-shader-队列与公共编译入口的缓存合同)。

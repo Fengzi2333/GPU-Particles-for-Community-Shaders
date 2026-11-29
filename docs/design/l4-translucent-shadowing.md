@@ -1,7 +1,17 @@
 # L4：粒子参与场景的半透明遮光
 
-> 状态：2026-11-05，**场景投影尚未实现**。用户已确认静态 VDB 显示、正常深度裁剪及 1-16-3 重载重建；GPU 耗时仍需测量。1-16-4 已实现独立的[粒子帧生命周期基础设施](./particle-frame-lifecycle.md)，离线门禁通过，并于 2026-11-05 获用户实机通过回报，同时服务后续 L4、F3 和显示等消费者，不以球体/椭球代理或不透明裁剪投影替代体积。
+> 状态：2026-11-11，**L4 真实体积透射场生产、场景／粒子消费及 CS 公共入口已实现；当前用户已测环境阴影视觉验收完成**，回报与证据见[实机记录](../issues/l4-transmittance-shadows.md)。GPU性能、VR及未逐项回报的恢复路径不扩验。独立的[粒子帧生命周期基础设施](./particle-frame-lifecycle.md)继续服务 L4、F3 和显示等消费者，不以球体／椭球代理或不透明裁剪投影替代体积。下文保留静态体积接入阶段的历史设计背景；当前生产与消费契约分别以[生产设计](./l4-transmittance-production-plan.md)和[消费设计](./l4-transmittance-consumption-plan.md)为准。
 > 本文替代[早期 L4 草案](./particle-lighting.md#5-投射阴影l4未实现)的实现假设。旧稿保留为历史，不再据其“画入阴影 RTV”直接实施。
+
+## 通用投影与发射器开关（1-25-2）
+
+- `Directional transmittance shadows (L4)` 控制透射场，默认关。逐发射器 INI 的 `[Shadow] CastShadows = On|Off` 只管投射，不改 `Lit`、接收阴影或 `DepthTest`。省略时 `Volume` 保持原投射资格，其余形态不投射；非法值告警并关闭该发射器投射。改 INI 后重载发射器。
+- `Volume` 沿用真实密度积分；`Billboard`、`CrossBillboard`、`Ribbon`、**半透明** `Mesh` 各用现有几何数据和变换，进入同一光空间三角面投射阶段。相机朝向的片/带用太阳方向替代观察方向，其余姿态不改。投射不使用主相机可见列表或排序结果。
+- 半透明面沿用 `[Material] OpticalDepthTexture` 的线性 R 或 `OpticalDepth` 常量保底，乘生命周期 alpha，不从显示贴图的 alpha 反推；常量缺省 0。透明 Mesh 使用发射器的 `[Material]` 遮光输入，不误用 Mesh 显示子材质；其光学贴图单独准入，不改变 Volume 和精灵的旧贴图数组。
+- `Mesh + BlendMode=Opaque + CastShadows=On` 只走原生太阳深度，与 L4 开关独立。真实索引三角形直接写入当前太阳级联已绑定的深度目标，复用当前级联已绑定的 `VS b12`（`FrameBuffer::PerFrame`：`CameraViewProj` + `CameraPosAdjust`，与原生 `Utility.hlsl` `RENDER_SHADOWMAP` 一致，不依赖 `RenderCascade` 期间尚未终态化的 `descriptors[cascade].lightTransform`）以及原生比较和偏移；不需要光学贴图，不写 τ、不新增阴影纹理、不代替或改写接收端。仅在室外主太阳的原生绘制窗口允许写入；目标必须有该次生产的深度清除证据，不能延迟补写缓存级联。VR 的原生投射暂不启用，且不会回退写 L4。当前已测环境 `1-25-2` 实机视觉验收已完成，且 L4 面板已区分「无合格 L4 投射源」与「输入未就绪」，见[实机诊断与验收记录](../issues/mesh-native-sun-shadow.md)。
+- 共享既有两级联和 32 MiB 透射纹理。薄表面贡献从交点的下一个深度层边界开始（交点恰在边界时从该边界开始），避免沿同一光线在交点之前压暗。完整消光还需当前层内重建；极贴近的接收点或末端无下游层时可能没有可见阴影。这是现有分层场的保守近似，不是精确的硬深度测试。Volume 的已验收积分和接收链不改。
+- 室外先关 L4，检查不透明 Mesh 的硬阴影轮廓、移动和熄灭；把 `CastShadows` 改为 `Off` 后重载，预期不再投影。面板的 `Mesh sun depth` 记录实际提交的级联与目标规格；`Native mask bindings` 只记录同资源同切片的直接绑定，不计经原生拷贝的读取。引擎若跳过刷新并复用以前被写过的深度，粒子不能自行擦除原生深度；缓存行为与清理需实机确认。
+- 打开 L4 后，核对半透明 Mesh、仅 SourceHistory 的 Ribbon 与 Volume/表面同帧：光线前方不变、后方直射变暗、侧移视角后遮光不跟镜头旋转，同处的两个半透明 caster 透射相乘。逐发射器关不应影响其他发射器或关闭其自身受光。场景性能与 VR 不由离线结果推定。
 
 ## 1. 目标与非目标
 
@@ -19,8 +29,8 @@
 | 公共 DirectionalShadowLightData 提供两级联矩阵及逆矩阵 | `package/Shaders/Common/ShadowSampling.hlsli`、`src/Deferred.cpp` 的 `SetShadowCascadeParameters` | 不宣称支持全部引擎级联；Utility 还有第三层路径 |
 | VSM 来源于 Utility 阶段 t4 原始深度，转换到 z/z² | `src/State.cpp`、`src/Features/VolumetricShadows.cpp`、`features/Volumetric Shadows/Shaders/VolumetricShadows/DownsampleShadowCS.hlsl` | 它存的是不透明深度统计，不是粒子透射 |
 | VSM 两个 mip 对应两级联；发布为 R16G16_UNORM | `src/Features/VolumetricShadows.cpp` 的 `CopyShadowLightData` / 降采样与模糊路径 | mip 不能作为沿光向的两个体积层 |
-| Lighting 已有地形/云 world shadow 乘方向光入口 | `package/Shaders/Lighting.hlsl`、`package/Shaders/Common/ShadowSampling.hlsli` 的 `GetWorldShadow` | 可参考独立资源消费模式，但必须检查每类材质是否实际经过该入口 |
-| 粒子方向受光目前只调用 GetLightingShadow | `features/GPUParticles/Shaders/GPUParticles/ParticleDirectionalLighting.hlsli` | 给 GetWorldShadow 加东西不代表粒子自动消费 |
+| Lighting 通过显式 World×T 公共入口乘方向光，旧 GetWorldShadow 保持 native-only | `package/Shaders/Lighting.hlsl`、`package/Shaders/Common/ShadowSampling.hlsli` 的 `GetWorldShadowWithVolume` | 各材质按原门控 opt-in，不把 T 隐式加入所有旧调用 |
+| 粒子中心通过 Lighting×T 公共入口消费，详细阴影输出保持 native-only | `features/GPUParticles/Shaders/GPUParticles/ParticleDirectionalLighting.hlsli` 的 `GetLightingShadowWithVolume` | 原始绝对位置用于 T，CS 相对位置用于 native；ShadowStrength0 保持不采样 |
 
 不修改引擎原深度图或把 alpha 塞进 VSM 矩。现有原生阴影、PCF/VSM、L3a/L3b 均保留。
 
@@ -39,7 +49,7 @@
 
 源资产部署目录约定为 `Data/Volumes/`（与 `Textures/` 同级）；游戏不承担通用 VDB 转换，读取离线生成的旁置缓存。用户已批准体积资产 GPU 缓存上限 **128 MiB**：共享资源只计一次，实际纹理分配（含打包空隙/边界）计入预算；超限告警并停用受影响的体积发射器，不静默降分辨率、不回退成 billboard。该预算与 L4 遮光预算相互独立。
 
-L4 新增 GPU 纹理总预算另为 **32 MiB**，含积累、积分、临时资源，不含已有粒子池和上述体积资产。L4 总开关缺省关闭，`OpticalDepth` 缺省仍为 0。静态体积资产接入不等于 L4 场景投影完成，材质数据暂不挂接出货阴影生产链。
+L4 新增 GPU 纹理总预算另为 **32 MiB**，含积累、积分、临时资源，不含已有粒子池和上述体积资产。L4 总开关缺省关闭，`OpticalDepth` 缺省仍为 0。静态体积显示接入与 L4 遮光属于不同阶段；当前[遮光生产](./l4-transmittance-production-plan.md)与[场景消费](./l4-transmittance-consumption-plan.md)已接入同一真实密度资产，历史接入阶段的离线检查不替代后续实机验收。
 
 ### 静态体积接入的实现约束
 

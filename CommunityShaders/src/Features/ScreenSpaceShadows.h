@@ -63,6 +63,12 @@ public:
 	ID3D11ComputeShader* raymarchCS = nullptr;
 
 	Texture2D* screenSpaceShadowsTexture = nullptr;
+	uint32_t sceneDepthFrame = UINT32_MAX;
+	uint64_t sceneDepthGeneration = 0;
+	ID3D11ShaderResourceView* sceneDepthSource = nullptr; // Address identity only; never retained or dereferenced.
+	ID3D11ShaderResourceView* sceneDepthOutput = nullptr;
+	/** @brief Actual completed prepass/neutral clear for this depth identity, not inherited t45 state. */
+	bool HasSceneDepthPublication(uint32_t frame, ID3D11ShaderResourceView* depth) const;
 
 	/** @brief Creates the raymarch constant buffer, point border sampler, and shadow output texture. */
 	virtual void SetupResources() override;

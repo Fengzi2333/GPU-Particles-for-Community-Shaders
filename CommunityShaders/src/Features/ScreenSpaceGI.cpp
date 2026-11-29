@@ -383,6 +383,10 @@ void ScreenSpaceGI::PostPostLoad()
 
 void ScreenSpaceGI::SetupResources()
 {
+	diffuseGatherInputs = {};
+	diffuseGatherRequested = false;
+	diffuseGatherCamera = nullptr;
+	diffuseGatherCameraBytes = 0;
 	auto renderer = globals::game::renderer;
 	auto device = globals::d3d::device;
 
@@ -718,8 +722,63 @@ void ScreenSpaceGI::UpdateSB()
 	ssgiCB->Update(data);
 }
 
+void ScreenSpaceGI::RequestDiffuseGatherInputs(uint32_t frame) noexcept
+{
+	diffuseGatherRequested = true;
+	diffuseGatherRequestFrame = frame;
+	diffuseGatherInputs = {};
+}
+
+const ScreenSpaceGI::DiffuseGatherInputs* ScreenSpaceGI::GetDiffuseGatherInputs(uint32_t frame) const noexcept
+{
+	return loaded && settings.Enabled && settings.EnableGI && !recompileFlag &&
+	               diffuseGatherInputs.camera && diffuseGatherInputs.frame == frame &&
+	               diffuseGatherInputs.resolutionMode == static_cast<uint32_t>(settings.ResolutionMode) ?
+	           &diffuseGatherInputs : nullptr;
+}
+
+bool ScreenSpaceGI::CaptureDiffuseGatherCamera(ID3D11DeviceContext* context) noexcept
+{
+	// This is the exact b12 bound by Deferred::DeferredPasses and used by
+	// CalculateGI for the view-to-world transform, before the late draw can replace it.
+	winrt::com_ptr<ID3D11Buffer> source;
+	context->CSGetConstantBuffers(12, 1, source.put());
+	if (!source || !globals::game::perFrame.get() || source.get() != *globals::game::perFrame)
+		return false;
+
+	try {
+		auto* device = globals::d3d::device;
+		if (!device)
+			return false;
+		D3D11_BUFFER_DESC sourceDesc{};
+		source->GetDesc(&sourceDesc);
+		if (sourceDesc.ByteWidth < sizeof(globals::FrameBuffer))
+			return false;
+		if (!diffuseGatherCamera || diffuseGatherCameraBytes != sourceDesc.ByteWidth) {
+			D3D11_BUFFER_DESC desc{};
+			desc.ByteWidth = sourceDesc.ByteWidth;
+			desc.Usage = D3D11_USAGE_DEFAULT;
+			desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+			winrt::com_ptr<ID3D11Buffer> candidate;
+			DX::ThrowIfFailed(device->CreateBuffer(&desc, nullptr, candidate.put()));
+			Util::SetResourceName(candidate.get(), "SSGI::DiffuseGatherCamera");
+			diffuseGatherCamera = std::move(candidate);
+			diffuseGatherCameraBytes = desc.ByteWidth;
+		}
+		// GPU-ordered snapshot, no staging buffer and no CPU/GPU wait.
+		context->CopyResource(diffuseGatherCamera.get(), source.get());
+		return SUCCEEDED(device->GetDeviceRemovedReason());
+	} catch (...) {
+		return false;
+	}
+}
+
 void ScreenSpaceGI::DrawSSGI()
 {
+	if (diffuseGatherInputs.camera)
+		diffuseGatherInputs = {};
+	const bool publishDiffuseGather = diffuseGatherRequested && diffuseGatherRequestFrame == globals::state->frameCount;
+	diffuseGatherRequested = false;
 	auto context = globals::d3d::context;
 
 	auto imageSpaceManager = globals::game::imageSpaceManager;
@@ -794,11 +853,13 @@ void ScreenSpaceGI::DrawSSGI()
 	context->CSSetConstantBuffers(5, 1, &sharedDataBuf);
 	context->CSSetSamplers(0, (uint)samplers.size(), samplers.data());
 
+	ID3D11ShaderResourceView* sceneDepth = nullptr;
 	// prefilter depths
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "SSGI - Prefilter Depths");
 
-		srvs.at(0) = Util::GetCurrentSceneDepthSRV();
+		sceneDepth = Util::GetCurrentSceneDepthSRV();
+		srvs.at(0) = sceneDepth;
 		for (int i = 0; i < 5; ++i)
 			uavs.at(i) = uavWorkingDepth[i].get();
 
@@ -986,6 +1047,21 @@ void ScreenSpaceGI::DrawSSGI()
 	context->CSSetConstantBuffers(1, 1, &cb);
 	context->CSSetSamplers(0, (uint)samplers.size(), samplers.data());
 	context->CSSetShader(nullptr, nullptr, 0);
+
+	// Publish only after this invocation completed its producers and unbound their UAVs.
+	// SSGI's gather is single-view; a packed stereo or non-main view is not this contract.
+	const auto& main = rts[RE::RENDER_TARGET::kMAIN];
+	if (publishDiffuseGather && settings.EnableGI && !REL::Module::IsVR() && globals::state->inWorld &&
+		(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) == 0 &&
+		deferred->forwardRenderTargets[0] == RE::RENDER_TARGET::kMAIN && main.texture && main.SRV && sceneDepth &&
+		rts[NORMALROUGHNESS].SRV && rts[RE::RENDER_TARGET::kMOTION_VECTOR].SRV && sharedDataBuf &&
+		internalRes[0] && internalRes[1] && settings.NumSlices >= 1 && settings.NumSlices <= 10 &&
+		settings.NumSteps >= 1 && settings.NumSteps <= 20 && ShadersOK() && texWorkingDepth->srv && texRadiance->srv &&
+		texNoise->srv && texNormal->srv && pointClampSampler && linearClampSampler && CaptureDiffuseGatherCamera(context)) {
+		diffuseGatherInputs = { ssgiCB->CB(), diffuseGatherCamera.get(), main.texture,
+			texWorkingDepth->srv.get(), texRadiance->srv.get(), texNoise->srv.get(), texNormal->srv.get(), pointClampSampler.get(), linearClampSampler.get(),
+			globals::state->frameCount, static_cast<uint32_t>(settings.ResolutionMode), 2u * settings.NumSlices * settings.NumSteps };
+	}
 }
 
 #undef I18N_KEY_PREFIX

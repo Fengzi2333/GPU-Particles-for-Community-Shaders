@@ -15,7 +15,8 @@ $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Resolve-Path (Join-Path $dir '..\..')
 $csRoot = Join-Path $root 'CommunityShaders'
-$build = Join-Path $dir 'build\utility-probe-sample'
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (Join-Path $dir 'build\utility-probe-sample')
 
 Write-Host '=== paths ==='
 Write-Host "regression : $dir"

@@ -4,7 +4,8 @@
 cbuffer PerFrame : register(b0)
 {
 	uint LightCount;
-	uint3 pad0;  // Padding for 16-byte alignment: 4 -> 16 bytes
+	uint MaxLightCount;
+	uint2 pad0;  // Padding for 16-byte alignment: 8 -> 16 bytes
 	uint4 ClusterSize;
 }
 
@@ -13,6 +14,7 @@ cbuffer PerFrame : register(b0)
 
 StructuredBuffer<ClusterAABB> clusters : register(t0);
 StructuredBuffer<Light> lights : register(t1);
+StructuredBuffer<uint> totalLightCount : register(t2);
 
 RWStructuredBuffer<uint> lightIndexCounter : register(u0);
 RWStructuredBuffer<uint> lightIndexList : register(u1);
@@ -41,8 +43,9 @@ bool LightIntersectsCluster(float3 position, float radiusSquared, ClusterAABB cl
 	                    dispatchThreadId.z * (ClusterSize.x * ClusterSize.y);
 
 	ClusterAABB cluster = clusters[clusterIndex];
+	uint effectiveLightCount = min(totalLightCount[0], min(MaxLightCount, 1024u));
 
-	if (groupIndex < LightCount) {
+	if (groupIndex < effectiveLightCount) {
 		uint lightIndex = groupIndex;
 		Light light = lights[lightIndex];
 		sharedLights[groupIndex] = light;
@@ -50,8 +53,10 @@ bool LightIntersectsCluster(float3 position, float radiusSquared, ClusterAABB cl
 
 	GroupMemoryBarrierWithGroupSync();
 
-	for (uint i = 0; i < LightCount; i++) {
+	for (uint i = 0; i < effectiveLightCount; i++) {
 		Light light = lights[i];
+		if (light.radius <= 0.0f || (light.lightFlags & LightFlags::Disabled) != 0)
+			continue;
 
 		float radiusSquared = light.radius * light.radius;
 

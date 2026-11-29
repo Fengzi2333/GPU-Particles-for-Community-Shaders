@@ -5,6 +5,9 @@
 #include "Utils/ExternalEmittance.h"
 #include "Utils/VersionedRelocation.h"
 
+#include "Deferred.h"
+#include "DeferredSurfaceDecalBridge.h"
+#include "DeferredSurfaceShadowReceiver.h"
 #include "Feature.h"
 #include "Globals.h"
 #include "Menu.h"
@@ -15,6 +18,7 @@
 #include "Util.h"
 
 #include "Features/Effects11.h"
+#include "Features/GPUParticlesSunShadow.h"
 #include "Features/GPUParticlesUtilityProbe.h"
 #include "Features/ParticleShadowRuntime.h"
 #include "Features/HDRDisplay.h"
@@ -27,6 +31,7 @@
 #include "Features/VolumetricLighting.h"
 
 #include <unordered_map>
+#include <tuple>
 
 namespace
 {
@@ -35,6 +40,34 @@ namespace
 	std::unordered_map<void*, std::shared_ptr<const ShaderBytecode>> ShaderBytecodeMap;
 	std::mutex ShaderBytecodeMutex;
 	std::mutex ShaderDumpMutex;
+
+	DeferredSurfaceShadowReceiver::UtilityFlags SurfaceReceiverUtilityFlags() noexcept
+	{
+		using Flags = SIE::ShaderCache::UtilityShaderFlags;
+		return {static_cast<uint32_t>(Flags::RenderDepth), static_cast<uint32_t>(Flags::RenderShadowmask),
+			static_cast<uint32_t>(Flags::RenderShadowmaskSpot) | static_cast<uint32_t>(Flags::RenderShadowmaskPb) | static_cast<uint32_t>(Flags::RenderShadowmaskDpb),
+			static_cast<uint32_t>(Flags::DepthWriteDecals) | static_cast<uint32_t>(Flags::DebugShadowSplit) | static_cast<uint32_t>(Flags::DebugColor) | static_cast<uint32_t>(Flags::GrayscaleMask)};
+	}
+
+	void PublishSurfaceReceiverPixelBinding(RE::BSGraphics::PixelShader* engine, RE::BSGraphics::PixelShader* selected) noexcept
+	{
+		using namespace DeferredSurfaceShadowReceiver;
+		DrawMetadata binding;
+		if (engine && selected && globals::state->currentShader) {
+			binding.enginePixelEntry = engine;
+			binding.enginePixelShader = reinterpret_cast<ID3D11PixelShader*>(selected->shader);
+			binding.technique = reinterpret_cast<ID3D11Buffer*>(selected->constantBuffers[0].buffer);
+			binding.geometry = reinterpret_cast<ID3D11Buffer*>(selected->constantBuffers[2].buffer);
+			binding.canonicalDescriptor = selected->id;
+			const auto type = globals::state->currentShader->shaderType.get();
+			if (type == RE::BSShader::Type::Utility) {
+				binding.type = ShaderType::Utility; binding.utility = SurfaceReceiverUtilityFlags();
+				if (LegacyGraphicsCompatibility::IsLegacyVersion()) binding.canonicalDescriptor = LegacyGraphicsCompatibility::NormalizeLegacyUtilityDescriptor(binding.canonicalDescriptor);
+			} else if (type == RE::BSShader::Type::Lighting &&
+				(selected->id & static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::Deferred))) binding.type = ShaderType::LightingOpaque;
+		}
+		globals::deferred->GetSurfaceShadowReceiver().PublishNativeBinding(binding);
+	}
 
 	void NormalizeLegacyUtilityDescriptors(const RE::BSShader& a_shader, uint& a_vertexDescriptor, uint& a_pixelDescriptor)
 	{
@@ -200,6 +233,7 @@ bool Hooks::BSShader_BeginTechnique::thunk(RE::BSShader* shader, uint32_t vertex
 			*globals::game::currentPixelShader = pixelShader;
 			if (pixelShader)
 				globals::d3d::context->PSSetShader(reinterpret_cast<ID3D11PixelShader*>(pixelShader->shader), NULL, NULL);
+			PublishSurfaceReceiverPixelBinding(pixelShader, pixelShader);
 			state->settingCustomShader = false;
 			shaderFound = true;
 		}
@@ -219,6 +253,7 @@ namespace LightingExtensions
 		{
 			globals::state->UpdateLightingShaderPermutation(pass);
 			func(shader, pass, renderFlags);
+			globals::features::gpuParticles.OnSceneMeshSetupGeometry(shader, pass);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -233,6 +268,7 @@ namespace EffectExtensions
 			func(shader, pass, renderFlags);
 			ExternalEmittance::UpdatePermutation(pass);
 			globals::state->permutationData.EffectRadius = pass->geometry->worldBound.radius;
+			globals::features::gpuParticles.ClearPendingSceneMeshCapture();
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -248,6 +284,7 @@ namespace SkyExtensions
 			if (globals::features::effects11.loaded)
 				globals::features::effects11.ModifySky(pass);
 			func(shader, pass, renderFlags);
+			globals::features::gpuParticles.ClearPendingSceneMeshCapture();
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -474,10 +511,34 @@ struct ID3D11Device_CreateVertexShader
 	{
 		HRESULT hr = func(This, pShaderBytecode, BytecodeLength, pClassLinkage, ppVertexShader);
 
-		if (SUCCEEDED(hr))
-			RegisterShaderBytecode(ppVertexShader ? *ppVertexShader : nullptr, pShaderBytecode, BytecodeLength);
+		if (SUCCEEDED(hr)) {
+			Util::D3D11ShaderMetadata::Register(ppVertexShader ? *ppVertexShader : nullptr, pShaderBytecode, BytecodeLength, Util::D3D11ShaderMetadata::Stage::Vertex);
+			if (globals::shaderCache->IsDump()) RegisterShaderBytecode(ppVertexShader ? *ppVertexShader : nullptr, pShaderBytecode, BytecodeLength);
+		}
 
 		return hr;
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+template<Util::D3D11ShaderMetadata::Stage Stage, class Shader> struct SurfaceReceiverCreateShader
+{
+	static HRESULT STDMETHODCALLTYPE thunk(ID3D11Device* device, const void* bytecode, SIZE_T size, ID3D11ClassLinkage* linkage, Shader** result)
+	{
+		const HRESULT status = func(device, bytecode, size, linkage, result);
+		if (SUCCEEDED(status)) Util::D3D11ShaderMetadata::Register(result ? *result : nullptr, bytecode, size, Stage);
+		return status;
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverCreateGeometryShaderWithStreamOutput
+{
+	static HRESULT STDMETHODCALLTYPE thunk(ID3D11Device* device, const void* bytecode, SIZE_T size, const D3D11_SO_DECLARATION_ENTRY* entries, UINT entryCount,
+		const UINT* strides, UINT strideCount, UINT rasterizedStream, ID3D11ClassLinkage* linkage, ID3D11GeometryShader** result)
+	{
+		const HRESULT status = func(device, bytecode, size, entries, entryCount, strides, strideCount, rasterizedStream, linkage, result);
+		if (SUCCEEDED(status)) Util::D3D11ShaderMetadata::Register(result ? *result : nullptr, bytecode, size, Util::D3D11ShaderMetadata::Stage::Geometry, true);
+		return status;
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };
@@ -489,7 +550,9 @@ struct ID3D11Device_CreatePixelShader
 		HRESULT hr = func(This, pShaderBytecode, BytecodeLength, pClassLinkage, ppPixelShader);
 
 		if (SUCCEEDED(hr)) {
+			Util::D3D11ShaderMetadata::Register(ppPixelShader ? *ppPixelShader : nullptr, pShaderBytecode, BytecodeLength, Util::D3D11ShaderMetadata::Stage::Pixel);
 			GPUParticlesUtilityProbe::RegisterPixelShader(ppPixelShader ? *ppPixelShader : nullptr, pShaderBytecode, BytecodeLength);
+			DeferredSurfaceShadowReceiver::RegisterPixelShader(ppPixelShader ? *ppPixelShader : nullptr, pShaderBytecode, BytecodeLength);
 			if (globals::shaderCache->IsDump())
 				RegisterShaderBytecode(ppPixelShader ? *ppPixelShader : nullptr, pShaderBytecode, BytecodeLength);
 		}
@@ -503,6 +566,58 @@ struct ID3D11Device_CreatePixelShader
 // A failed Detours + vtable fallback must not leave a partially observed shadow epoch.
 static bool particleShadowHooksInstalled = false;
 
+// Production observation is independent of GPUParticlesUtilityProbe's read-only diagnostics.
+// Keep this entry allocation-free and do not query D3D state while the frame lease is inactive.
+static void ObserveSurfaceShadowReceiverDraw(ID3D11DeviceContext* context,
+	DeferredSurfaceShadowReceiver::DrawKind kind, UINT elements, UINT instances = 1) noexcept
+{
+	if (instances && (elements || kind == DeferredSurfaceShadowReceiver::DrawKind::Auto ||
+		kind == DeferredSurfaceShadowReceiver::DrawKind::Indirect || kind == DeferredSurfaceShadowReceiver::DrawKind::IndexedIndirect))
+		GPUParticlesSunShadow::BeforeDraw(context);
+	auto& receiver = globals::deferred->GetSurfaceShadowReceiver();
+	if (!receiver.Active()) return;
+	auto* pixel = globals::game::currentPixelShader ? *globals::game::currentPixelShader : nullptr;
+	auto draw = receiver.NativeDraw(pixel, kind, elements, instances);
+	if (draw.type == DeferredSurfaceShadowReceiver::ShaderType::LightingOpaque && !globals::deferred->deferredPass)
+		draw.type = DeferredSurfaceShadowReceiver::ShaderType::Other;
+	receiver.ObserveDraw(context, globals::state->frameCount, draw);
+}
+
+static bool SurfaceDecalStageWriteFree(ID3D11DeviceChild* shader, Util::D3D11ShaderMetadata::Stage expected, bool required) noexcept
+{
+	if (!shader) return !required;
+	Util::D3D11ShaderMetadata::Record metadata;
+	return Util::D3D11ShaderMetadata::Query(shader, metadata) && metadata.stage == expected && metadata.writeFree && !metadata.streamOutput;
+}
+template<class Original, class... Args>
+static void MirrorSurfaceDecalNativeDraw(ID3D11DeviceContext* context, const Original& original, Args... arguments) noexcept
+{
+	if (!globals::deferred->IsSurfaceDecalWindow()) return;
+	using namespace Util::D3D11ShaderMetadata;
+	Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel;
+	Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex;
+	Microsoft::WRL::ComPtr<ID3D11HullShader> hull;
+	Microsoft::WRL::ComPtr<ID3D11DomainShader> domain;
+	Microsoft::WRL::ComPtr<ID3D11GeometryShader> geometry;
+	UINT pixelClasses = 0, vertexClasses = 0, hullClasses = 0, domainClasses = 0, geometryClasses = 0;
+	context->PSGetShader(&pixel, nullptr, &pixelClasses); context->VSGetShader(&vertex, nullptr, &vertexClasses);
+	context->HSGetShader(&hull, nullptr, &hullClasses); context->DSGetShader(&domain, nullptr, &domainClasses);
+	context->GSGetShader(&geometry, nullptr, &geometryClasses);
+	Record pixelMetadata;
+	DeferredSurfaceDecalBridge::DrawProof proof;
+	if (!pixelClasses && Query(pixel.Get(), pixelMetadata) && pixelMetadata.stage == Stage::Pixel) {
+		proof.pixelShader = pixel.Get(); proof.pixelBytecode = pixelMetadata.bytecode->GetBufferPointer(); proof.pixelBytecodeSize = pixelMetadata.bytecode->GetBufferSize();
+	}
+	proof.nonPixelSideEffectsAbsent = !vertexClasses && !hullClasses && !domainClasses && !geometryClasses &&
+		SurfaceDecalStageWriteFree(vertex.Get(), Stage::Vertex, true) && SurfaceDecalStageWriteFree(hull.Get(), Stage::Hull, false) &&
+		SurfaceDecalStageWriteFree(domain.Get(), Stage::Domain, false) && SurfaceDecalStageWriteFree(geometry.Get(), Stage::Geometry, false);
+	struct Payload { const Original* draw; std::tuple<ID3D11DeviceContext*, Args...> arguments; } payload{ &original, {context, arguments...} };
+	globals::deferred->MirrorSurfaceDecalDraw(context, proof, +[](void* value) {
+		auto& call = *static_cast<Payload*>(value);
+		std::apply([&](auto... args) { (*call.draw)(args...); }, call.arguments);
+	}, &payload);
+}
+
 struct UtilityProbeDraw
 {
 	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, UINT count, UINT start)
@@ -510,7 +625,10 @@ struct UtilityProbeDraw
 		GPUParticlesUtilityProbe::BeforeDraw(context);
 		if (particleShadowHooksInstalled)
 			ParticleShadowRuntime::BeforeDraw(context);
+		ObserveSurfaceShadowReceiverDraw(context, DeferredSurfaceShadowReceiver::DrawKind::Direct, count);
+		MirrorSurfaceDecalNativeDraw(context, func, count, start);
 		func(context, count, start);
+		GPUParticlesUtilityProbe::AfterDraw(context);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };
@@ -521,30 +639,241 @@ struct UtilityProbeDrawIndexed
 		GPUParticlesUtilityProbe::BeforeDraw(context);
 		if (particleShadowHooksInstalled)
 			ParticleShadowRuntime::BeforeDraw(context);
+		ObserveSurfaceShadowReceiverDraw(context, DeferredSurfaceShadowReceiver::DrawKind::Indexed, count);
+		MirrorSurfaceDecalNativeDraw(context, func, count, start, base);
 		func(context, count, start, base);
+		globals::features::gpuParticles.OnSceneMeshDrawIndexed(
+			context, +[](ID3D11DeviceContext* c, UINT n, UINT s, INT b) { UtilityProbeDrawIndexed::func(c, n, s, b); }, count, start, base);
+		GPUParticlesUtilityProbe::AfterDraw(context);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };
 
 struct UtilityProbeDrawInstanced
 {
- static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, UINT e) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); func(c,a,b,d,e); }
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, UINT e) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); ObserveSurfaceShadowReceiverDraw(c, DeferredSurfaceShadowReceiver::DrawKind::Instanced, a, b); MirrorSurfaceDecalNativeDraw(c, func, a, b, d, e); func(c,a,b,d,e); GPUParticlesUtilityProbe::AfterDraw(c); }
  static inline REL::Relocation<decltype(thunk)> func;
 };
 struct UtilityProbeDrawIndexedInstanced
 {
- static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, INT e, UINT f) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); func(c,a,b,d,e,f); }
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, INT e, UINT f) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); ObserveSurfaceShadowReceiverDraw(c, DeferredSurfaceShadowReceiver::DrawKind::IndexedInstanced, a, b); MirrorSurfaceDecalNativeDraw(c, func, a, b, d, e, f); func(c,a,b,d,e,f); GPUParticlesUtilityProbe::AfterDraw(c); }
  static inline REL::Relocation<decltype(thunk)> func;
 };
 struct UtilityProbeDrawAuto
 {
- static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); func(c); }
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); ObserveSurfaceShadowReceiverDraw(c, DeferredSurfaceShadowReceiver::DrawKind::Auto, 0); MirrorSurfaceDecalNativeDraw(c, func); func(c); GPUParticlesUtilityProbe::AfterDraw(c); }
  static inline REL::Relocation<decltype(thunk)> func;
 };
 template<int Tag> struct UtilityProbeDrawIndirect
 {
- static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT offset) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); func(c,b,offset); }
+ static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT offset) { GPUParticlesUtilityProbe::BeforeDraw(c); if (particleShadowHooksInstalled) ParticleShadowRuntime::BeforeDraw(c); ObserveSurfaceShadowReceiverDraw(c, Tag == 39 ? DeferredSurfaceShadowReceiver::DrawKind::IndexedIndirect : DeferredSurfaceShadowReceiver::DrawKind::Indirect, 0); MirrorSurfaceDecalNativeDraw(c, func, b, offset); func(c,b,offset); GPUParticlesUtilityProbe::AfterDraw(c); }
  static inline REL::Relocation<decltype(thunk)> func;
+};
+
+static void ObserveSurfaceReceiverWrite(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource = UINT(-1)) noexcept
+{
+	GPUParticlesSunShadow::ObserveWrite(context, resource, subresource);
+	auto& receiver = globals::deferred->GetSurfaceShadowReceiver();
+	if (receiver.Active()) receiver.ObserveWrite(context, globals::state->frameCount, resource);
+}
+static void ObserveSurfaceReceiverViewWrite(ID3D11DeviceContext* context, ID3D11View* view, bool invalidateSun = true) noexcept
+{
+	if (invalidateSun) GPUParticlesSunShadow::ObserveViewWrite(context, view);
+	auto& receiver = globals::deferred->GetSurfaceShadowReceiver();
+	if (!receiver.Active()) return;
+	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+	if (view) view->GetResource(&resource);
+	receiver.ObserveWrite(context, globals::state->frameCount, resource.Get());
+}
+struct SurfaceReceiverClearRenderTarget
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11RenderTargetView* view, const FLOAT colour[4])
+	{
+		func(context, view, colour);
+		auto& receiver = globals::deferred->GetSurfaceShadowReceiver();
+		if (receiver.Active()) receiver.ObserveClearRenderTarget(context, globals::state->frameCount, view, colour);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+template<class Value> struct SurfaceReceiverClearUnorderedAccess
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11UnorderedAccessView* view, const Value values[4])
+	{
+		ObserveSurfaceReceiverViewWrite(context, view); func(context, view, values);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverDispatch
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, UINT x, UINT y, UINT z)
+	{
+		auto& receiver = globals::deferred->GetSurfaceShadowReceiver();
+		if (receiver.Active() && x && y && z) receiver.ObserveDispatch(context, globals::state->frameCount);
+		func(context, x, y, z);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverDispatchIndirect
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11Buffer* arguments, UINT offset)
+	{
+		auto& receiver = globals::deferred->GetSurfaceShadowReceiver();
+		if (receiver.Active()) receiver.ObserveDispatch(context, globals::state->frameCount);
+		func(context, arguments, offset);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverCopyStructureCount
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11Buffer* destination, UINT offset, ID3D11UnorderedAccessView* source)
+	{
+		ObserveSurfaceReceiverWrite(context, destination); func(context, destination, offset, source);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverGenerateMips
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11ShaderResourceView* view)
+	{
+		ObserveSurfaceReceiverViewWrite(context, view); func(context, view);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+static Microsoft::WRL::ComPtr<ID3D11Buffer> surfaceReceiverMappedCamera;
+static ID3D11DeviceContext* surfaceReceiverMapContext = nullptr;
+static uint32_t surfaceReceiverMapFrame = 0;
+struct SurfaceReceiverTechniqueMapWitness
+{
+	Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+	ID3D11DeviceContext* context = nullptr;
+	uint32_t frame = 0;
+	uint64_t addressIdentity = 0;
+};
+static std::array<SurfaceReceiverTechniqueMapWitness, 16> surfaceReceiverTechniqueMaps;
+static uint64_t SurfaceReceiverMapIdentity(const void* address) noexcept
+{
+	// An identity token only: never retained/reinterpreted as a mapped data pointer.
+	uint64_t value = reinterpret_cast<uintptr_t>(address);
+	value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ull;
+	value = (value ^ (value >> 27)) * 0x94d049bb133111ebull;
+	return value ^ (value >> 31);
+}
+struct SurfaceReceiverMap
+{
+	static HRESULT STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* mapped)
+	{
+		const HRESULT result = func(context, resource, subresource, type, flags, mapped);
+		if (SUCCEEDED(result) && type != D3D11_MAP_READ) {
+			auto& receiver = globals::deferred->GetSurfaceShadowReceiver();
+			if (receiver.Active()) {
+				receiver.ObserveMapWrite(context, globals::state->frameCount, resource);
+				auto* pixel = globals::game::currentPixelShader ? *globals::game::currentPixelShader : nullptr;
+				if (subresource == 0 && pixel && resource == reinterpret_cast<ID3D11Buffer*>(pixel->constantBuffers[0].buffer)) {
+					SurfaceReceiverTechniqueMapWitness* witness = nullptr;
+					for (auto& entry : surfaceReceiverTechniqueMaps) if (!entry.buffer || entry.buffer.Get() == resource) { witness = &entry; break; }
+					if (!witness) receiver.Invalidate();
+					else {
+						witness->buffer = reinterpret_cast<ID3D11Buffer*>(pixel->constantBuffers[0].buffer);
+						witness->context = context; witness->frame = globals::state->frameCount;
+						witness->addressIdentity = SurfaceReceiverMapIdentity(mapped ? mapped->pData : nullptr);
+					}
+				}
+			}
+			if (subresource == 0 && resource == *globals::game::perFrame.get()) {
+				// Resource identity only. No mapped address is retained by this feature.
+				surfaceReceiverMappedCamera = *globals::game::perFrame.get();
+				surfaceReceiverMapContext = context; surfaceReceiverMapFrame = globals::state->frameCount;
+			}
+		}
+		return result;
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverUnmap
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource)
+	{
+		const bool camera = subresource == 0 && surfaceReceiverMappedCamera.Get() == resource && surfaceReceiverMapContext == context;
+		auto& receiver = globals::deferred->GetSurfaceShadowReceiver();
+		for (auto& witness : surfaceReceiverTechniqueMaps) {
+			if (subresource != 0 || witness.buffer.Get() != resource || witness.context != context) continue;
+			auto* pixel = globals::game::currentPixelShader ? *globals::game::currentPixelShader : nullptr;
+			if (receiver.Active() && pixel && reinterpret_cast<ID3D11Buffer*>(pixel->constantBuffers[0].buffer) == resource &&
+				pixel->constantBuffers[0].data && SurfaceReceiverMapIdentity(pixel->constantBuffers[0].data) == witness.addressIdentity) {
+				D3D11_BUFFER_DESC description{}; witness.buffer->GetDesc(&description);
+				receiver.PublishTechniqueUpload(context, witness.frame, pixel, witness.buffer.Get(), pixel->constantBuffers[0].data, description.ByteWidth);
+			} else if (receiver.Active()) receiver.Invalidate();
+			witness = {};
+		}
+		func(context, resource, subresource);
+		if (camera) {
+			// Globals' existing Map/Unmap chain has copied the upload before its Unmap returns.
+			globals::deferred->GetSurfaceShadowReceiver().PublishCameraUpload(context, surfaceReceiverMapFrame,
+				surfaceReceiverMappedCamera.Get(), &globals::game::frameBufferCached.data, sizeof(globals::FrameBuffer));
+			surfaceReceiverMappedCamera.Reset(); surfaceReceiverMapContext = nullptr;
+		}
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverCopySubresourceRegion1
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext1* context, ID3D11Resource* destination, UINT subresource, UINT x, UINT y, UINT z, ID3D11Resource* source, UINT sourceSubresource, const D3D11_BOX* box, UINT flags)
+	{
+		GPUParticlesSunShadow::BeforeCopy(context, source, sourceSubresource);
+		ObserveSurfaceReceiverWrite(context, destination, subresource); func(context, destination, subresource, x, y, z, source, sourceSubresource, box, flags);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverUpdateSubresource1
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext1* context, ID3D11Resource* destination, UINT subresource, const D3D11_BOX* box, const void* data, UINT rowPitch, UINT depthPitch, UINT flags)
+	{
+		ObserveSurfaceReceiverWrite(context, destination, subresource); func(context, destination, subresource, box, data, rowPitch, depthPitch, flags);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverDiscardResource
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext1* context, ID3D11Resource* resource)
+	{
+		ObserveSurfaceReceiverWrite(context, resource); func(context, resource);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverDiscardView
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext1* context, ID3D11View* view)
+	{
+		ObserveSurfaceReceiverViewWrite(context, view); func(context, view);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverClearView
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext1* context, ID3D11View* view, const FLOAT colour[4], const D3D11_RECT* rectangles, UINT count)
+	{
+		ObserveSurfaceReceiverViewWrite(context, view); func(context, view, colour, rectangles, count);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverDiscardView1
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext1* context, ID3D11View* view, const D3D11_RECT* rectangles, UINT count)
+	{
+		ObserveSurfaceReceiverViewWrite(context, view); func(context, view, rectangles, count);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+struct SurfaceReceiverSwapContextState
+{
+	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext1* context, ID3DDeviceContextState* state, ID3DDeviceContextState** previous)
+	{
+		auto& receiver = globals::deferred->GetSurfaceShadowReceiver();
+		if (receiver.Active()) receiver.UnknownCommands(context, globals::state->frameCount);
+		GPUParticlesSunShadow::ObserveWrite(context, nullptr);
+		func(context, state, previous);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
 };
 
 struct ParticleShadowClearDepthStencilView
@@ -553,7 +882,9 @@ struct ParticleShadowClearDepthStencilView
 	{
 		if (particleShadowHooksInstalled)
 			ParticleShadowRuntime::BeforeClear(context, view, flags);
+		if (flags & D3D11_CLEAR_DEPTH) ObserveSurfaceReceiverViewWrite(context, view, false);
 		func(context, view, flags, depth, stencil);
+		GPUParticlesSunShadow::ObserveClear(context, view, flags, depth);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };
@@ -562,8 +893,10 @@ struct ParticleShadowCopySubresourceRegion
 {
 	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11Resource* destination, UINT destinationSubresource, UINT destinationX, UINT destinationY, UINT destinationZ, ID3D11Resource* source, UINT sourceSubresource, const D3D11_BOX* sourceBox)
 	{
+		GPUParticlesSunShadow::BeforeCopy(context, source, sourceSubresource);
 		if (particleShadowHooksInstalled)
 			ParticleShadowRuntime::BeforeWrite(context, destination);
+		ObserveSurfaceReceiverWrite(context, destination, destinationSubresource);
 		func(context, destination, destinationSubresource, destinationX, destinationY, destinationZ, source, sourceSubresource, sourceBox);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
@@ -573,8 +906,10 @@ struct ParticleShadowCopyResource
 {
 	static void STDMETHODCALLTYPE thunk(ID3D11DeviceContext* context, ID3D11Resource* destination, ID3D11Resource* source)
 	{
+		GPUParticlesSunShadow::BeforeCopy(context, source);
 		if (particleShadowHooksInstalled)
 			ParticleShadowRuntime::BeforeWrite(context, destination);
+		ObserveSurfaceReceiverWrite(context, destination);
 		func(context, destination, source);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
@@ -586,6 +921,7 @@ struct ParticleShadowUpdateSubresource
 	{
 		if (particleShadowHooksInstalled)
 			ParticleShadowRuntime::BeforeWrite(context, destination);
+		ObserveSurfaceReceiverWrite(context, destination, destinationSubresource);
 		func(context, destination, destinationSubresource, destinationBox, sourceData, sourceRowPitch, sourceDepthPitch);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
@@ -597,6 +933,7 @@ struct ParticleShadowResolveSubresource
 	{
 		if (particleShadowHooksInstalled)
 			ParticleShadowRuntime::BeforeWrite(context, destination);
+		ObserveSurfaceReceiverWrite(context, destination, destinationSubresource);
 		func(context, destination, destinationSubresource, source, sourceSubresource, format);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
@@ -608,6 +945,9 @@ struct ParticleShadowExecuteCommandList
 	{
 		if (particleShadowHooksInstalled)
 			ParticleShadowRuntime::UnknownCommands(context);
+		auto& receiver = globals::deferred->GetSurfaceShadowReceiver();
+		if (receiver.Active()) receiver.UnknownCommands(context, globals::state->frameCount);
+		GPUParticlesSunShadow::ObserveWrite(context, nullptr);
 		func(context, commands, restoreContextState);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
@@ -708,12 +1048,17 @@ namespace Hooks
 			HDRDisplay::InstallSwapChainPresentHooks(globals::d3d::swapChain);
 			stl::detour_vfunc<8, IDXGISwapChain_Present>(globals::d3d::swapChain);
 
-			auto shaderCache = globals::shaderCache;
-			if (shaderCache->IsDump()) {
-				stl::detour_vfunc<12, ID3D11Device_CreateVertexShader>(globals::d3d::device);
-			}
+			// Production shader metadata is never gated by IsDump; the old dump map still is.
+			stl::detour_vfunc<12, ID3D11Device_CreateVertexShader>(globals::d3d::device);
+			stl::detour_vfunc<13, SurfaceReceiverCreateShader<Util::D3D11ShaderMetadata::Stage::Geometry, ID3D11GeometryShader>>(globals::d3d::device);
+			stl::detour_vfunc<14, SurfaceReceiverCreateGeometryShaderWithStreamOutput>(globals::d3d::device);
 			stl::detour_vfunc<15, ID3D11Device_CreatePixelShader>(globals::d3d::device);
+			stl::detour_vfunc<16, SurfaceReceiverCreateShader<Util::D3D11ShaderMetadata::Stage::Hull, ID3D11HullShader>>(globals::d3d::device);
+			stl::detour_vfunc<17, SurfaceReceiverCreateShader<Util::D3D11ShaderMetadata::Stage::Domain, ID3D11DomainShader>>(globals::d3d::device);
 			particleShadowHooksInstalled = false;
+			GPUParticlesSunShadow::SetHooksInstalled(false);
+			globals::deferred->GetSurfaceShadowReceiver().SetDrawHooksInstalled(false);
+			globals::deferred->GetSurfaceShadowReceiver().SetWriteHooksInstalled(false);
 			ParticleShadowRuntime::PublishHookMask(0);
 			stl::detour_vfunc<12, UtilityProbeDrawIndexed>(globals::d3d::context);
 			stl::detour_vfunc<13, UtilityProbeDraw>(globals::d3d::context);
@@ -722,12 +1067,41 @@ namespace Hooks
 			stl::detour_vfunc<38, UtilityProbeDrawAuto>(globals::d3d::context);
 			stl::detour_vfunc<39, UtilityProbeDrawIndirect<39>>(globals::d3d::context);
 			stl::detour_vfunc<40, UtilityProbeDrawIndirect<40>>(globals::d3d::context);
+			globals::deferred->GetSurfaceShadowReceiver().SetDrawHooksInstalled(
+				UtilityProbeDrawIndexed::func.address() && UtilityProbeDraw::func.address() &&
+				UtilityProbeDrawIndexedInstanced::func.address() && UtilityProbeDrawInstanced::func.address() &&
+				UtilityProbeDrawAuto::func.address() && UtilityProbeDrawIndirect<39>::func.address() &&
+				UtilityProbeDrawIndirect<40>::func.address());
 			stl::detour_vfunc<46, ParticleShadowCopySubresourceRegion>(globals::d3d::context);
 			stl::detour_vfunc<47, ParticleShadowCopyResource>(globals::d3d::context);
 			stl::detour_vfunc<48, ParticleShadowUpdateSubresource>(globals::d3d::context);
 			stl::detour_vfunc<53, ParticleShadowClearDepthStencilView>(globals::d3d::context);
 			stl::detour_vfunc<57, ParticleShadowResolveSubresource>(globals::d3d::context);
 			stl::detour_vfunc<58, ParticleShadowExecuteCommandList>(globals::d3d::context);
+			stl::detour_vfunc<41, SurfaceReceiverDispatch>(globals::d3d::context);
+			stl::detour_vfunc<42, SurfaceReceiverDispatchIndirect>(globals::d3d::context);
+			stl::detour_vfunc<49, SurfaceReceiverCopyStructureCount>(globals::d3d::context);
+			stl::detour_vfunc<50, SurfaceReceiverClearRenderTarget>(globals::d3d::context);
+			stl::detour_vfunc<51, SurfaceReceiverClearUnorderedAccess<UINT>>(globals::d3d::context);
+			stl::detour_vfunc<52, SurfaceReceiverClearUnorderedAccess<FLOAT>>(globals::d3d::context);
+			stl::detour_vfunc<54, SurfaceReceiverGenerateMips>(globals::d3d::context);
+			Microsoft::WRL::ComPtr<ID3D11DeviceContext1> receiverContext1;
+			const HRESULT receiverContext1Status = globals::d3d::context->QueryInterface(IID_PPV_ARGS(&receiverContext1));
+			bool receiverExtendedWrites = receiverContext1Status == E_NOINTERFACE;
+			if (SUCCEEDED(receiverContext1Status)) {
+				stl::detour_vfunc<115, SurfaceReceiverCopySubresourceRegion1>(receiverContext1.Get());
+				stl::detour_vfunc<116, SurfaceReceiverUpdateSubresource1>(receiverContext1.Get());
+				stl::detour_vfunc<117, SurfaceReceiverDiscardResource>(receiverContext1.Get());
+				stl::detour_vfunc<118, SurfaceReceiverDiscardView>(receiverContext1.Get());
+				stl::detour_vfunc<131, SurfaceReceiverSwapContextState>(receiverContext1.Get());
+				stl::detour_vfunc<132, SurfaceReceiverClearView>(receiverContext1.Get());
+				stl::detour_vfunc<133, SurfaceReceiverDiscardView1>(receiverContext1.Get());
+				receiverExtendedWrites = SurfaceReceiverCopySubresourceRegion1::func.address() && SurfaceReceiverUpdateSubresource1::func.address() &&
+					SurfaceReceiverDiscardResource::func.address() && SurfaceReceiverDiscardView::func.address() &&
+					SurfaceReceiverSwapContextState::func.address() && SurfaceReceiverClearView::func.address() && SurfaceReceiverDiscardView1::func.address();
+			}
+			// Context2 tiled writes cannot address admitted non-tiled resources. Device3 CPU
+			// texture writes likewise require CPU-accessible layouts excluded by the lease.
 			particleShadowHooksInstalled =
 				UtilityProbeDrawIndexed::func.address() && UtilityProbeDraw::func.address() &&
 				UtilityProbeDrawIndexedInstanced::func.address() && UtilityProbeDrawInstanced::func.address() &&
@@ -750,6 +1124,7 @@ namespace Hooks
 				(uint32_t{ !!ParticleShadowClearDepthStencilView::func.address() } << 10) |
 				(uint32_t{ !!ParticleShadowResolveSubresource::func.address() } << 11) |
 				(uint32_t{ !!ParticleShadowExecuteCommandList::func.address() } << 12));
+			GPUParticlesSunShadow::SetHooksInstalled(particleShadowHooksInstalled && receiverExtendedWrites);
 			if (particleShadowHooksInstalled)
 				logger::info("[ParticleShadow] base draw/write hooks installed for current immediate context (no all-context coverage claim)");
 			else
@@ -758,6 +1133,17 @@ namespace Hooks
 			stl::detour_vfunc<23, ID3D11Device_CreateSamplerState>(globals::d3d::device);
 
 			globals::InstallD3DHooks(globals::d3d::context);
+			stl::detour_vfunc<14, SurfaceReceiverMap>(globals::d3d::context);
+			stl::detour_vfunc<15, SurfaceReceiverUnmap>(globals::d3d::context);
+			globals::deferred->GetSurfaceShadowReceiver().SetWriteHooksInstalled(receiverExtendedWrites &&
+				SurfaceReceiverMap::func.address() && SurfaceReceiverUnmap::func.address() &&
+				ParticleShadowCopySubresourceRegion::func.address() && ParticleShadowCopyResource::func.address() &&
+				ParticleShadowUpdateSubresource::func.address() && ParticleShadowClearDepthStencilView::func.address() &&
+				ParticleShadowResolveSubresource::func.address() && ParticleShadowExecuteCommandList::func.address() &&
+				SurfaceReceiverDispatch::func.address() && SurfaceReceiverDispatchIndirect::func.address() &&
+				SurfaceReceiverCopyStructureCount::func.address() && SurfaceReceiverClearRenderTarget::func.address() &&
+				SurfaceReceiverClearUnorderedAccess<UINT>::func.address() && SurfaceReceiverClearUnorderedAccess<FLOAT>::func.address() &&
+				SurfaceReceiverGenerateMips::func.address());
 
 			globals::menu->Init();
 		}
@@ -957,6 +1343,7 @@ namespace Hooks
 						if (pixelShader) {
 							globals::d3d::context->PSSetShader(reinterpret_cast<ID3D11PixelShader*>(pixelShader->shader), NULL, NULL);
 							*globals::game::currentPixelShader = a_pixelShader;
+							PublishSurfaceReceiverPixelBinding(a_pixelShader, pixelShader);
 							return;
 						}
 					}
@@ -967,6 +1354,7 @@ namespace Hooks
 
 			if (a_pixelShader)
 				globals::d3d::context->PSSetShader(reinterpret_cast<ID3D11PixelShader*>(a_pixelShader->shader), NULL, NULL);
+			PublishSurfaceReceiverPixelBinding(a_pixelShader, a_pixelShader);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};

@@ -1,18 +1,21 @@
 #pragma once
 
 #include "Buffer.h"
+#include "DynamicCubemapSpecularPublication.h"
 
 /** @brief Lifetime of the environment source, independent of ordinary cubemap updates. */
 struct DynamicCubemapSourceEpoch
 {
 	unsigned generation = 0;
 	bool initialized = false;
+	DynamicCubemapSpecular::Publication specular;
 
 	/** @brief Invalidates projections of the old source, even if a recapture finishes this frame. */
 	void Invalidate()
 	{
 		++generation;
 		initialized = false;
+		specular.Invalidate();
 	}
 	/** @brief Publishes completion of the existing base capture/inference/copy task. */
 	void MarkInitialized() { initialized = true; }
@@ -215,5 +218,18 @@ bool HasShaderDefine(RE::BSShader::Type) override { return true; };
 
 	ID3D11ComputeShader* GetComputeShaderBC6HEncode();
 
+	/** @brief Strong refs authorized by complete ordered filter/encode/copy submission in the current source epoch. */
+	struct SpecularInputs
+	{
+		std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 2> views;
+		unsigned generation = 0;
+		bool complete = false;
+	};
+	/** @brief Returns t30/t31 or two null refs; allocation and a new capture alone never authorize them. */
+	SpecularInputs GetParticleSpecularResources();
+
 	virtual bool IsCore() const override { return true; };
+private:
+	DynamicCubemapSpecular::Identity SpecularIdentity(bool reflections) const noexcept;
+	bool ObserveSpecularDevice() noexcept;
 };

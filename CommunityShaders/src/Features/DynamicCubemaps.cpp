@@ -13,6 +13,83 @@
 
 constexpr auto MIPLEVELS = 9;
 
+// Metadata queries only: no dispatch, resource creation, Map, fence or readback.
+static bool SpecularTextureDescription(Texture2D* texture, D3D11_TEXTURE2D_DESC& description) noexcept
+{
+	if (!texture || !texture->resource) return false;
+	winrt::com_ptr<ID3D11Texture2D> resource;
+	if (FAILED(texture->resource->QueryInterface(IID_PPV_ARGS(resource.put())))) return false;
+	resource->GetDesc(&description);
+	return true;
+}
+static bool SpecularUavMatches(ID3D11UnorderedAccessView* view, ID3D11Resource* expected, uint32_t mip) noexcept
+{
+	if (!view || !expected) return false;
+	winrt::com_ptr<ID3D11Resource> resource;
+	view->GetResource(resource.put());
+	D3D11_UNORDERED_ACCESS_VIEW_DESC description{};
+	view->GetDesc(&description);
+	return resource.get() == expected && description.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2DARRAY &&
+		description.Texture2DArray.MipSlice == mip && description.Texture2DArray.FirstArraySlice == 0 && description.Texture2DArray.ArraySize == 6;
+}
+static bool SpecularSrvMatches(ID3D11ShaderResourceView* view, ID3D11Resource* expected, uint32_t mips, bool array) noexcept
+{
+	if (!view || !expected) return false;
+	winrt::com_ptr<ID3D11Resource> resource;
+	view->GetResource(resource.put());
+	D3D11_SHADER_RESOURCE_VIEW_DESC description{};
+	view->GetDesc(&description);
+	if (resource.get() != expected) return false;
+	if (array) return description.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY && description.Texture2DArray.MostDetailedMip == 0 &&
+		description.Texture2DArray.MipLevels == mips && description.Texture2DArray.FirstArraySlice == 0 && description.Texture2DArray.ArraySize == 6;
+	return description.ViewDimension == D3D11_SRV_DIMENSION_TEXTURECUBE && description.TextureCube.MostDetailedMip == 0 && description.TextureCube.MipLevels == mips;
+}
+
+DynamicCubemapSpecular::Identity DynamicCubemaps::SpecularIdentity(bool reflections) const noexcept
+{
+	auto filtered = reflections ? envReflectionsTexture : envTexture;
+	auto target = reflections ? envReflectionsTextureBC6H : envTextureBC6H;
+	DynamicCubemapSpecular::Identity identity{};
+	identity.generation = environmentSourceEpoch.generation;
+	identity.filterMips = MIPLEVELS;
+	identity.encodedMips = bc6hMipLevels;
+	D3D11_TEXTURE2D_DESC source{}, destination{}, inferred{}, scratch{};
+	if (!SpecularTextureDescription(filtered, source) || !SpecularTextureDescription(target, destination) ||
+		!SpecularTextureDescription(envInferredTexture, inferred) || !SpecularTextureDescription(bc6hScratchTexture, scratch)) return identity;
+	identity.filtered = reinterpret_cast<uintptr_t>(filtered->resource.get());
+	identity.target = reinterpret_cast<uintptr_t>(target->resource.get());
+	identity.inferred = reinterpret_cast<uintptr_t>(envInferredTexture->resource.get());
+	identity.scratch = reinterpret_cast<uintptr_t>(bc6hScratchTexture->resource.get());
+	identity.resourcesValid = source.Width == (1u << (MIPLEVELS - 1)) && source.Height == source.Width && source.MipLevels == MIPLEVELS && source.ArraySize == 6 &&
+		inferred.Width == source.Width && inferred.Height == source.Height && inferred.MipLevels == source.MipLevels && inferred.ArraySize == 6 && inferred.Format == source.Format &&
+		destination.Width == source.Width && destination.Height == source.Height && destination.ArraySize == 6 && destination.Format == DXGI_FORMAT_BC6H_UF16 &&
+		bc6hMipLevels == MIPLEVELS - 2 && bc6hMipLevels <= std::size(bc6hScratchUAVs) && destination.MipLevels == bc6hMipLevels &&
+		scratch.MipLevels == bc6hMipLevels && scratch.Width == source.Width / 4 && scratch.Height == source.Height / 4 && scratch.ArraySize == 6 && scratch.Format == DXGI_FORMAT_R32G32B32A32_UINT &&
+		source.SampleDesc.Count == 1 && destination.SampleDesc.Count == 1 && scratch.SampleDesc.Count == 1 && inferred.SampleDesc.Count == 1 &&
+		SpecularSrvMatches(target->srv.get(), target->resource.get(), bc6hMipLevels, false);
+	return identity;
+}
+bool DynamicCubemaps::ObserveSpecularDevice() noexcept
+{
+	if (!loaded || !globals::d3d::device || FAILED(globals::d3d::device->GetDeviceRemovedReason())) {
+		environmentSourceEpoch.specular.Invalidate();
+		return false;
+	}
+	return true;
+}
+DynamicCubemaps::SpecularInputs DynamicCubemaps::GetParticleSpecularResources()
+{
+	SpecularInputs inputs;
+	inputs.generation = environmentSourceEpoch.generation;
+	if (!ObserveSpecularDevice()) return inputs;
+	const auto base = SpecularIdentity(false), reflection = SpecularIdentity(true);
+	if (!environmentSourceEpoch.initialized || !environmentSourceEpoch.specular.PairReady(base, reflection, activeReflections)) return inputs;
+	inputs.views[0].copy_from((activeReflections ? envReflectionsTextureBC6H : envTextureBC6H)->srv.get());
+	inputs.views[1].copy_from(envTextureBC6H->srv.get());
+	inputs.complete = true;
+	return inputs;
+}
+
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	DynamicCubemaps::Settings,
 	EnabledSSR,
@@ -286,6 +363,8 @@ ID3D11ComputeShader* DynamicCubemaps::GetComputeShaderBC6HEncode()
 
 void DynamicCubemaps::UpdateCubemapCapture(bool a_reflections)
 {
+	environmentSourceEpoch.specular.BeginCapture(a_reflections, environmentSourceEpoch.generation);
+	DynamicCubemapSpecular::Observation specularObservation(environmentSourceEpoch.specular, a_reflections);
 	auto renderer = globals::game::renderer;
 	auto context = globals::d3d::context;
 
@@ -308,6 +387,7 @@ void DynamicCubemaps::UpdateCubemapCapture(bool a_reflections)
 		uavs[2] = envCapturePositionTexture->uav.get();
 	}
 
+	const bool specularCaptureViews = uavs[0] && uavs[1] && uavs[2] && srvs[0] && srvs[1];
 	if (resetCapture[index]) {
 		float clearColor[4]{ 0, 0, 0, 0 };
 		context->ClearUnorderedAccessViewFloat(uavs[0], clearColor);
@@ -356,6 +436,11 @@ void DynamicCubemaps::UpdateCubemapCapture(bool a_reflections)
 
 	ID3D11SamplerState* nullSampler = { nullptr };
 	context->CSSetSamplers(0, 1, &nullSampler);
+	const bool captureShader = a_reflections ? (fakeReflections ? updateCubemapFakeReflectionsCS : updateCubemapReflectionsCS) != nullptr : updateCubemapCS != nullptr;
+	environmentSourceEpoch.specular.CaptureSubmitted(a_reflections, environmentSourceEpoch.generation,
+		ObserveSpecularDevice() && captureShader && updateCubemapCB && updateCubemapCB->CB() && computeSampler &&
+		specularCaptureViews && (a_reflections ? envCaptureReflectionsTexture : envCaptureTexture)->srv.get());
+	specularObservation.Finish();
 }
 
 /**
@@ -365,6 +450,7 @@ void DynamicCubemaps::UpdateCubemapCapture(bool a_reflections)
  */
 void DynamicCubemaps::Inferrence(bool a_reflections)
 {
+	DynamicCubemapSpecular::Observation specularObservation(environmentSourceEpoch.specular, a_reflections);
 	auto renderer = globals::game::renderer;
 	auto context = globals::d3d::context;
 
@@ -378,6 +464,7 @@ void DynamicCubemaps::Inferrence(bool a_reflections)
 	auto& cubemap = renderer->GetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS];
 
 	ID3D11ShaderResourceView* srvs[3] = { (a_reflections ? envCaptureReflectionsTexture : envCaptureTexture)->srv.get(), cubemap.SRV, defaultCubemap };
+	const bool specularInferenceViews = uav && srvs[0] && srvs[1] && srvs[2];
 	context->CSSetShaderResources(0, 3, srvs);
 
 	context->CSSetSamplers(0, 1, &computeSampler);
@@ -401,6 +488,10 @@ void DynamicCubemaps::Inferrence(bool a_reflections)
 
 	ID3D11SamplerState* sampler = nullptr;
 	context->CSSetSamplers(0, 1, &sampler);
+	const bool inferenceShader = a_reflections ? (fakeReflections ? inferCubemapFakeReflectionsCS : inferCubemapReflectionsCS) != nullptr : inferCubemapCS != nullptr;
+	environmentSourceEpoch.specular.InferenceSubmitted(a_reflections, environmentSourceEpoch.generation,
+		ObserveSpecularDevice() && inferenceShader && specularInferenceViews && computeSampler);
+	specularObservation.Finish();
 }
 
 /**
@@ -415,6 +506,10 @@ void DynamicCubemaps::Inferrence(bool a_reflections)
  */
 void DynamicCubemaps::Irradiance(bool a_reflections, uint32_t a_startLevel, uint32_t a_endLevel, bool a_doSetup)
 {
+	DynamicCubemapSpecular::Observation specularObservation(environmentSourceEpoch.specular, a_reflections);
+	const auto specularIdentity = SpecularIdentity(a_reflections);
+	if (a_doSetup) environmentSourceEpoch.specular.BeginSetup(a_reflections, specularIdentity);
+	if (a_startLevel < 1 || a_startLevel > a_endLevel || a_endLevel > MIPLEVELS) environmentSourceEpoch.specular.Fail(a_reflections);
 	auto context = globals::d3d::context;
 
 	if (a_doSetup) {
@@ -431,6 +526,8 @@ void DynamicCubemaps::Irradiance(bool a_reflections, uint32_t a_startLevel, uint
 
 		auto srv = envInferredTexture->srv.get();
 		context->GenerateMips(srv);
+		environmentSourceEpoch.specular.SetupSubmitted(a_reflections, specularIdentity,
+			ObserveSpecularDevice() && SpecularSrvMatches(srv, envInferredTexture->resource.get(), MIPLEVELS, false));
 	}
 
 	// Compute pre-filtered specular environment map for the requested mip range.
@@ -438,7 +535,8 @@ void DynamicCubemaps::Irradiance(bool a_reflections, uint32_t a_startLevel, uint
 		auto srv = envInferredTexture->srv.get();
 		context->CSSetShaderResources(0, 1, &srv);
 		context->CSSetSamplers(0, 1, &computeSampler);
-		context->CSSetShader(GetComputeShaderSpecularIrradiance(), nullptr, 0);
+		auto* specularFilterShader = GetComputeShaderSpecularIrradiance();
+		context->CSSetShader(specularFilterShader, nullptr, 0);
 
 		ID3D11Buffer* buffer = spmapCB->CB();
 		context->CSSetConstantBuffers(0, 1, &buffer);
@@ -466,6 +564,10 @@ void DynamicCubemaps::Irradiance(bool a_reflections, uint32_t a_startLevel, uint
 
 			context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 			context->Dispatch(numGroups, numGroups, 6);
+			environmentSourceEpoch.specular.FilterSubmitted(a_reflections, specularIdentity, level,
+				ObserveSpecularDevice() && specularFilterShader && computeSampler && buffer &&
+				SpecularSrvMatches(srv, envInferredTexture->resource.get(), MIPLEVELS, false) &&
+				SpecularUavMatches(uav, reinterpret_cast<ID3D11Resource*>(specularIdentity.filtered), level));
 		}
 		globals::profiler->EndPass();
 	}
@@ -480,10 +582,14 @@ void DynamicCubemaps::Irradiance(bool a_reflections, uint32_t a_startLevel, uint
 	context->CSSetShader(nullptr, 0, 0);
 	context->CSSetConstantBuffers(0, 1, &nullBuffer);
 	context->CSSetUnorderedAccessViews(0, 1, &nullUAV, nullptr);
+	specularObservation.Finish();
 }
 
 void DynamicCubemaps::CompressToBC6H(bool a_reflections)
 {
+	DynamicCubemapSpecular::Observation specularObservation(environmentSourceEpoch.specular, a_reflections);
+	const auto specularIdentity = SpecularIdentity(a_reflections);
+	environmentSourceEpoch.specular.BeginEncode(a_reflections, specularIdentity);
 	auto context = globals::d3d::context;
 
 	auto shader = GetComputeShaderBC6HEncode();
@@ -520,6 +626,9 @@ void DynamicCubemaps::CompressToBC6H(bool a_reflections)
 		std::uint32_t dispatchX = std::max(1u, (blocksX + 7) / 8);
 		std::uint32_t dispatchY = std::max(1u, (blocksY + 7) / 8);
 		context->Dispatch(dispatchX, dispatchY, 6);
+		environmentSourceEpoch.specular.EncodeSubmitted(a_reflections, specularIdentity, level,
+			ObserveSpecularDevice() && cb && SpecularSrvMatches(srcSRV, reinterpret_cast<ID3D11Resource*>(specularIdentity.filtered), MIPLEVELS, true) &&
+			SpecularUavMatches(bc6hScratchUAVs[level], reinterpret_cast<ID3D11Resource*>(specularIdentity.scratch), level));
 	}
 	globals::profiler->EndPass();
 
@@ -535,7 +644,11 @@ void DynamicCubemaps::CompressToBC6H(bool a_reflections)
 
 
 	auto dst = a_reflections ? envReflectionsTextureBC6H : envTextureBC6H;
+	environmentSourceEpoch.specular.BeginTargetWrite(a_reflections);
 	context->CopyResource(dst->resource.get(), bc6hScratchTexture->resource.get());
+	environmentSourceEpoch.specular.CopySubmitted(a_reflections, specularIdentity,
+		ObserveSpecularDevice() && SpecularIdentity(a_reflections) == specularIdentity);
+	specularObservation.Finish();
 }
 
 /**
@@ -836,6 +949,7 @@ void DynamicCubemaps::SetupResources()
 
 void DynamicCubemaps::Reset()
 {
+	if (!loaded) environmentSourceEpoch.specular.Invalidate();
 	activeReflections = globals::state->activeReflections;
 
 	if (globals::game::sky)

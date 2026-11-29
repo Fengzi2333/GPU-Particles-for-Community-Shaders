@@ -1,7 +1,8 @@
 #pragma once
+
+#include "../Utils/D3D11ScopedBindings.h"
+
 #include <array>
-#include <d3d11.h>
-#include <vector>
 #include <wrl/client.h>
 
 namespace GPUParticlesTransmittance
@@ -11,19 +12,10 @@ namespace GPUParticlesTransmittance
 	{
 		template <class T>
 		using Ptr = Microsoft::WRL::ComPtr<T>;
-		using GetViews = void (STDMETHODCALLTYPE ID3D11DeviceContext::*)(UINT, UINT, ID3D11ShaderResourceView**);
-		using SetViews = void (STDMETHODCALLTYPE ID3D11DeviceContext::*)(UINT, UINT, ID3D11ShaderResourceView* const*);
-		static constexpr std::array<GetViews, 6> getters{ &ID3D11DeviceContext::VSGetShaderResources, &ID3D11DeviceContext::HSGetShaderResources,
-			&ID3D11DeviceContext::DSGetShaderResources, &ID3D11DeviceContext::GSGetShaderResources, &ID3D11DeviceContext::PSGetShaderResources, &ID3D11DeviceContext::CSGetShaderResources };
-		static constexpr std::array<SetViews, 6> setters{ &ID3D11DeviceContext::VSSetShaderResources, &ID3D11DeviceContext::HSSetShaderResources,
-			&ID3D11DeviceContext::DSSetShaderResources, &ID3D11DeviceContext::GSSetShaderResources, &ID3D11DeviceContext::PSSetShaderResources, &ID3D11DeviceContext::CSSetShaderResources };
-		struct SavedView
-		{
-			UINT stage, slot;
-			Ptr<ID3D11ShaderResourceView> view;
-		};
+		using ShaderStage = Util::D3D11Bindings::ShaderStage;
 		ID3D11DeviceContext* context;
-		std::vector<SavedView> views;
+		bool surface;
+		Util::D3D11Bindings::SavedShaderResourceSlots views;
 #define GPUPARTICLES_SAVE_SHADER_MEMBERS(name, type)         \
 	Ptr<type> name;                                          \
 	std::array<ID3D11ClassInstance*, 256> name##Instances{}; \
@@ -37,7 +29,9 @@ namespace GPUParticlesTransmittance
 #undef GPUPARTICLES_SAVE_SHADER_MEMBERS
 		std::array<Ptr<ID3D11Buffer>, 3> constants;
 		Ptr<ID3D11Buffer> diagnosticConstants;
-		Ptr<ID3D11SamplerState> sampler;
+		std::array<Ptr<ID3D11Buffer>, 3> surfaceVertexConstants;
+		Ptr<ID3D11Buffer> surfaceGeometryConstants;
+		Ptr<ID3D11SamplerState> sampler, surfaceSampler;
 		std::array<Ptr<ID3D11RenderTargetView>, 8> targets;
 		std::array<Ptr<ID3D11UnorderedAccessView>, 8> graphicsOutputs, computeOutputs;
 		Ptr<ID3D11DepthStencilView> depthView;
@@ -49,10 +43,15 @@ namespace GPUParticlesTransmittance
 		UINT mask = 0, stencil = 0, viewportCount = 16;
 		Ptr<ID3D11DepthStencilState> depth;
 		std::array<D3D11_VIEWPORT, 16> viewports{};
-		static bool Touches(UINT stage, UINT slot)
+		static bool Touches(ShaderStage stage, UINT slot) noexcept
 		{
-			return (stage == 0 && (slot == 0 || slot == 1 || slot == 4)) ||
-			       (stage == 4 && (slot <= 3 || slot == 16 || (slot >= 20 && slot <= 23))) || (stage == 5 && slot == 0);
+			return (stage == ShaderStage::Vertex && (slot == 0 || slot == 1 || slot == 4)) ||
+			       (stage == ShaderStage::Pixel && (slot <= 3 || slot == 16 || (slot >= 20 && slot <= 23))) ||
+			       (stage == ShaderStage::Compute && slot == 0);
+		}
+		static bool TouchesSurface(ShaderStage stage, UINT slot) noexcept
+		{
+			return Touches(stage, slot) || (stage == ShaderStage::Vertex && ((slot >= 5 && slot <= 8) || (slot >= 11 && slot <= 15)));
 		}
 		template <class T, size_t N>
 		static std::array<T*, N> Raw(const std::array<Ptr<T>, N>& source)
@@ -64,26 +63,10 @@ namespace GPUParticlesTransmittance
 
 	public:
 		/** @brief Captures touched slots and aliases before L4 binds either owned texture for writing. */
-		Bindings(ID3D11DeviceContext* c, const std::array<ID3D11Resource*, 2>& outputs) : context(c)
+		Bindings(ID3D11DeviceContext* c, const std::array<ID3D11Resource*, 2>& outputs, bool withSurface = false) : context(c), surface(withSurface)
 		{
-			// Reserve before acquiring non-RAII class-instance arrays.
-			views.reserve(6 * 128);
-			for (UINT stage = 0; stage < 6; ++stage) {
-				std::array<ID3D11ShaderResourceView*, 128> raw{};
-				(c->*getters[stage])(0, 128, raw.data());
-				for (UINT slot = 0; slot < 128; ++slot) {
-					Ptr<ID3D11ShaderResourceView> view;
-					view.Attach(raw[slot]);
-					bool alias = false;
-					if (view) {
-						Ptr<ID3D11Resource> resource;
-						view->GetResource(&resource);
-						for (auto* output : outputs) alias |= output && resource.Get() == output;
-					}
-					if (Touches(stage, slot) || alias)
-						views.push_back({ stage, slot, std::move(view) });
-				}
-			}
+			// Keep the reads until the full snapshot is taken and the outputs are unbound.
+			views.Capture(c, outputs, Util::D3D11Bindings::ShaderResourceCapture::LeaveBound, surface ? TouchesSurface : Touches);
 #define GPUPARTICLES_GET_SHADER(stage, name) c->stage##GetShader(name.GetAddressOf(), name##Instances.data(), &name##Count);
 			GPUPARTICLES_GET_SHADER(VS, vertex)
 			GPUPARTICLES_GET_SHADER(HS, hull) GPUPARTICLES_GET_SHADER(DS, domain)
@@ -94,6 +77,13 @@ namespace GPUParticlesTransmittance
 			c->PSGetConstantBuffers(4, 1, &diagnosticConstants);
 			c->CSGetConstantBuffers(3, 1, &constants[2]);
 			c->PSGetSamplers(1, 1, &sampler);
+			if (surface) {
+				c->VSGetConstantBuffers(0, 1, &surfaceVertexConstants[0]);
+				c->VSGetConstantBuffers(2, 1, &surfaceVertexConstants[1]);
+				c->VSGetConstantBuffers(4, 1, &surfaceVertexConstants[2]);
+				c->GSGetConstantBuffers(3, 1, &surfaceGeometryConstants);
+				c->PSGetSamplers(2, 1, &surfaceSampler);
+			}
 			c->IAGetInputLayout(&layout);
 			c->IAGetPrimitiveTopology(&topology);
 			c->RSGetState(&raster);
@@ -109,8 +99,7 @@ namespace GPUParticlesTransmittance
 			c->CSGetUnorderedAccessViews(0, 8, uav);
 			for (UINT i = 0; i < 8; ++i) computeOutputs[i].Attach(uav[i]);
 			UnbindOutputs(c);
-			ID3D11ShaderResourceView* empty = nullptr;
-			for (auto& saved : views) (c->*setters[saved.stage])(saved.slot, 1, &empty);
+			views.Unbind(c);
 		}
 		/** @brief No shared guard ownership. */
 		Bindings(const Bindings&) = delete;
@@ -120,9 +109,8 @@ namespace GPUParticlesTransmittance
 		~Bindings()
 		{
 			UnbindOutputs(context);
-			ID3D11ShaderResourceView* empty = nullptr;
-			for (auto& saved : views) (context->*setters[saved.stage])(saved.slot, 1, &empty);
-			const UINT preserve[8]{ UINT(-1), UINT(-1), UINT(-1), UINT(-1), UINT(-1), UINT(-1), UINT(-1), UINT(-1) };
+			views.Unbind(context);
+			const auto* preserve = Util::D3D11Bindings::keepUnorderedAccessCounters.data();
 			auto rt = Raw(targets);
 			auto graphics = Raw(graphicsOutputs);
 			auto outputs = Raw(computeOutputs);
@@ -132,10 +120,7 @@ namespace GPUParticlesTransmittance
 					count = i + 1;
 			context->OMSetRenderTargetsAndUnorderedAccessViews(count, rt.data(), depthView.Get(), count, 8 - count, graphics.data() + count, preserve);
 			context->CSSetUnorderedAccessViews(0, 8, outputs.data(), preserve);
-			for (auto& saved : views) {
-				auto* raw = saved.view.Get();
-				(context->*setters[saved.stage])(saved.slot, 1, &raw);
-			}
+			views.Restore(context);
 			auto* cb = constants[0].Get();
 			context->VSSetConstantBuffers(3, 1, &cb);
 			cb = constants[1].Get();
@@ -146,6 +131,18 @@ namespace GPUParticlesTransmittance
 			context->CSSetConstantBuffers(3, 1, &cb);
 			auto* sm = sampler.Get();
 			context->PSSetSamplers(1, 1, &sm);
+			if (surface) {
+				cb = surfaceVertexConstants[0].Get();
+				context->VSSetConstantBuffers(0, 1, &cb);
+				cb = surfaceVertexConstants[1].Get();
+				context->VSSetConstantBuffers(2, 1, &cb);
+				cb = surfaceVertexConstants[2].Get();
+				context->VSSetConstantBuffers(4, 1, &cb);
+				cb = surfaceGeometryConstants.Get();
+				context->GSSetConstantBuffers(3, 1, &cb);
+				sm = surfaceSampler.Get();
+				context->PSSetSamplers(2, 1, &sm);
+			}
 #define GPUPARTICLES_RESTORE_SHADER(stage, name)                                \
 	context->stage##SetShader(name.Get(), name##Instances.data(), name##Count); \
 	for (UINT i = 0; i < name##Count; ++i) name##Instances[i]->Release();
@@ -172,12 +169,8 @@ namespace GPUParticlesTransmittance
 		{
 			// Reallocation occurs outside a guard. Remove old owned write-view aliases
 			// too, preserving all unrelated outputs and their hidden counters.
-			auto aliases = [&](ID3D11View* view) {
-				if (!view)
-					return false;
-				Ptr<ID3D11Resource> resource;
-				view->GetResource(&resource);
-				return (outputs[0] && resource.Get() == outputs[0]) || (outputs[1] && resource.Get() == outputs[1]);
+			const auto aliases = [&](ID3D11View* view) {
+				return Util::D3D11Bindings::AliasesResource(view, outputs);
 			};
 			ID3D11UnorderedAccessView* rawOutputs[8]{};
 			c->CSGetUnorderedAccessViews(0, 8, rawOutputs);
@@ -210,8 +203,7 @@ namespace GPUParticlesTransmittance
 					targetCount = slot + 1;
 			}
 			if (changed) {
-				const UINT preserve[8]{ UINT(-1), UINT(-1), UINT(-1), UINT(-1), UINT(-1), UINT(-1), UINT(-1), UINT(-1) };
-				c->OMSetRenderTargetsAndUnorderedAccessViews(targetCount, targets, depth, targetCount, 8 - targetCount, rawOutputs + targetCount, preserve);
+				c->OMSetRenderTargetsAndUnorderedAccessViews(targetCount, targets, depth, targetCount, 8 - targetCount, rawOutputs + targetCount, Util::D3D11Bindings::keepUnorderedAccessCounters.data());
 			}
 			for (auto* view : targets)
 				if (view)
@@ -221,23 +213,8 @@ namespace GPUParticlesTransmittance
 					view->Release();
 			if (depth)
 				depth->Release();
-			// Scan borrowed SRVs in all stages so diagnostic references cannot retain old textures.
-			for (UINT stage = 0; stage < 6; ++stage) {
-				ID3D11ShaderResourceView* raw[128]{};
-				(c->*getters[stage])(0, 128, raw);
-				for (UINT slot = 0; slot < 128; ++slot)
-					if (raw[slot]) {
-						Ptr<ID3D11Resource> resource;
-						raw[slot]->GetResource(&resource);
-						bool alias = false;
-						for (auto* output : outputs) alias |= output && resource.Get() == output;
-						if (alias) {
-							ID3D11ShaderResourceView* empty = nullptr;
-							(c->*setters[stage])(slot, 1, &empty);
-						}
-						raw[slot]->Release();
-					}
-			}
+			// Remove borrowed SRVs in all stages so diagnostic references cannot retain old textures.
+			Util::D3D11Bindings::SavedShaderResourceSlots::DetachAliases(c, outputs);
 		}
 	};
 }

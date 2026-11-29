@@ -57,6 +57,26 @@ public:
 	/** @brief Returns the depth blend compute shader, compiling on first use. */
 	ID3D11ComputeShader* GetDepthBlendShader();
 
+	/** @brief Compile/cache the opt-in final main-surface depth publisher once per device/cache lifetime; failures remain cached. */
+	ID3D11ComputeShader* GetFinalSceneDepthPublicationShader();
+
+	winrt::com_ptr<ID3D11ComputeShader> finalSceneDepthPublicationShader;
+	winrt::com_ptr<ID3D11Device> finalSceneDepthPublicationShaderDevice;
+	bool finalSceneDepthPublicationShaderAttempted = false;
+	/** @brief Preserve terrain min outside explicit frozen Off coverage in the early native receiver depth. */
+	ID3D11ComputeShader* GetMeshOffPrepassDepthShader();
+	winrt::com_ptr<ID3D11ComputeShader> meshOffPrepassDepthShader;
+	winrt::com_ptr<ID3D11Device> meshOffPrepassDepthShaderDevice;
+	bool meshOffPrepassDepthShaderAttempted = false;
+	/** @brief Exact successful early min/Off publication; pointer fields are address tokens, not held references. */
+	bool HasPrepassDepthPublication(uint32_t frame, ID3D11ShaderResourceView* mainDepth, bool requireOff) const noexcept;
+	uint32_t prepassDepthFrame = UINT32_MAX;
+	uint64_t prepassDepthGeneration = 0;
+	bool prepassDepthIncludesOff = false;
+	ID3D11ShaderResourceView* prepassDepthMain = nullptr;
+	ID3D11ShaderResourceView* prepassDepthOutput = nullptr;
+	ID3D11ShaderResourceView* prepassDepthOutput16 = nullptr;
+
 	/** @brief Installs rendering hooks for depth and batch rendering after plugin load. */
 	virtual void PostPostLoad() override;
 	/** @brief Disables the vanilla land fade INI setting after game data is loaded. */

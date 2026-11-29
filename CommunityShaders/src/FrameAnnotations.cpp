@@ -370,7 +370,7 @@ namespace FrameAnnotations
 		if (!globals::state->frameAnnotations)
 			return;
 
-		stl::detour_thunk<Main_RenderShadowmasks>(REL::RelocationID(100422, 107140));
+		// Main_RenderShadowmasks is owned unconditionally by Deferred; do not detour it twice.
 
 		stl::write_vfunc<0x6, BSShader_SetupGeometry<RE::BSShader::Type::Lighting>>(
 			RE::VTABLE_BSLightingShader[0]);

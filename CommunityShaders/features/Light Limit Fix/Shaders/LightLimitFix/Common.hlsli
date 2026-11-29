@@ -48,4 +48,18 @@ struct Light
 	uint pad1;
 };
 
+/// Maps caller-prepared raster UV and view depth to a bounded logarithmic cluster index.
+/// The caller owns camera/frustum policy; rejection leaves clusterIndex unchanged.
+bool TryGetLogarithmicClusterIndex(in float2 uv, in float z, in float nearPlane, in float farPlane,
+	in uint3 clusterSize, inout uint clusterIndex)
+{
+	uint clusterZ = log(z / nearPlane) * clusterSize.z / log(farPlane / nearPlane);
+	uint3 cluster = uint3(uint2(uv * clusterSize.xy), clusterZ);
+	if (any(cluster >= clusterSize))
+		return false;
+
+	clusterIndex = cluster.x + (clusterSize.x * cluster.y) + (clusterSize.x * clusterSize.y * cluster.z);
+	return true;
+}
+
 #endif  //__LLF_COMMON_DEPENDENCY_HLSL__

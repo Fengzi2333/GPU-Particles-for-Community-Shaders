@@ -22,6 +22,9 @@ def collect() -> list[tuple[pathlib.Path, str]]:
     files: list[tuple[pathlib.Path, str]] = [
         (AIO / "SKSE/Plugins/CommunityShaders.dll", "SKSE/Plugins/CommunityShaders.dll"),
         (AIO / "Shaders/Features/GPUParticles.ini", "Shaders/Features/GPUParticles.ini"),
+        # PointLighting.hlsli and native LLF share indexing math in these headers.
+        (AIO / "Shaders/LightLimitFix/Common.hlsli", "Shaders/LightLimitFix/Common.hlsli"),
+        (AIO / "Shaders/LightLimitFix/LightLimitFix.hlsli", "Shaders/LightLimitFix/LightLimitFix.hlsli"),
         (
             AIO / "SKSE/Plugins/GPUParticles/Emitters/default.ini",
             "SKSE/Plugins/GPUParticles/Emitters/default.ini",

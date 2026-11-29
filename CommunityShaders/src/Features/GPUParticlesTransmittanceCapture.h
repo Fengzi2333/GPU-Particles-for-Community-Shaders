@@ -83,7 +83,7 @@ namespace GPUParticlesTransmittance
 		Status status = Status::Idle;
 		std::string detail;
 		HRESULT lastResult = S_OK;
-		uint32_t requestedFrame = 0, captureFrame = 0, lastPoll = UINT32_MAX, token = 0, batches = 0, capturedBatches = 0, eligibleSlots = 0;
+		uint32_t requestedFrame = 0, captureFrame = 0, lastPoll = UINT32_MAX, token = 0, batches = 0, capturedBatches = 0, eligibleSlots = 0, rangeCount = 0;
 		bool begun = false, submitted = false, dataReady = false;
 		Configuration configuration;
 		Identity identity;
@@ -206,6 +206,12 @@ namespace GPUParticlesTransmittance
 			probes.Invalidate(); replay.Invalidate();
 			if (status != Status::Idle) { status = Status::Invalidated; detail = why; dataReady = false; }
 		}
+		/** @brief Retires texture-bound evidence, not an unsupported request that never observed a field. */
+		void InvalidateTextures()
+		{
+			if (status != Status::Unsupported || begun)
+				Invalidate("production textures released/replaced");
+		}
 		/** @brief Rejects partial evidence only if this production transaction is the captured one. */
 		void AbortProduction(uint32_t frame, const char* why) { if (begun && FieldInFlight() && frame == captureFrame) Invalidate(why); }
 		/** @brief Called only after the real producer is ready, before its first batch. Failure never throws into production. */
@@ -214,8 +220,16 @@ namespace GPUParticlesTransmittance
 		{
 			if (!FieldInFlight() || begun) return;
 			try {
+				// Replay/calibration can replace scratch and only reproduce the Volume pipeline.
+				// Reject before observing or allocating anything, including for pure surfaces.
+				if (!input.surfaces.empty()) {
+					probes.Unsupported(); replay.UnsupportedCapture(); status = Status::Unsupported;
+					detail = "Volume-only capture cannot verify surface packets; no partial field reported"; return;
+				}
+				if (ranges.empty()) return;
 				begun = true; captureFrame = input.identity.frame; identity = input.identity; light = input.light; configuration = config;
 				outputGeneration = generation; productionDXBC = dxbc; prefixIdentity = ResourceIdentity(prefix); prefixViewIdentity = reinterpret_cast<uintptr_t>(prefix);
+				rangeCount = static_cast<uint32_t>(ranges.size());
 				eligibleSlots = ranges.back().end;
 				batches = (eligibleSlots + BatchSlots - 1) / BatchSlots;
 				if (batches > MaximumBatches || config.layers > 64 || config.width > 512 || config.height > 512) {
@@ -374,7 +388,7 @@ namespace GPUParticlesTransmittance
 			DirectX::XMFLOAT4 expectedDepth{};
 			const bool validLight = ValidateLight(light, expectedDepth);
 			const bool same = validLight && field.constants.configuration.x == configuration.width && field.constants.configuration.y == configuration.height &&
-				field.constants.configuration.z == configuration.layers && field.constants.configuration.w == identity.metadataCount &&
+				field.constants.configuration.z == configuration.layers && field.constants.configuration.w == rangeCount &&
 				std::memcmp(&field.constants.sourceDepth, &expectedDepth, sizeof(expectedDepth)) == 0 &&
 				reinterpret_cast<uintptr_t>(actual.Get()) == prefixViewIdentity && ResourceIdentity(actual.Get()) == prefixIdentity &&
 				field.configuration == configuration && field.identity == identity && field.outputGeneration == outputGeneration && field.lightGeneration == light.generation &&

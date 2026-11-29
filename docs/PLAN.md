@@ -20,6 +20,14 @@
 **最终收敛方向**：不逐个替换特效，而是**做一个新的 GPU 粒子系统 + 数据驱动内容接口**，
 升级天际原生粒子系统的能力上限，让其他 mod 作者来填充内容（基础设施 / 框架类 mod）。
 
+### 0.1 设计哲学：粒子要融入场景
+
+**粒子是游戏场景的一部分，不是画面上的叠加层。** 按粒子自身的世界位置和所需行为，接入引擎与 CS 已有的遮挡、材质、受光、阴影、雾和场景交互链路；不能借用背景像素的结果来冒充粒子自身参与场景。
+
+**画面遮挡和真实接触是两件事。** 深度测试、软粒子仍用场景深度处理可见性；碰撞、反弹改变的是世界空间里的运动，不默认用屏幕深度反推表面。技术边界与行为验收见[粒子是场景的一部分](./design/tech-design.md#50-粒子是场景的一部分)。
+
+**先复用引擎的原生结果，只让需要该能力的粒子承担成本。** 用实际场景行为验收，不把某个备选实现跑通当作完成标准。反弹实例见[原生世界查询设计](./design/surface-bounce.md#设计哲学)。
+
 ## 1. 目录结构
 
 > 📦 **本节已移出** → [`reference/environment.md`](./reference/environment.md#1-目录结构)（含 `extern` Junction 说明）。
@@ -124,11 +132,11 @@
 | 渲染形态 | 第一版只实现 **billboard**；做成**可插拔 render mode**（billboard / cross-billboard / ribbon / mesh） |
 | 体积光 / 光柱 | 拆两条路：① 粒子体积（体积发射器 + 软粒子，属模块 1/2/4）；② 真体积渲染（raymarch，独立模块，参考 CS `DrawVolumetricRays`） |
 | 发射源 | 第一版"配置世界坐标 + 触发源传位置"；动态绑定（魔法 / 骨骼）留迭代二 |
-| 碰撞 | 第一版可省略或仅深度缓冲地面碰撞 |
+| 碰撞 | [原生世界接触](./design/surface-bounce.md)处理显式启用的粒子，默认 `Off`；`1-22-0` 当前环境实机功能通过，`1-22-3` 为当前收尾包。[本阶段已结案](./issues/surface-bounce.md#7-阶段结案与实机负载观察2026-11-25)，性能优化等引入距离场再议；不以屏幕深度或场景网格导出作为前置条件 |
 | **数据分层** | **Per-Particle 状态**（~64 B）+ **Per-Emitter 参数表**（blendMode / 贴图 / 曲线），粒子只存 `emitterIndex` |
 | **死亡回收** | **Dead List**（`AppendStructuredBuffer`）：死亡 Append、发射 Consume，一帧延迟回收 |
 | **半透明排序** | 按混合分流：additive **不排序**（第一版）；alpha / premultiplied 走 **GPU Radix Sort**（后续）或 Weighted Blended OIT |
-| **深度 / pass 接驳** | 深度用 CS 现成 `Util::GetCurrentSceneDepthSRV()`；pass 仿 `DrawVolumetricRays` 主动绘制（透明 / 混合阶段） |
+| **深度 / pass 接驳** | MVP／既有透明路径采用主动绘制与场景深度；不将该晚期入口直接推广为不透明 Mesh 的目标。Opaque 按 [Mesh 与 CS 的职责边界](./design/mesh-particles.md#11-mesh-与-cs-的职责边界)选择实际可复用的表面链路及必要适配 |
 | **视锥剔除** | Culling CS 提取 6 平面点积 → `visibleList` + indirect count |
 | **内容接口** | **配置优先 + Papyrus 仅开发者层**（已定，见 §9） |
 
@@ -136,7 +144,7 @@
 
 > 状态快照（2026-10-25）：阶段 1 ✅ 完成；阶段 2 🟡 主体完成（Papyrus 接口后置）；阶段 3 🟡 部分完成（颜色来源、生命周期淡出、混合与组内排序已整体验收）；阶段 4 ⬜ 未开始。
 >
-> **当前优先级（用户决定，2026-11-06）**：先完善图形能力，Papyrus API靠后。[公共粒子帧生命周期1-16-4](./design/particle-frame-lifecycle.md)已获用户实机通过；[阶段B透射场生产原型1-17-0](./design/l4-transmittance-production-plan.md)已交付，离线门禁通过，用户确认Off保持原画面、室外诊断及receiver端点反应，部分恢复链/GPU耗时/VR仍待测。用户已批准并要求执行[阶段C全材质与粒子方向光消费](./design/l4-transmittance-consumption-plan.md)，默认关闭、无效场中性，不压暗环境/发光/局部光；目标1-18-0的实施、双路专项及跨任务审查已通过；最终36组、DLL、48项shader、prepare/AIO与i18n/diff门禁完成并封印，运行/源码候选包独立验收通过。交付与人工验证步骤见该计划；不代表游戏、GPU性能或VR已验收。不做F3；阶段编号不代表执行顺序。
+> **当前优先级（用户决定，2026-11-06；验收状态更新，2026-11-11）**：先完善图形能力，Papyrus API靠后。[公共粒子帧生命周期1-16-4](./design/particle-frame-lifecycle.md)已获用户实机通过；[L4 透射场生产](./design/l4-transmittance-production-plan.md)、[全材质与粒子方向光消费及 CS 公共入口](./design/l4-transmittance-consumption-plan.md)均已实现。用户于 2026-11-11 确认本次阴影效果完全正确，**当前已测环境阴影视觉验收完成**，具体回报、交付身份、离线证据及 Git 索引恢复见[实机验收记录](./issues/l4-transmittance-shadows.md)。默认关闭、无效场中性，不压暗环境/发光/局部光；GPU性能、VR及未逐项回报的恢复路径仍不扩验。历史索引受阻门禁不追认为通过。不做F3；阶段编号不代表执行顺序。
 
 1. **MVP（范围：additive + 软粒子 + 视锥剔除）** —— ✅ **已完成**：新 Feature `GPUParticles`，跑通
    "配置声明 emitter → 发射 / 模拟（含 Dead List）→ 视锥剔除 → instanced billboard 渲染"最短闭环
@@ -147,10 +155,11 @@
    **后续图形能力（按用户决定的顺序，2026-10-25；2026-10-29 更新状态）**：
    1. **接收 CS 光照 / 阴影与自发光** —— ✅ **已完成并实机验收**（2026-10-29，1-13-4）：用户确认粒子能正确接收光照、阴影，自发光也正确。
       当前能力及边界见[粒子光照设计](./design/particle-lighting.md)，采样合同见[阴影采样合同](./design/lighting-parameter-audit.md#18-阴影采样与诊断的合同1-13-4)，现场闭环见[实机验收记录](./issues/camera-space-saga.md#实机验收2026-10-29)。
-      T2（运动矢量）、F3（粒子照亮环境）、T5（粒子中心反弹光）及 L4（粒子投射阴影）保留为独立后续扩展，不阻塞本项完成；L3（IBL / 集群点光）已按后续授权完成，见下述验收记录；F2（`Emissive`）不再列为待办。2026-10-30 用户另行确认的 L3a（IBL）已实现并通过离线门禁，且于当日经用户实机确认“粒子正确接受ibl光照，无异常”，验收完成；L3b（集群点光）于 2026-11-03 经用户实机确认粒子正确接受光源投射阴影和环境阴影、无急需解决的性能问题，并授权落档，当前已测环境验收完成；范围与覆盖边界见 [L3b 设计](./design/l3b-point-lighting.md)，证据见[实机验收记录](./issues/l3b-point-shadows.md#12-实机验收2026-11-03)。L3a 范围与验收见 [L3 设计](./design/l3-lighting.md)。2026-11-02 用户确认整个粒子受光的五层重构，范围及迁移验收见 [统一受光架构](./design/particle-lighting-architecture.md)；不改变L3a已验收基线，不扩为CS共享光照服务。
-   2. **更多渲染形态**（cross-billboard / ribbon / mesh）—— 拖尾、流星、剑气、雨丝一类效果。
-   3. **碰撞** —— 火花落地弹开、粒子沿表面停留或消亡。
-   4. **真体积渲染** —— 厚雾 / 光柱在移动观察时仍有空间厚度。
+      T2（✅ **已完成并于 2026-11-28 完成当前已测环境实机验收（`1-28-4`）**，覆盖 Billboard/Ribbon/Mesh/Froxel Volume `kMOTION_VECTOR` 写入与位移矢量可视化调试，见[T2 实机验收记录](./issues/transparent-motion-vectors.md)）、F3（[粒子照亮环境](./design/particle-scene-lighting.md)，✅ **已完成并于 2026-11-27 完成当前已测环境实机验收（`1-26-1`）**，见[实机验收记录](./issues/particle-scene-lighting.md)）、T5（✅ **已完成并于 2026-11-28 完成当前已测环境实机视觉验收（`1-29-2`）**，见[T5 实机验收与问题总账](./issues/t5-screen-space-bounce.md)）保留为独立后续扩展，不阻塞本项完成；L4 后续已独立实现，并于 2026-11-11 完成当前已测环境的[阴影视觉验收](./issues/l4-transmittance-shadows.md)，不追溯扩大本项原有受光范围；L3（IBL / 集群点光）已按后续授权完成，见下述验收记录；F2（`Emissive`）不再列为待办。2026-10-30 用户另行确认的 L3a（IBL）已实现并通过离线门禁，且于当日经用户实机确认“粒子正确接受ibl光照，无异常”，验收完成；L3b（集群点光）于 2026-11-03 经用户实机确认粒子正确接受光源投射阴影和环境阴影、无急需解决的性能问题，并授权落档，当前已测环境验收完成；范围与覆盖边界见 [L3b 设计](./design/l3b-point-lighting.md)，证据见[实机验收记录](./issues/l3b-point-shadows.md#12-实机验收2026-11-03)。L3a 范围与验收见 [L3 设计](./design/l3-lighting.md)。2026-11-02 用户确认整个粒子受光的五层重构，范围及迁移验收见 [统一受光架构](./design/particle-lighting-architecture.md)；不改变L3a已验收基线，不扩为CS共享光照服务。
+   2. **更多渲染形态**（cross-billboard / ribbon / mesh）—— 拖尾、流星、剑气、雨丝一类效果。[Cross-billboard 候选实现](./design/cross-billboard.md)已于2026-11-11完成：可配置平面/姿态/旋转，保持64B主粒子，采用Cross辅助状态及共享径向排序；离线门禁与独立审查通过，实机/性能/VR仍待用户验收，不扩验L4既有结论。[Ribbon 1-19-0 候选](./design/ribbon.md)已于2026-11-12完成实现、离线门禁与独立审查：两种点来源、可靠身份/断带、统一段渲染与局部受光；主粒子64B不变、不参与L4密度生产，实机/性能/VR仍待用户。
+      [Mesh 粒子](./design/mesh-particles.md)—— ✅ **已完成并于2026-11-22按用户回报完成当前已测环境实机视觉验收**，验收基线`1-21-1`。保留静态NIF＋OBJ、PBR子集与Unlit、256MiB默认新增名义GPU峰值／每组1,048,576三角形；Opaque接入既有Lighting／八MRT／主深度与后续消费，旧透明混合／排序／淡出保留。用户确认“看起来没什么问题了，把mesh粒子落档吧”，本轮画面问题闭合；[实机记录与保留边界](./issues/mesh-particles.md)／[各版本门禁与交付身份](./design/mesh-particles.md#12-当前交付与关联)分别留档，不把历史完整门禁记成本轮重跑。完整G0／G6矩阵、引擎寿命、额外Decal draw成本、GPU性能及VR不扩验；与此前暂缓的Mesh发射形状是不同能力。2026-11-27 另完成不透明 Mesh `CastShadows=On` 原生太阳深度阴影（`1-25-2`，级联 `VS b12` 投影）及 L4 空场提示分流的当前已测环境实机验收，见[原生太阳阴影验收记录](./issues/mesh-native-sun-shadow.md)。
+   3. **表面碰撞** —— 已实现原生表面反弹与命中消亡，当前环境的反弹由用户以 `1-22-0` 验收；`1-22-3` 修复空发射器重复重建。[本阶段结案](./issues/surface-bounce.md#7-阶段结案与实机负载观察2026-11-25)。距离场与性能优化留待后续，沿面停留和更多碰撞对象不属于本次验收。
+   4. **真体积渲染** —— ✅ **已完成并于 2026-11-28 完成当前已测环境实机视觉验收（`1-28-3` 主体 + `1-29-3` 硬编码清理）**，见[真体积渲染架构与升级设计](./design/volume-rendering.md)与[实机验收记录](./issues/volume-rendering.md)。包含路线 2 实例化 OBB 实时重构（`1-27-0`）、阶段 V1 自阴影/HG 散射/Volume AO（`1-27-1`/`1-27-2`）、阶段 V2 `160×90×64` 视锥 Froxel 统一体素管线（`1-28-0`）、去抖动 2 点超采样/`[Volume] Type` 介质预设/`Color::Diffuse` 线性对齐与太阳光 $1/(4\pi)$ 归一化（`1-28-1`/`1-28-2`）、复用真 3D `PointShadowMap` + `PointRooms`（`1-28-3`），以及 `1-29-3` 移除点光 `48.0f` 软化、尺度自适应自阴影/AO 与逐 Froxel 高度雾清理。VR 与全分辨率/全场景性能压测矩阵不扩验。
 
    跨混合模式统一逐粒子排序当前不支持，用户已接受组间覆盖限制。
 4. **生态**：文档 + 2~3 示例 + 配合内容 mod 推广 —— ⬜ **未开始**。
@@ -195,10 +204,8 @@
 - [x] **每发射器贴图（D3）**：纹理注册表 + 每 emitter 独立 SRV，按路径去重 —— 见 [design/emitter-shapes.md](./design/emitter-shapes.md)。
 - [x] **数据驱动发射形状**：Sphere / Point / Box / Cone / Cylinder / PointCloud（CSV），
   Volume / Surface 可任选或都选 —— 见 [design/emitter-shapes.md](./design/emitter-shapes.md)。
-- [ ] **Mesh 形状（蒙皮模型）** —— **2026-10-22 决定暂不做**：静态形状用 PointCloud 已够，
-  且便宜一个量级；只有「贴合会动的蒙皮模型」才非它不可，而那需要每帧传骨骼矩阵。
-  枚举值与表项保留（`implemented = false`）。取舍与将来要做的中间方案见
-  [design/emitter-shapes.md §2.4.1](./design/emitter-shapes.md)。
+- [x] **Mesh 形状（场景实时 + 静态模型发射）** —— ✅ **已完成并于 2026-11-29 完成当前已测环境实机视觉验收（`1-34-0`）**：
+  详见 [design/mesh-emission.md](./design/mesh-emission.md) 与 [issues/mesh-emission.md](./issues/mesh-emission.md)。已打通离线 `.nif`/`.obj`（复用 `GPUParticlesMeshLoader` + GPU 面积 CDF）与场景运行时推模式 `VS Stream-Out`（`Static` + `Skinned` 5 变体、空间半径平滑法线场 `MeshEmissionSmoothCS`、部分视锥安全静态缓存与显式偏移子网格追加、离屏 `OffscreenCached` 刚体跟随、1P 世界眼位 `b5` 对齐与 1P/3P 对称附着、`[Emission] SpawnRateArea` 4 字节非阻塞异步面积回读）。保留边界：VR 跳过、HDT-SMP / 跨 Cell 压力 / GPU 性能矩阵未全量展开；4 项 Phase 2 可选拓展项（`BSEffectShader` 捕获、顶点色/贴图遮罩权重、子网格名过滤、封闭体内部 `Volume` 采样）已登记在 [mesh-emission.md §12](./design/mesh-emission.md#12-后续可选拓展项phase-2-延后清单)。早期点云对比取舍见 [design/emitter-shapes.md §2.4.1](./design/emitter-shapes.md)。
 - [x] `Alpha` 混合模式与跨发射器共享排序。
   → **✅ 已实现（2026-10-22）**：自研 D3D11 计数排序（按相机距离分桶），非 FFX Parallel Sort
   （它没有 DX11 后端）；`Premultiplied` 一并纳入排序。

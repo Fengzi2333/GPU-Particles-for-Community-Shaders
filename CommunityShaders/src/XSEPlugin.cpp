@@ -1,4 +1,5 @@
 #include "Deferred.h"
+#include "Features/GPUParticlesContactPipeline.h"
 #include "Features/Upscaling.h"
 #include "FrameAnnotations.h"
 #include "Globals.h"
@@ -138,8 +139,13 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 
 			break;
 		}
+	case SKSE::MessagingInterface::kPreLoadGame:
+	case SKSE::MessagingInterface::kNewGame:
+		GPUParticlesContact::RevokeScene();
+		break;
 	case SKSE::MessagingInterface::kPostLoadGame:
 		{
+			GPUParticlesContact::RevokeScene();
 			if (errors.empty())
 				Feature::ForEachLoadedFeature("GameLoaded", [](Feature* feature) { feature->GameLoaded(); });
 			break;

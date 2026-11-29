@@ -2,7 +2,8 @@ param([switch]$ExpectRed,[switch]$SkipNegative,[ValidateSet('','staleRestore','n
 $ErrorActionPreference='Stop'
 $dir=Split-Path -Parent $MyInvocation.MyCommand.Path
 $cs=(Resolve-Path "$dir\..\..\CommunityShaders").Path
-$build="$cs\build\ALL\l4-consumption\task-1-tests"
+. "$dir\legacy_regression_paths.ps1"
+$build=Resolve-LegacyRegressionBuildDirectory "$cs\build\ALL\l4-consumption\task-1-tests"
 New-Item -ItemType Directory -Force $build,"$build\GPUParticles" | Out-Null
 $encoding=New-Object Text.UTF8Encoding($false)
 # Reuse actual B extraction and actual Util compiler factory without executing its suite.
@@ -52,7 +53,7 @@ foreach($name in @('NodeAttachmentSpec','Settings')){
 $a=$header.IndexOf('static constexpr uint32_t kDefaultParticleCapacity');$b=$header.IndexOf(';',$a)
 $settingsTypes+=$header.Substring($a,$b+1-$a)+"`nSettings settings;void LoadSettings(json&);void SaveSettings(json&);void RestoreDefaultSettings();void Reset();void ApplyAttachments(){};"
 $hostText="#include <nlohmann/json.hpp>`nusing json=nlohmann::json;`n"+$hostText
-$hostText=$hostText.Replace('struct {bool Enabled=true;float Scale=2;bool UseTextureColor=true;bool DirectionalTransmittance=false;}settings;',$settingsTypes)
+$hostText=$hostText.Replace('struct {bool Enabled=true;float Scale=2;bool UseTextureColor=true;bool DirectionalTransmittance=false,FollowPlayer=false;}settings;',$settingsTypes)
 $serialization=SliceText $text 'NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(' "`r`nnamespace"
 $serialization+=SliceText $text 'void GPUParticles::LoadSettings(json&' '/**' # actual Load/Save/Restore bodies
 $serialization+=SliceText $text 'void GPUParticles::Reset()' 'void GPUParticles::ClearShaderCache()'
@@ -75,7 +76,9 @@ $consumer=$consumer.Replace('context->Map(buffer.Get(), 0, D3D11_MAP_WRITE_DISCA
 [IO.File]::WriteAllText("$build\task-1-production-helpers.h",[IO.File]::ReadAllText("$dir\transmittance_production_probe.cpp").Replace('int main(', 'int production_probe_main('),$encoding)
 $runner=$runner.Replace('"$dir\transmittance_production_probe.cpp"','"$dir\transmittance_consumer_probe.cpp"')
 [IO.File]::WriteAllText("$build\run-consumer-extracted.ps1",$runner,$encoding)
-$log=if($FixRed){"$cs\build\ALL\l4-consumption\task-1-fix-round1-red-$FixRed.log"}else{"$cs\build\ALL\l4-consumption\task-1-green.log"}
+$legacyLogRoot=Resolve-LegacyRegressionBuildDirectory "$cs\build\ALL\l4-consumption"
+New-Item -ItemType Directory -Force $legacyLogRoot | Out-Null
+$log=if($FixRed){"$legacyLogRoot\task-1-fix-round1-red-$FixRed.log"}else{"$legacyLogRoot\task-1-green.log"}
 $env:L4_FIX_RED=$FixRed
 $process=Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$build\run-consumer-extracted.ps1`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.stderr"
 Write-Output ([IO.File]::ReadAllText($log))
@@ -107,7 +110,7 @@ if(!$SkipNegative){
    }
    if($value -eq $original[$path]){throw "Missing mutant anchor $mode"}
    [IO.File]::WriteAllText($path,$value,$encoding)
-   $log="$cs\build\ALL\l4-consumption\task-1-negative-$mode.log"
+   $log="$legacyLogRoot\task-1-negative-$mode.log"
    $process=Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$build\run-consumer-extracted.ps1`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.stderr"
    $output=[IO.File]::ReadAllText($log)
    if($process.ExitCode -eq 0 -or $output -notmatch [regex]::Escape("FAIL: $expected") -or $output -match 'error C[0-9]+|error X[0-9]+'){throw "Mutant $mode did not compile then hit designated assertion"}

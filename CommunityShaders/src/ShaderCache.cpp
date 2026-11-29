@@ -2,6 +2,7 @@
 #include "Globals.h"
 #include "ShaderFileWatcher.h"
 #include "Util.h"
+#include "Utils/ShaderBytecodeCache.h"
 
 #ifdef DEVBENCH_BRIDGE_ENABLED
 #	include <DevBenchAPI.h>
@@ -1390,56 +1391,11 @@ namespace SIE
 
 			const auto type = shader.shaderType.get();
 
-			// check diskcache
+			// Keep the descriptor-path export for existing diagnostics, not cache admission.
 			auto diskPath = GetDiskPath(shader.fxpFilename, descriptor, shaderClass);
 			ID3DBlob* shaderBlob = nullptr;
 
-			// A failed filesystem probe is a cache miss, not a failed compilation task.
-			std::error_code diskCacheProbeError;
-			if (useDiskCache && std::filesystem::exists(diskPath, diskCacheProbeError)) {
-				// Determine whether the disk-cached shader is still valid.
-				bool diskCacheOutdated = false;
-				if (cache.UseFileWatcher()) {
-					// File watcher tracks runtime changes in memory: compare disk-cache mtime against tracked source mtime.
-					auto diskCacheTime = std::chrono::clock_cast<std::chrono::system_clock>(std::filesystem::last_write_time(diskPath));
-					diskCacheOutdated = cache.ShaderModifiedSince(shader.fxpFilename, diskCacheTime);
-					if (diskCacheOutdated)
-						logger::debug("Diskcached shader {} older than {}", SIE::SShaderCache::GetShaderString(shaderClass, shader, descriptor, true), std::format("{:%Y%m%d%H%M}", diskCacheTime));
-				} else if (cache.IsSkipUnchangedShaders()) {
-					// No file watcher: compare disk-cache mtime directly against the .hlsl source file mtime.
-					std::error_code ec;
-					const auto diskCacheTime = std::filesystem::last_write_time(diskPath, ec);
-					if (ec) {
-						logger::debug("Failed to read disk cache mtime for {}: {}", Util::WStringToString(diskPath), ec.message());
-					} else {
-						const std::wstring shaderSourcePath = GetShaderPath(
-							shader.shaderType == RE::BSShader::Type::ImageSpace ?
-								static_cast<const RE::BSImagespaceShader&>(shader).originalShaderName :
-								shader.fxpFilename);
-						const auto sourceTime = std::filesystem::last_write_time(shaderSourcePath, ec);
-						if (ec) {
-							logger::debug("Failed to read source mtime for {}: {}", Util::WStringToString(shaderSourcePath), ec.message());
-						} else if (sourceTime > diskCacheTime) {
-							diskCacheOutdated = true;
-							logger::debug("Disk-cached shader {} outdated: source is newer than cache", SIE::SShaderCache::GetShaderString(shaderClass, shader, descriptor, true));
-						}
-					}
-				}
-
-				if (diskCacheOutdated) {
-					// Fall through to recompile from source.
-				} else if (FAILED(D3DReadFileToBlob(diskPath.c_str(), &shaderBlob))) {
-					logger::error("Failed to load {} shader {}::{:X}", magic_enum::enum_name(shaderClass), magic_enum::enum_name(type), descriptor);
-
-					if (shaderBlob != nullptr) {
-						shaderBlob->Release();
-					}
-				} else {
-					logger::debug("Loaded shader from {}", Util::WStringToString(diskPath));
-					cache.AddCompletedShader(shaderClass, shader, descriptor, shaderBlob, /*fromDisk=*/true);
-					return shaderBlob;
-				}
-			}
+			// Raw legacy DXBC has no input manifest and is never trusted for cache hits.
 
 			// prepare preprocessor defines
 			std::array<D3D_SHADER_MACRO, 64> defines{};
@@ -1488,19 +1444,29 @@ namespace SIE
 				flags |= D3DCOMPILE_SKIP_VALIDATION;
 			}
 
-			// Track includes
+			// Preserve the original handler/base and compiler inputs. The shared cache
+			// validates top-level bytes, active transitive includes, macros, flags and
+			// the actual compiler DLL before returning persisted bytecode.
 			TrackingIncludeHandler includeHandler(std::filesystem::path(path).parent_path());
-			const HRESULT compileResult = D3DCompileFromFile(path.c_str(), defines.data(), &includeHandler, "main",
-				GetShaderProfile(shaderClass), flags, 0, &shaderBlob, &errorBlob);
-			// If the include handler captured any includes, register them so the watcher
-			// can invalidate dependents even if this compilation fails. Do NOT clear
-			// mappings when there are no captured includes to avoid removing prior
-			// dependency information on transient failures.
+			auto compilation = Util::ShaderBytecodeCache::Compile(path, defines.data(), "main", GetShaderProfile(shaderClass), flags,
+				includeHandler, useDiskCache, L"Data/ShaderCache/MainShaders", L"Data/Shaders", std::filesystem::path(path).parent_path());
+			const HRESULT compileResult = compilation.result;
+			if (compilation.cacheHit) {
+				// Manifests are UTF-8; the original handler and watcher use path.string()
+				// in the process ACP. Restore that boundary, including Chinese install paths.
+				for (const auto& dependency : compilation.dependencies) {
+					const auto* text = reinterpret_cast<const char8_t*>(dependency.data());
+					includeHandler.includes.push_back(std::filesystem::path(std::u8string(text, dependency.size())).string());
+				}
+			}
+			// Keep failure dependencies, and restore successful disk-hit dependencies.
 			if (dependencyTracker && !includeHandler.includes.empty()) {
 				dependencyTracker->RegisterDependencies(Util::WStringToString(path), includeHandler.includes);
 			}
+			shaderBlob = compilation.bytecode.detach();
+			errorBlob = compilation.diagnostics.detach();
 
-			if (FAILED(compileResult)) {
+			if (FAILED(compileResult) || shaderBlob == nullptr) {
 				if (errorBlob != nullptr) {
 					logger::error("Failed to compile {} shader {}::{:X}:\n{}",
 						magic_enum::enum_name(shaderClass), magic_enum::enum_name(type), descriptor,
@@ -1528,9 +1494,12 @@ namespace SIE
 				cache.AddCompletedShader(shaderClass, shader, descriptor, nullptr);
 				return nullptr;
 			}
-			if (errorBlob)
+			if (errorBlob) {
 				logger::debug("Shader logs:\n{}", static_cast<char*>(errorBlob->GetBufferPointer()));
-			logger::debug("Compiled shader {}:{}:{:X}", magic_enum::enum_name(type), magic_enum::enum_name(shaderClass), descriptor);
+				errorBlob->Release();
+			}
+			logger::info("[Main Shader Cache] {} {}:{}:{:X} ({})", compilation.cacheHit ? "HIT" : "COMPILED",
+				magic_enum::enum_name(type), magic_enum::enum_name(shaderClass), descriptor, compilation.cacheReason);
 
 #ifdef TRACY_ENABLE
 			{
@@ -1551,13 +1520,19 @@ namespace SIE
 				                            D3DCOMPILER_STRIP_TEST_BLOBS |
 				                            D3DCOMPILER_STRIP_PRIVATE_DATA;
 
-				D3DStripShader(shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), stripFlags, &strippedShaderBlob);
-				std::swap(shaderBlob, strippedShaderBlob);
-				strippedShaderBlob->Release();
+				const HRESULT stripResult = D3DStripShader(shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), stripFlags, &strippedShaderBlob);
+				if (SUCCEEDED(stripResult) && strippedShaderBlob) {
+					std::swap(shaderBlob, strippedShaderBlob);
+				} else {
+					logger::warn("Failed to strip shader {}:{}:{:X}; retaining valid compiler output",
+						magic_enum::enum_name(type), magic_enum::enum_name(shaderClass), descriptor);
+				}
+				if (strippedShaderBlob)
+					strippedShaderBlob->Release();
 			}
 
-			// save shader to disk
-			if (useDiskCache) {
+			// Compatibility/debug export only; validated persistence is atomic in the shared helper.
+			if (useDiskCache && !compilation.cacheHit) {
 				auto directoryPath = std::format("Data/ShaderCache/{}", shader.fxpFilename);
 				if (!std::filesystem::is_directory(directoryPath)) {
 					try {
@@ -1574,7 +1549,7 @@ namespace SIE
 					logger::debug("Saved shader to {}", Util::WStringToString(diskPath));
 				}
 			}
-			cache.AddCompletedShader(shaderClass, shader, descriptor, shaderBlob);
+			cache.AddCompletedShader(shaderClass, shader, descriptor, shaderBlob, /*fromDisk=*/compilation.cacheHit);
 			return shaderBlob;
 		}
 
@@ -2433,43 +2408,56 @@ namespace SIE
 
 	void ShaderCache::ValidateDiskCache()
 	{
+		if (!IsDiskCache()) {
+			logger::info("Disk shader cache disabled");
+			return;
+		}
 		CSimpleIniA ini;
 		ini.SetUnicode();
 		ini.LoadFile(L"Data\\ShaderCache\\Info.ini");
 		bool valid = true;
 
-		// Check plugin version
+		// Info.ini is a diagnostic snapshot, never proof that a DXBC entry is valid.
+		// Missing/interrupted metadata and version-only changes cannot destroy
+		// already committed entries. Each request validates its own complete inputs.
 		if (auto pluginVersion = ini.GetValue("Cache", "PluginVersion")) {
 			if (strcmp(Plugin::VERSION.string().c_str(), pluginVersion) != 0) {
-				logger::info("Disk cache outdated: plugin version changed (current: {}, cached: {})",
+				logger::info("Shader cache metadata: plugin version changed (current: {}, cached: {})",
 					Plugin::VERSION.string(), pluginVersion);
 				valid = false;
 			}
 		} else {
-			logger::info("Disk cache outdated: no plugin version found");
+			logger::info("Shader cache metadata: no plugin version found; preserving committed entries");
 			valid = false;
 		}
 
-		// Check feature validation
 		if (!(globals::state->ValidateCache(ini))) {
-			logger::info("Disk cache outdated: feature validation failed");
+			logger::info("Shader cache metadata: feature snapshot changed; preserving committed entries");
 			valid = false;
 		}
 
-		if (valid) {
-			logger::info("Using disk cache");
-		} else {
-			DeleteDiskCache();
-		}
+		logger::info("Using dependency-validated disk cache (metadata {})", valid ? "unchanged" : "refreshed");
+		// Persist before the potentially long startup queue, not only after it drains.
+		// Even failure to save this advisory snapshot cannot evict valid bytecode.
+		if (IsDiskCache())
+			WriteDiskCacheInfo();
 	}
 
 	void ShaderCache::WriteDiskCacheInfo()
 	{
+		if (!IsDiskCache())
+			return;
 		CSimpleIniA ini;
 		ini.SetUnicode();
 		ini.SetValue("Cache", "PluginVersion", Plugin::VERSION.string().c_str());
+		ini.SetValue("Cache", "InputValidation", "SHA256-v2");
 		globals::state->WriteDiskCacheInfo(ini);
-		ini.SaveFile(L"Data\\ShaderCache\\Info.ini");
+		std::error_code error;
+		std::filesystem::create_directories(L"Data/ShaderCache", error);
+		if (error || ini.SaveFile(L"Data\\ShaderCache\\Info.ini") < 0) {
+			logger::warn("Could not save shader cache metadata; committed entries remain individually validated");
+			return;
+		}
 		logger::info("Saved disk cache info (plugin version: {})", Plugin::VERSION.string());
 	}
 
@@ -3606,7 +3594,8 @@ namespace SIE
 						continue;
 				}
 				if (clearCache) {
-					cache->DeleteDiskCache();
+					// Broad live-reload invalidates resident objects, not unrelated validated
+					// bytecode. Changed compiler inputs are rejected individually on reload.
 					cache->Clear();
 				}
 				queue.clear();

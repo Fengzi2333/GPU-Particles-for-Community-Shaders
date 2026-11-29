@@ -3,7 +3,9 @@ $ErrorActionPreference='Stop'
 $dir=Split-Path -Parent $MyInvocation.MyCommand.Path
 $root=(Resolve-Path "$dir\..\..").Path
 $evidence="$root\CommunityShaders\build\ALL\l4-consumption"
-$build="$evidence\task-2b-tests"
+. "$dir\legacy_regression_paths.ps1"
+. "$dir\legacy_regression_scattering_paths.ps1"
+$build=Resolve-LegacyScatteringBuildDirectory "$evidence\task-2b-tests"
 New-Item -ItemType Directory -Force $build | Out-Null
 $source=$root
 $manifest=Get-Content "$evidence\baseline-task2a-manifest.json" -Raw | ConvertFrom-Json

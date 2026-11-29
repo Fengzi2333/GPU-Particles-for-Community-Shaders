@@ -51,6 +51,37 @@ public:
 	/** @brief Updates the SSGI constant buffer with current camera, resolution, and settings data. */
 	void UpdateSB();
 
+	/** @brief Render-thread publication of the main view's *inputs* to CalculateGI, not its Y/CoCg output. */
+	struct DiffuseGatherInputs
+	{
+		ID3D11Buffer* constants = nullptr;
+		ID3D11Buffer* camera = nullptr;
+		const ID3D11Texture2D* mainTarget = nullptr;
+		ID3D11ShaderResourceView* workingDepth = nullptr;
+		ID3D11ShaderResourceView* radiance = nullptr;
+		ID3D11ShaderResourceView* noise = nullptr;
+		ID3D11ShaderResourceView* normals = nullptr;
+		ID3D11SamplerState* pointClamp = nullptr;
+		ID3D11SamplerState* linearClamp = nullptr;
+		uint32_t frame = 0;
+		uint32_t resolutionMode = 0;
+		uint32_t tapsPerCenter = 0;
+	};
+
+	/** @brief Requests a camera snapshot only for the current main deferred pass. */
+	void RequestDiffuseGatherInputs(uint32_t frame) noexcept;
+	/** @brief Returns borrowed same-frame views, valid until the producer runs again. */
+	const DiffuseGatherInputs* GetDiffuseGatherInputs(uint32_t frame) const noexcept;
+
+private:
+	bool CaptureDiffuseGatherCamera(ID3D11DeviceContext* context) noexcept;
+	bool diffuseGatherRequested = false;
+	uint32_t diffuseGatherRequestFrame = 0;
+	winrt::com_ptr<ID3D11Buffer> diffuseGatherCamera;
+	UINT diffuseGatherCameraBytes = 0;
+	DiffuseGatherInputs diffuseGatherInputs;
+
+public:
 	//////////////////////////////////////////////////////////////////////////////////
 
 	bool recompileFlag = false;

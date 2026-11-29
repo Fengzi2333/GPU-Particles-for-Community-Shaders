@@ -95,30 +95,11 @@ const uint bin = (GPUPARTICLES_SORT_BIN_COUNT - 1u) - magnitude;
 
 ### 3.3 渲染组：一个 draw 只能绑一套状态
 
-D3D11 的**一次 draw 只能绑一个混合状态、一张贴图、一个深度状态**。
-所以「两个 alpha 发射器按深度交错」这件事，只有在**它们共享同一次 draw** 时才做得出来 ——
-也就是先把它们合成一个「渲染组」：
+一个 draw 只用一套混合状态和深度状态。`Alpha`、`Premultiplied`、`Premult` 在读取 INI 时归一为同一种预乘 Alpha 合成，因此 **排序只按有效深度状态分组**：测试场景深度，或不测试。`DepthTest=Inherit` 先解析为面板的有效状态，再决定入哪一组。`Additive` 保持逐发射器绘制，Opaque Mesh 与 Volume 不进入此排序。
 
-| 组的键 | 成员 |
-|---|---|
-| 混合模式 | `Alpha` 或 `Premultiplied`（两者是**不同的**混合状态与像素着色器变体） |
-| 深度状态 | 测试场景深度 / 不测试 |
+`GPUParticles::BuildRenderGroups()` 为每个发射器分配 `groupEntryBase`，供排序 pass 写入粒子槽或 Ribbon 段的连续区间。同组共享直方图、计数器和排序列表；Mesh 的桥接容量和排序数据准备使用相同的深度分组规则。
 
-> **`Additive` 不成组**：加法混合与顺序无关（可交换），既不需要排序，也不需要合批。
-> 它保持**逐发射器一次 draw**，因此不必为它引入 build pass 与合批开销。
-
-组的划分在 `GPUParticles::BuildRenderGroups()` 里完成，每个发射器拿到一个
-**组内偏移** `groupEntryBase`：它的粒子占据组列表的
-`[groupEntryBase, groupEntryBase + quota)` 区间。
-
-> **共享列表（2026-10-24 恢复）**：组合并模式与深度状态都相同的
-> alpha / premultiplied 发射器**共用一份直方图、一份每桶计数器、一张排序列表**，
-> 粒子在**同一张列表**里按深度交错。
-> 组内偏移 `groupEntryBase` 就是这份列表的分配依据 ——
-> 排序 pass 用它偏移数组访问，于是「一个直方图服务多个发射器」成立。
->
-> 停用与恢复的过程、审计结论与代价见
-> [跨发射器全局排序：停用 → 审计 → 恢复](../issues/global-alpha-sorting.md)。
+2026-10-24 的历史停用与恢复见[跨发射器全局排序](../issues/global-alpha-sorting.md)。
 
 ### 3.4 四个 pass：**按组排序**，不是按发射器
 
@@ -263,21 +244,11 @@ D3D11 只允许这样打开 `D3D11_USAGE_DYNAMIC` + `D3D11_CPU_ACCESS_WRITE` 的
 | 发射器混合模式 | 分组 | 排序 | 顶点着色器 | 混合状态 | 像素着色器 |
 |---|---|---|---|---|---|
 | `Additive` | ❌ 逐发射器 | ❌ | `renderVS` | `ONE / ONE` | `renderPS` |
-| `Premultiplied` | ✅ | ✅ | `renderVSSorted` | `ONE / INV_SRC_ALPHA` | `renderPSPremultiplied` |
-| `Alpha` | ✅ | ✅ | `renderVSSorted` | `SRC_ALPHA / INV_SRC_ALPHA` | `renderPS`（直 alpha，无需变体） |
+| `Alpha`（兼容 `Premultiplied` / `Premult`） | 按有效深度状态 | ✅ | `renderVSSorted` | `ONE / INV_SRC_ALPHA` | `renderPS` |
 
-> `Alpha` 不需要新的像素着色器变体：直 alpha 正是 `renderPS` 本来就输出的东西。
-> 目标缓冲的 alpha 通道三项混合保持 `ZERO / ONE` 不动 —— 与另外两种模式一致，
-> 这个 pass 没有业务去扰动整帧累积的 alpha。
+两种混合状态都接收同一种预乘材质像素输出，互不需要专属 PS；Ribbon、Mesh 的必要输入形态，以及单独含 UAV 的 clip probe 变体保留。目标 alpha 通道仍用 `ZERO / ONE`，不改变整帧累积 alpha。
 
-**绘制顺序**：`Additive` 先，`Alpha` / `Premultiplied` 的组后。
-两种混合模式**无法互相排序** —— 它们是不同的混合状态，一次 draw 只能绑一个，
-所以两者之间的先后是**决策**而不是计算结果。
-选「additive 先」是因为它读作「辉光在后、烟在前」。
-
-> alpha 组之间**按组首次出现的顺序**依次画，
-> 一个 `Alpha` 组与一个 `Premultiplied` 组的先后也跟着组的顺序走
-> （两种混合模式仍然无法互排）。
+**绘制顺序**：`Additive` 先，Alpha 组后。`Alpha` 和 `Premultiplied` 同深度状态时在同一列表互排；不同深度状态的组仍按首次出现顺序绘制，且不与 `Additive` 互排。
 
 ## 5. 缓冲
 
@@ -341,22 +312,8 @@ D3D11 只允许这样打开 `D3D11_USAGE_DYNAMIC` + `D3D11_CPU_ACCESS_WRITE` 的
 
 ### 7.1 编译期
 
-- `tools\cs-check-shaders.bat`：**14** 个 stage 全 0（`RENDER_VS_EXIT` /
-  `RENDER_VS_CULLED_EXIT` / `RENDER_VS_SORTED_EXIT` / `RENDER_PS_EXIT` /
-  `RENDER_PS_PREMULTIPLIED_EXIT` / `RENDER_PS_PROBE_EXIT` /
-  `RENDER_PS_PREMULTIPLIED_PROBE_EXIT` / `SIMULATE_CS_EXIT` / `EMIT_CS_EXIT` /
-  `CULL_CS_EXIT` / `SORT_BUILD_CS_EXIT` / `SORT_HISTOGRAM_CS_EXIT` /
-  `SORT_SCAN_CS_EXIT` / `SORT_SCATTER_CS_EXIT`）。
-  后两项是 **clip probe 的像素着色器变体** —— 探针写 UAV 会让出货路径失去 early-Z，
-  所以探针必须是独立变体（见 [`issues/performance.md` §20.2](../issues/performance.md)）。
-- `tools\cs-build-task.bat` → `TASK_BUILD_EXIT=0`，零诊断。
-- `features\GPUParticles\Shaders\Features\GPUParticles.ini` 的 `[Info] Version`
-  `1-7-0` → **`1-7-1`**（2026-10-24 恢复共享列表 + 容量门禁）。
-  版本号由 CMake 从这个 ini 读出来当作**该 DLL 要求的最低版本**，
-  所以只换 DLL 不换数据包时，旧的数据包会被**大声拒绝**，
-  而不是安静地用旧 shader 跑新渲染路径。
-- 本轮**没有改任何 `.hlsl`** ⇒ shader stage 列表不变，
-  `tools\cs-check-shaders.bat` 的 14 项**本轮未跑**。
+- 运行 `tools\cs-check-shaders.bat`，核对实际矩阵中的各项 `*_EXIT` 及完成标记；`--list` 可查看当前阶段名。写 UAV 的 **clip probe** 仍独立于出货像素着色器，见[性能记录](../issues/performance.md)。
+- 运行 `tools\cs-build-task.bat`，检查 `TASK_BUILD_EXIT=0`。DLL 与 shader 须成套更新；功能 INI 的版本是 CMake 生成的最低数据包版本依据。
 
 ### 7.2 实机（交给用户执行）
 
@@ -370,13 +327,9 @@ D3D11 只允许这样打开 `D3D11_USAGE_DYNAMIC` + `D3D11_CPU_ACCESS_WRITE` 的
 
 **段一：跨发射器交错**
 
-1. 两份 `BlendMode = Alpha` 的发射器（直 alpha 的烟 / 尘），发射源**放在同一位置**，
-   粒子要**互相重叠**才看得出顺序。
-2. **期望**：两个源的精灵**按深度交错** —— 近处的粒子压在远处粒子之上，
-   不再是「一个源整块盖住另一个源」。
-   离线探针已验证这一层（组内发射器切换次数：每发射器一组 = 1，共享列表 = 10），
-   见 [跨发射器全局排序 §2.1](../issues/global-alpha-sorting.md)。
-3. 若两个源仍然是整块盖整块 ⇒ 共享列表**没有**生效，代码改动没进去，先看 DLL 时间戳。
+1. 两份发射器分别写 `BlendMode = Alpha` 和 `BlendMode = Premultiplied`，使用**相同的有效深度状态**。用不同颜色使两个源易辨认，让其粒子在不同距离互相重叠。
+2. **期望**：同组远近粒子按离相机的距离交错绘制，近处粒子覆盖远处粒子，而不是按发射器整块覆盖。把 `Premultiplied` 改为 `Premult`，结果不变。
+3. 把其中一个发射器的有效深度状态切到与另一个不同，确认两者仍各自排序，但不要求跨深度组交错。离线可运行 `tools/gpuparticles-regression/run_mesh_integration_probe_sort.ps1` 检查真实 GPU 排序列表。
 
 **段二：每个发射器自己的排序仍然正确**
 

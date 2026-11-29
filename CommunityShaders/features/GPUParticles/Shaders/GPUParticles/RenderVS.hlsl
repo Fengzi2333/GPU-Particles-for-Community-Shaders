@@ -3,7 +3,16 @@
 // (docs/issues/camera-space-saga.md section 39.11).
 #include "GPUParticles/GPUParticles.hlsli"
 
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+#include "GPUParticles/CrossBillboard.hlsli"
+StructuredBuffer<GPUParticles_CrossEmitterData> GPUParticles_CrossEmitters : register(t4);
+StructuredBuffer<GPUParticles_CrossState> GPUParticles_CrossStates : register(t5);
+cbuffer DrawGeometryCB : register(b2) { uint4 GPUParticles_DrawGeometry; };
+#endif
 StructuredBuffer<ParticleData> particles : register(t0);
+#ifdef GPUPARTICLES_TRANSMITTANCE_SURFACE_VS
+#include "GPUParticles/TransmittanceSurface.hlsli"
+#else
 StructuredBuffer<float4> GPUParticles_PointResults : register(t3);
 
 #if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_VISIBLE_LIST)
@@ -33,12 +42,33 @@ StructuredBuffer<uint> GPUParticles_ParticleList : register(t1);
 // the disabled cull path) keeps using the constant buffer below.
 StructuredBuffer<EmitterRenderData> emitterRenderData : register(t2);
 #endif
+#endif // !GPUPARTICLES_TRANSMITTANCE_SURFACE_VS
 
 cbuffer EmitterCB : register(b0)
 {
 	EmitterData emitter;
 };
 
+// Triangle strip corners, in order: (-1,-1), (1,-1), (-1,1), (1,1).
+float2 GPUParticles_QuadCorner(uint vertexID)
+{
+	return float2((vertexID & 1u) ? 1.0 : -1.0, (vertexID & 2u) ? 1.0 : -1.0);
+}
+float2 GPUParticles_QuadExtent(float2 corner, float size)
+{
+	return corner * size * 0.5;
+}
+
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+float3 GPUParticles_CrossVertexOffset(GPUParticles_CrossEmitterData geometry, GPUParticles_CrossState state,
+	uint plane, float size, float2 corner)
+{
+	float theta = geometry.layoutAngles.x + plane * (geometry.modeParams.w == 0u ? 3.14159265359 / geometry.modeParams.z : geometry.layoutAngles.y);
+	return GPUParticles_CrossRotate(state.baseOrientation, GPUParticles_CrossOffset(geometry.axisScale.xyz, size, theta, state.angleRadians, corner));
+}
+#endif
+
+#ifndef GPUPARTICLES_TRANSMITTANCE_SURFACE_VS
 // Per frame constants, byte for byte the same block SimulateCS.hlsl / EmitCS.hlsl
 // declare and GPUParticles.h:PerFrameData mirrors. GPUParticles_CameraPosAdjust is the
 // absolute world space camera position this draw subtracts, uploaded by the CPU. It is
@@ -129,7 +159,13 @@ struct VSOutput
 	// arrives at the pixel shader unchanged. The pixel shader needs it because the
 	// shadow and the sky's visibility are taken at the particle's centre.
 	float3 particleCenterWS : TEXCOORD6;
+#ifdef GPUPARTICLES_RIBBON_RENDER
+	float3 pointLighting : TEXCOORD7;
+	nointerpolation uint ribbonTile : TEXCOORD8;
+#else
 	nointerpolation float3 pointLighting : TEXCOORD7;
+#endif
+	float3 motionVelocityWS : TEXCOORD14;
 };
 
 // Expands one camera facing quad per particle instance.
@@ -149,14 +185,61 @@ struct VSOutput
 // it read, CullCS.hlsl writes emitter.slotBase + localSlot), so the lift above must
 // NOT be applied a second time - doing so made the culled draw read the wrong
 // particles.
+#ifdef GPUPARTICLES_RIBBON_RENDER
+#include "GPUParticles/RibbonRender.hlsli"
+#endif
 VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 {
+#ifdef GPUPARTICLES_RIBBON_RENDER
+	VSOutput ribbonEmpty=(VSOutput)0; ribbonEmpty.positionCS=float4(0,0,0,1);
+	if(RibbonDraw.y==0) return ribbonEmpty;
+	if(instanceID/RibbonDraw.y>=RibbonDraw.x) return ribbonEmpty;
+	uint ribbonEntry=instanceID/RibbonDraw.y, ribbonPlane=instanceID%RibbonDraw.y;
+#ifdef GPUPARTICLES_SORTED_LIST
+	uint ribbonListCount,ribbonListStride;GPUParticles_ParticleList.GetDimensions(ribbonListCount,ribbonListStride);
+	if(ribbonEntry>=ribbonListCount) return ribbonEmpty;
+	uint ribbonReference=GPUParticles_ParticleList[ribbonEntry];
+	if(ribbonReference==0xFFFFFFFFu)return ribbonEmpty;
+	if((ribbonReference&0x80000000u)!=0)return RibbonRender(vertexID,ribbonReference&0x7FFFFFFFu,ribbonPlane);
+	uint legacyCount,legacyStride;particles.GetDimensions(legacyCount,legacyStride);
+	if(ribbonReference>=legacyCount)return ribbonEmpty;
+	ParticleData legacyParticle=particles[ribbonReference];emitterRenderData.GetDimensions(legacyCount,legacyStride);
+	if(legacyParticle.emitterIndex>=legacyCount || !all(isfinite(legacyParticle.position)))return ribbonEmpty;
+#ifndef GPUPARTICLES_CROSS_BILLBOARD
+	if(ribbonPlane!=0)return ribbonEmpty;
+	instanceID=ribbonEntry;
+#endif
+#else
+	uint ribbonConfigCount,ribbonConfigStride;RibbonEmitters.GetDimensions(ribbonConfigCount,ribbonConfigStride);
+	uint ribbonDense=RibbonPublication.w>>2;
+	if(ribbonDense>=ribbonConfigCount)return ribbonEmpty;
+	return RibbonRender(vertexID,RibbonEmitters[ribbonDense].render.y+ribbonEntry,ribbonPlane);
+#endif
+#endif
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+	VSOutput empty = (VSOutput)0;
+	empty.positionCS = float4(0,0,0,1);
+	if (GPUParticles_DrawGeometry.x == 0u) return empty;
+	uint plane = instanceID % GPUParticles_DrawGeometry.x;
+	instanceID /= GPUParticles_DrawGeometry.x;
+	if (instanceID >= GPUParticles_DrawGeometry.y) return empty;
+#endif
 #if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_VISIBLE_LIST)
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+	uint listCount, listStride;
+	GPUParticles_ParticleList.GetDimensions(listCount, listStride);
+	if (instanceID >= listCount) return empty;
+#endif
 	uint slotIndex = GPUParticles_ParticleList[instanceID];
 #else
 	uint slotIndex = emitter.slotBase + instanceID;
 #endif
 
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+	uint particleCount, particleStride;
+	particles.GetDimensions(particleCount, particleStride);
+	if (slotIndex >= particleCount) return empty;
+#endif
 	ParticleData particle = particles[slotIndex];
 
 	float t = saturate(particle.life / max(particle.maxLife, 1e-5));
@@ -177,6 +260,48 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const uint particleEmitterIndex = emitter.emitterIndex;
 #endif
 
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+	if (particle.maxLife <= 0 || !all(isfinite(particle.position))) return empty;
+	uint emitterCount, emitterStride;
+	GPUParticles_CrossEmitters.GetDimensions(emitterCount, emitterStride);
+	if (particle.emitterIndex >= emitterCount) return empty;
+	GPUParticles_CrossEmitterData geometry = GPUParticles_CrossEmitters[particle.emitterIndex];
+	if (geometry.modeParams.x != 0xFFFFFFFFu) {
+		if (particle.life >= particle.maxLife) return empty;
+		if (plane >= geometry.modeParams.z || geometry.stateParams.w != GPUParticles_DrawGeometry.z || geometry.identityParams.x != particle.emitterIndex) return empty;
+		if (slotIndex < geometry.stateParams.z || slotIndex - geometry.stateParams.z >= geometry.stateParams.y) return empty;
+		uint auxiliaryIndex = geometry.stateParams.x + (slotIndex - geometry.stateParams.z);
+		if (auxiliaryIndex < geometry.stateParams.x) return empty;
+		uint stateCount, stateStride;
+		GPUParticles_CrossStates.GetDimensions(stateCount, stateStride);
+		if (auxiliaryIndex >= stateCount) return empty;
+		GPUParticles_CrossState state = GPUParticles_CrossStates[auxiliaryIndex];
+		if (state.valid == 0u) return empty;
+		float2 crossCorner = GPUParticles_QuadCorner(vertexID);
+		float3 offset = GPUParticles_CrossVertexOffset(geometry, state, plane, size, crossCorner);
+		float3 absolute = particle.position + offset;
+		float3 relative = absolute - GPUParticles_CameraPosAdjust.xyz;
+		float3 view = mul(GPUParticles_CameraView, float4(relative,1)).xyz;
+		VSOutput crossOutput = (VSOutput)0;
+		// Cross deliberately bypasses the legacy projection/terrain probes: normal camera pair only.
+		crossOutput.positionCS = mul(GPUParticles_CameraProj,float4(view,1));
+		if (!all(isfinite(crossOutput.positionCS)) || !all(isfinite(absolute))) return empty;
+		crossOutput.uv = crossCorner*.5+.5;
+		crossOutput.color = color;
+		crossOutput.screenUV = crossOutput.positionCS.w != 0 ? crossOutput.positionCS.xy/crossOutput.positionCS.w*float2(.5,-.5)+.5 : float2(0,0);
+		crossOutput.positionWS = absolute;
+		crossOutput.cameraWS = GPUParticles_CameraPosAdjust.xyz;
+		crossOutput.viewPos = view;
+		crossOutput.emitterIndex = particleEmitterIndex;
+		crossOutput.particleCenterWS = particle.position;
+		crossOutput.motionVelocityWS = particle.velocity;
+		uint crossPointCount, crossPointStride;
+		GPUParticles_PointResults.GetDimensions(crossPointCount, crossPointStride);
+		crossOutput.pointLighting = slotIndex < crossPointCount ? GPUParticles_PointResults[slotIndex].rgb : 0;
+		return crossOutput;
+	}
+	if (plane != 0u) return empty;
+#endif
 	// A slot that has never been simulated reports maxLife == 0; collapse it to a
 	// degenerate quad rather than drawing a full size billboard at the origin.
 	// CullCS.hlsl already drops dead slots, so this only matters on the fallback
@@ -184,10 +309,7 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	if (particle.maxLife <= 0.0)
 		size = 0.0;
 
-	// Triangle strip corners, in order: (-1,-1), (1,-1), (-1,1), (1,1).
-	float2 corner = float2(
-		(vertexID & 1u) ? 1.0 : -1.0,
-		(vertexID & 2u) ? 1.0 : -1.0);
+	float2 corner = GPUParticles_QuadCorner(vertexID);
 
 	// Expanding in view space keeps the quad facing the camera. The view and projection matrices
 	// arrive in our own per frame block (register(b1)) rather than being read out of the shared
@@ -222,7 +344,7 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	// happen before the camera transform, so it is applied to the world position here and
 	// the view space expansion below is skipped for that mode.
 	if (projectionProbe == GPUPARTICLES_PROJECTION_WORLD_BILLBOARD)
-		worldPosition += float3(corner * size * 0.5, 0.0);
+		worldPosition += float3(GPUParticles_QuadExtent(corner, size), 0.0);
 
 	float3 cameraRelative = worldPosition - GPUParticles_CameraPosAdjust.xyz;
 	if (projectionProbe == GPUPARTICLES_PROJECTION_CAMERA_RELATIVE) {
@@ -297,7 +419,7 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	if (projectionProbe == GPUPARTICLES_PROJECTION_NO_BILLBOARD)
 		viewOffset = corner * 0.25;
 	else if (projectionProbe != GPUPARTICLES_PROJECTION_WORLD_BILLBOARD)
-		viewOffset = corner * size * 0.5;
+		viewOffset = GPUParticles_QuadExtent(corner, size);
 	viewPosition.xy += viewOffset;
 
 	VSOutput output;
@@ -347,6 +469,7 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	// and the sky's visibility are taken at. It is absolute world space, like every
 	// other position the particle path carries (docs/particle-emission-pool.md).
 	output.particleCenterWS = particle.position;
+	output.motionVelocityWS = particle.velocity;
 	// t3 is explicitly null on failure/disabled frames; never consume stale slot light.
 	uint pointCount, pointStride;
 	GPUParticles_PointResults.GetDimensions(pointCount, pointStride);
@@ -356,5 +479,9 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	// uninterpolated in meaning (it is a per vertex value, so the pixel shader receives the
 	// perspective corrected interpolation of the four quad corners, i.e. the sprite's own position).
 	output.viewPos = viewPosition;
+#ifdef GPUPARTICLES_RIBBON_RENDER
+	output.ribbonTile = 0u; // Legacy entries in a mixed list retain the s1 clamp material path.
+#endif
 	return output;
 }
+#endif // !GPUPARTICLES_TRANSMITTANCE_SURFACE_VS

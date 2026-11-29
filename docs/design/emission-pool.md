@@ -568,14 +568,18 @@ t_j = (j + 0.5) / count_i          // ∈ (0, 1)
 
 | 步骤 | 对 freelist 的操作 | 说明 |
 |---|---|---|
-| `EmitCS(i)` | **pop**：`old = InterlockedAdd(head_i, -1)`；`old <= 0` ⇒ 回滚 `+1` 并放弃本次发射；否则 `local = deadList[slotBase_i + old - 1]` | 只消费**上一帧**死掉的槽 |
+| `EmitCS(i)` | **pop**：原子读取 `available`；非零时尝试 `InterlockedCompareExchange(head_i, available, available - 1, observed)`；只有 `observed == available` 才领取 `deadList[slotBase_i + available - 1]`，否则沿 `observed` 重试；0 时直接放弃 | 只消费**上一帧**死掉的槽；不允许先减再回滚 |
 | `SimulateCS(i)` | **push**：粒子死亡时 `deadList[slotBase_i + InterlockedAdd(head_i, +1)] = localSlot`（并置 `maxLife = 0`） | 本帧死的槽，下帧才可能被复用 |
 
-> **为什么不会同帧竞争**：Emit 与 Simulate 是两个先后执行的 dispatch（D3D11 会为共用 UAV 排序）。
+> **为什么不会发生 pop/push 同帧竞争**：Emit 与 Simulate 是两个先后执行的 dispatch（D3D11 会为共用 UAV 排序）。
 > 帧 N 的 Emit **只** pop（此时 Simulate 尚未跑，没有本帧 push 干扰）；帧 N 的 Simulate **只** push。
 > 于是帧 N 的 push 恰好是帧 N+1 的 Emit 可 pop 的 —— 这就是 `PLAN.md` **§5.3** 设想的"一帧延迟回收"。
 
+> **pop 仍有并发**：同一 Emit dispatch 内的线程／线程组仍会争用 `head_i`。合法初值下必须始终保持 `0 <= head_i <= quota_i`，只有非零 CAS 成功者可以读对应栈项；不能靠事后回滚掩盖短暂下溢。该 pass 内只减不增，下一 dispatch 才 push，因此无需处理同 pass 的 push/pop ABA。
+>
 > **兜底**：若某发射器一帧内发的比回收的多（`spawnCount_i > head_i`），Emit 会在 `head_i` 触底时**放弃多出的发射**（不覆盖活粒子）。这正是"配额"该有的硬边界。
+>
+> 相关故障与证据：[长寿命满池后的闪烁](../issues/emission-pool.md#freelist-saturation-underflow)。
 
 ### 6.4 D7 超配：先到先得（FCFS）硬截断
 

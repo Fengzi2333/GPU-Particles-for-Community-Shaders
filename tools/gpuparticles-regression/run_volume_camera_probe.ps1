@@ -2,7 +2,8 @@ param()
 $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cs = (Resolve-Path (Join-Path $dir '..\..\CommunityShaders')).Path
-$build = Join-Path $cs 'build\ALL\volume-camera-tests'
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (Join-Path $cs 'build\ALL\volume-camera-tests')
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 # Exercise the exact runtime constructor, not a separately handwritten inverse.
 $source = [IO.File]::ReadAllText("$cs\src\Features\GPUParticles.cpp")

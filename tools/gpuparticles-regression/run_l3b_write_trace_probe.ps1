@@ -2,7 +2,8 @@ $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = (Resolve-Path (Join-Path $dir '..\..')).Path
 $cs = Join-Path $root 'CommunityShaders'
-$build = Join-Path $cs 'build\ALL\l3b-regression'
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (Join-Path $cs 'build\ALL\l3b-regression')
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $vs = 'C:\Program Files\Microsoft Visual Studio\18\Community'
 Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')

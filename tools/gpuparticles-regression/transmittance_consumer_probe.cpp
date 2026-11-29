@@ -41,6 +41,7 @@ static void FixContracts(GPUParticles& p,const char* mode){
   Check(consumerMapCalls==maps,"all same-publication gate and light recovery paths reuse CB bytes");
  }
 }
+#include "legacy_regression_scattering_oracle.h"
 static std::vector<DirectX::XMFLOAT4> SampleWorld(Consumer&,const Field&,const std::vector<DirectX::XMFLOAT4>&,bool);
 static void Root(Scene& scene){
  auto* c=globals::d3d::context;auto& p=globals::features::gpuParticles;Setup(p);
@@ -53,7 +54,7 @@ static void Root(Scene& scene){
  Check(Ready(p,true),"actual Early core succeeds");
  Check(bool(p.QueryTransmittance(globals::state->frameCount)),"total On diagnostic Off must publish root field");
  Check(!p.QueryTransmittance(globals::state->frameCount-1),"root rejects old global frame");
- {Consumer actual;auto values=SampleWorld(actual,p.QueryTransmittance(globals::state->frameCount),{{.5f,.5f,.5f,0}},true);Check(std::abs(values[0].x-std::sqrt(.5f))<1e-3,"public helper consumes actual Early-produced prefix");actual.Reset(c);}
+ {Consumer actual;auto values=SampleWorld(actual,p.QueryTransmittance(globals::state->frameCount),{{.5f,.5f,.5f,0}},true);const double expected=LegacyScatteringOracle::UniformQuery(.5,.5,.5,std::log(2.),std::log(2.),4,4,32);std::cout<<"ACTUAL_EARLY_PUBLIC value="<<values[0].x<<" independent_double="<<expected<<'\n';Check(std::abs(values[0].x-expected)<1e-3,"public helper consumes actual Early-produced prefix");actual.Reset(c);}
  unsigned before=consumerMapCalls;p.BindTransmittanceForScene();Slots(true);
  Check(consumerMapCalls==before+1,"first identity uploads once");p.BindTransmittanceForScene();Slots(true);
  Check(consumerMapCalls==before+1,"repeat identity does not Map");
@@ -157,12 +158,12 @@ static void Numeric(){
  Consumer owner;auto point=[](float x,float y,float z){return DirectX::XMFLOAT4{100+x,200+y,300+z,0};};
  for(float tau:{0.f,float(std::log(2.)),float(std::log(4.))}){
   Synthetic s(tau,tau);std::vector<DirectX::XMFLOAT4> points{point(.5f,.5f,0),point(.5f,.5f,.25f),point(.5f,.5f,.5f),point(.5f,.5f,.75f),point(.5f,.5f,1)};
-  auto values=SampleWorld(owner,s.field,points);for(unsigned i=0;i<values.size();++i)Check(std::abs(values[i].x-std::exp(-tau*float(i)/4))<2e-5,"public absolute-world T1/.5/.25 front back and fractional depth");
-  s.field.constants.sourceDepth={1,1,0,0};values=SampleWorld(owner,s.field,points);for(unsigned i=0;i<values.size();++i)Check(std::abs(values[i].x-std::exp(-tau*(1-float(i)/4)))<2e-5,"public reversed depth preserves travel orientation");
+  auto values=SampleWorld(owner,s.field,points);for(unsigned i=0;i<values.size();++i)Check(std::abs(values[i].x-LegacyScatteringOracle::UniformQuery(.5,.5,double(i)/4,tau,tau))<2e-5,"public absolute-world T1/.5/.25 front back and fractional depth");
+  s.field.constants.sourceDepth={1,1,0,0};values=SampleWorld(owner,s.field,points);for(unsigned i=0;i<values.size();++i)Check(std::abs(values[i].x-LegacyScatteringOracle::UniformQuery(.5,.5,double(i)/4,tau,tau,32,32,32,true))<2e-5,"public reversed depth preserves travel orientation");
  }
  Synthetic overlap(float(std::log(2.)),float(std::log(4.)));
  auto result=SampleWorld(owner,overlap.field,{point(0,.5f,.5f),point(.0625f,.5f,.5f),point(.125f,.5f,.5f),point(.5f,.5f,.5f)});
- float farT=.5f,nearT=std::sqrt(.5f);Check(std::abs(result[0].x-farT)<1e-5&&std::abs(result[1].x-(nearT+farT)/2)<1e-5&&std::abs(result[2].x-nearT)<1e-5&&std::abs(result[3].x-nearT)<1e-5,"distinct cascades interpolate T continuously across four texels and prefer near interior");
+ float farT=.5f,nearT=std::sqrt(.5f);Check(std::abs(result[0].x-LegacyScatteringOracle::UniformQuery(0,.5,.5,std::log(2.),std::log(4.)))<1e-5&&std::abs(result[1].x-LegacyScatteringOracle::UniformQuery(.0625,.5,.5,std::log(2.),std::log(4.)))<1e-5&&std::abs(result[2].x-nearT)<1e-5&&std::abs(result[3].x-nearT)<1e-5,"distinct cascades interpolate T continuously across four texels and prefer near interior");
  // A camera-relative caller reconstructs the same absolute coordinate using its own camera origin.
  DirectX::XMFLOAT4 relative{.5f,.5f,.5f,0};relative.x+=100;relative.y+=200;relative.z+=300;
  Check(std::abs(SampleWorld(owner,overlap.field,{relative})[0].x-nearT)<1e-5,"nonzero camera-origin bridge equals absolute-world projection");
@@ -173,14 +174,15 @@ static void Numeric(){
  Check(SampleWorld(owner,overlap.field,{relative},false)[0].y==0,"public enabled helper rejects neutral null authorization");
  Check(SampleWorld(owner,overlap.field,{relative})[0].y==1,"public enabled helper accepts current legal authorization");
  auto depthBlend=SampleWorld(owner,overlap.field,{point(.5f,.5f,1.f-1.f/64)});
- Check(std::abs(depthBlend[0].x-(std::pow(.5f,1.f-1.f/64)+std::pow(.25f,1.f-1.f/64))/2)<1e-5,"one depth-bin transition interpolates T smoothly");
+ Check(std::abs(depthBlend[0].x-LegacyScatteringOracle::UniformQuery(.5,.5,1.-1./64,std::log(2.),std::log(4.)))<1e-5,"one depth-bin transition interpolates T smoothly");
  auto invalid=overlap.field;invalid.constants.configuration.x=0;neutral(invalid,{relative});invalid=overlap.field;invalid.constants.configuration.x=33;neutral(invalid,{relative});
  invalid=overlap.field;for(auto& m:invalid.constants.projection)m._44=0;neutral(invalid,{relative});
  invalid=overlap.field;for(auto& m:invalid.constants.projection)m._11=nan;neutral(invalid,{relative});
  invalid=overlap.field;invalid.constants.projection[0]._41=-110;Check(std::abs(SampleWorld(owner,invalid,{relative})[0].x-farT)<1e-5,"only far cascade valid uses far without clamping");
  invalid=overlap.field;invalid.constants.projection[1]._41=-110;Check(std::abs(SampleWorld(owner,invalid,{relative})[0].x-nearT)<1e-5,"only near cascade valid uses near");
- Synthetic cap(160,160);auto sampleTiny=SampleWorld(owner,cap.field,{point(.5f,.5f,.001f)});Check(std::abs(sampleTiny[0].x-std::exp(-.16f))<2e-3,"fraction reconstruction precedes cap80");
- auto saturated=SampleWorld(owner,cap.field,{point(.5f,.5f,1)});Check(saturated[0].x>0&&saturated[0].x<1e-34f,"cap80 keeps finite positive lower bound");
+ // Keep cap discrimination away from fully neutral endpoints; original tolerances remain unchanged.
+ Synthetic cap(160,160);auto sampleTiny=SampleWorld(owner,cap.field,{point(.5f,.5f,.01f)});const double fractional=LegacyScatteringOracle::UniformQuery(.5,.5,.01,160,160);Check(std::abs(fractional-LegacyScatteringOracle::UniformQuery(.5,.5,.01,80,80))>.05,"fraction-before-cap fixture remains nonvacuous through public fade");Check(std::abs(sampleTiny[0].x-fractional)<2e-3,"fraction reconstruction precedes cap80");
+ auto saturated=SampleWorld(owner,cap.field,{point(.5f,.5f,.75f)});Check(saturated[0].x>0&&saturated[0].x<1e-34f,"cap80 keeps finite positive lower bound");
  owner.Reset(globals::d3d::context);globals::d3d::context->ClearState();std::cout<<"CONSUMER_PUBLIC_HLSL_WARP=PASS\n";
 }
 int main(){try{

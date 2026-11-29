@@ -31,7 +31,11 @@ float3 GPUParticles_FiniteProduct(float3 a, float3 b)
 	const float maximum = 3.402823466e38f;
 	return min(max(a, 0.0f.xxx), maximum.xxx / max(b, 1.0f.xxx)) * max(b, 0.0f.xxx);
 }
-GPUParticlesMaterialInputs GPUParticles_SampleMaterial(float4 baseOpacity, float4 emissionStrength, float opticalDepth, uint4 indices, float2 uv, float4 emitterColor, bool textureColor, uint sources, float4 prepared)
+GPUParticlesMaterialInputs GPUParticles_SampleMaterial(float4 baseOpacity, float4 emissionStrength, float opticalDepth, uint4 indices, float2 uv, float4 emitterColor, bool textureColor, uint sources, float4 prepared
+#ifdef GPUPARTICLES_RIBBON_RENDER
+, bool ribbonTile, float2 uvDx, float2 uvDy
+#endif
+)
 {
 	GPUParticlesMaterialInputs m;
 	m.baseColor = (sources & MATERIAL_EMITTER_CURVE) != 0 ? emitterColor.rgb : baseOpacity.rgb;
@@ -47,7 +51,11 @@ GPUParticlesMaterialInputs GPUParticles_SampleMaterial(float4 baseOpacity, float
 	else if ((sources & MATERIAL_PREPARED_OPACITY) != 0)
 		m.opacity = prepared.a;
 	else if ((sources & MATERIAL_RADIAL_OPACITY) != 0) {
+#ifdef GPUPARTICLES_RIBBON_RENDER
+		const float2 p = float2(ribbonTile ? frac(uv.x) : uv.x, uv.y) * 2 - 1;
+#else
 		const float2 p = uv * 2 - 1;
+#endif
 		const float f = saturate(1 - dot(p, p));
 		m.opacity = f * f;
 	}

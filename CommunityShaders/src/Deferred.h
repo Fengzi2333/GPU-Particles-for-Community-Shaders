@@ -1,8 +1,11 @@
 #pragma once
 
 #include <DirectXMath.h>
+#include <memory>
 
 #include "Buffer.h"
+#include "DeferredSurfaceComposition.h"
+#include "DeferredSurfaceShadowReceiver.h"
 #include "RE/B/BSShadowDirectionalLight.h"
 #include "Utils/VersionedRelocation.h"
 
@@ -12,6 +15,12 @@
 #define NORMALROUGHNESS RE::RENDER_TARGETS::kRAWINDIRECT_DOWNSCALED
 #define MASKS RE::RENDER_TARGETS::kRAWINDIRECT_PREVIOUS
 #define MASKS2 RE::RENDER_TARGETS::kRAWINDIRECT_PREVIOUS_DOWNSCALED
+
+namespace DeferredSurfaceDecalBridge
+{
+	class Resources;
+	struct DrawProof;
+}
 
 class Deferred
 {
@@ -49,6 +58,31 @@ public:
 
 	/** @brief Creates render targets, samplers, and the directional shadow structured buffer. */
 	void SetupResources();
+
+	/** @brief Prepares opt-in native surface composition before geometry, within the complete owner cap. */
+	bool PrepareSurfaceComposition(uint64_t maximumOwnedBytes, std::string& error) noexcept;
+	/** @brief Restores the original Masks2 target before geometry; old replacements retire asynchronously. */
+	bool ReleaseSurfaceComposition(std::string& error) noexcept;
+	/** @brief Reports the exact installed extended-target identity, independently of shader invalidation. */
+	bool HasSurfaceCompositionTarget() const noexcept;
+	/** @brief Active/retired target and decal ownership, independent of exact table identity; excludes idle consumer shader caches. */
+	bool HasSurfaceCompositionOwnership() const noexcept;
+	/** @brief Selects type/content-compatible consumers even when the exact submission lease was lost. */
+	bool RequiresSurfaceCompositionConsumer() const noexcept;
+	/** @brief True only when the target and current-generation composite shaders are prepared together. */
+	bool SurfaceCompositionReady() const noexcept;
+	/** @brief Complete additional target/retirement charge plus nominal opt-in composite shader objects. */
+	uint64_t SurfaceCompositionAllocatedBytes() const noexcept;
+	/** @brief Production evidence owner for native directional mask receivers; no background-mask inference. */
+	DeferredSurfaceShadowReceiver::Tracker& GetSurfaceShadowReceiver() noexcept { return surfaceShadowReceiver; }
+	/** @brief Publishes the exact original R16 AO for this frame, before Mesh replaces the endpoint output. */
+	bool InitialiseSurfaceCompositionAO(std::string& error) noexcept;
+	/** @brief Current-frame original native AO; null when initialization/identity is unavailable. */
+	ID3D11ShaderResourceView* GetSurfaceCompositionVertexAO() const noexcept;
+	/** @brief Cheap hook gate: native draws are duplicated only inside the explicit decal output window. */
+	bool IsSurfaceDecalWindow() const noexcept { return surfaceDecalWindow; }
+	/** @brief Mirrors a proved native decal result, never replacing or cancelling its original draw. */
+	void MirrorSurfaceDecalDraw(ID3D11DeviceContext*, const DeferredSurfaceDecalBridge::DrawProof&, void (*draw)(void*), void* argument) noexcept;
 
 	/** @brief Runs feature reflection prepasses with render targets unbound. */
 	void ReflectionsPrepasses();
@@ -123,6 +157,18 @@ public:
 	ID3D11SamplerState* pointSampler = nullptr;
 
 private:
+	Deferred();
+	~Deferred();
+	DeferredSurfaceComposition::Resources surfaceCompositionResources;
+	DeferredSurfaceShadowReceiver::Tracker surfaceShadowReceiver;
+	std::unique_ptr<DeferredSurfaceDecalBridge::Resources> surfaceDecalBridge;
+	uint64_t surfaceTargetGeneration = 0, surfaceViewportGeneration = 0;
+	D3D11_VIEWPORT surfacePreparedViewport{};
+	uint32_t surfaceNativeAOFrame = UINT32_MAX;
+	ID3D11ShaderResourceView* surfaceNativeAOView = nullptr; // Address token; matching owner holds the allocation.
+	bool surfaceDecalWindow = false, surfaceDecalFailureLogged = false, surfaceDecalCacheInvalidated = false;
+	winrt::com_ptr<ID3D11ComputeShader> surfaceComposite, surfaceCompositeInterior;
+	bool surfaceCompositionShadersReady = false, surfaceCompositionCompilationAttempted = false;
 	ShadowMatrixSnapshot shadowMatrixSnapshot;
 	uint64_t shadowMatrixGeneration = 0;
 	template <typename T>
@@ -134,6 +180,20 @@ public:
 		struct Main_RenderShadowMaps
 		{
 			static void thunk();
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+
+		/** @brief Core z-prepass boundary, including builds without Terrain Blending. */
+		struct Main_RenderDepth
+		{
+			static void thunk(bool a1, bool a2);
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+
+		/** @brief Real native shadowmask scope, shared with frame annotations rather than a diagnostic detour. */
+		struct Main_RenderShadowmasks
+		{
+			static void thunk(bool a1);
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 
@@ -179,6 +239,7 @@ public:
 			stl::write_vfunc<0x35, BSCubeMapCamera_RenderCubemap>(RE::VTABLE_BSCubeMapCamera[0]);
 
 			stl::write_thunk_call<Main_RenderShadowMaps>(REL::RelocationID(35560, 36559).address() + Util::VersionedRelocation::Select(0x2EC, 0x2EC, 0x30A));
+			stl::write_thunk_call<Main_RenderDepth>(REL::RelocationID(35560, 36559).address() + Util::VersionedRelocation::Select(0x395, 0x395, 0x3B3));
 
 			stl::write_thunk_call<Main_RenderWorld>(REL::RelocationID(35560, 36559).address() + Util::VersionedRelocation::Select(0x831, 0x841, 0x85E));
 			stl::write_thunk_call<Main_RenderWorld_Start>(REL::RelocationID(99938, 106583).address() + REL::Relocate(0x8E, 0x84));
@@ -186,6 +247,7 @@ public:
 
 			stl::write_thunk_call<Main_RenderFirstPersonView>(REL::RelocationID(35560, 36559).address() + Util::VersionedRelocation::Select(0x944, 0x954, 0x971));
 
+			stl::detour_thunk<Main_RenderShadowmasks>(REL::RelocationID(100422, 107140));
 			stl::detour_thunk<Renderer_ResetState>(REL::RelocationID(75570, 77371));
 
 			logger::info("[Deferred] Installed hooks");

@@ -59,11 +59,30 @@ namespace GPUParticlesTransmittance
 		bool textureColor = false;
 		bool operator==(const Identity&) const = default;
 	};
+	enum class SurfaceKind { Billboard, Cross, Ribbon, Mesh };
+	struct SurfaceConstants
+	{
+		DirectX::XMFLOAT4 direction{};  // Validated light travel, filled by Producer.
+		DirectX::XMUINT4 control{}, meshPublication{};  // control: emitter index, flags (WrapU = 2 only), instance count, reserved zero
+	};
+	static_assert(sizeof(SurfaceConstants) == 48 && offsetof(SurfaceConstants, control) == 16 &&
+		offsetof(SurfaceConstants, meshPublication) == 32);
+	struct SurfaceDraw
+	{
+		SurfaceKind kind = SurfaceKind::Billboard;
+		std::array<std::byte, 304> emitter{};
+		std::array<ID3D11ShaderResourceView*, 16> views{};  // Borrowed VS slots for this render-thread submission.
+		DirectX::XMUINT4 geometry{}, ribbonPublication{};
+		SurfaceConstants constants;
+		ID3D11ShaderResourceView* opticalDepthOverride = nullptr;  // Borrowed PS t22; null uses Identity::views[7].
+	};
 	struct Input
 	{
 		Identity identity;
 		Light light;
 		std::vector<GPUParticlesVolume::Metadata> metadata;
+		std::vector<SurfaceDraw> surfaces;
+		std::vector<uint32_t> disabledVolumeEmitters;  // Sorted, indexed by emitter, not metadata row.
 	};
 	struct Constants
 	{
@@ -99,7 +118,7 @@ namespace GPUParticlesTransmittance
 	};
 
 	// Pure CPU history: no Field, SRV, COM reference, or stale consumer authority.
-	enum class SubmissionStatus { Off, Waiting, Submitted, Invalidated, InputsUnavailable, Failed };
+	enum class SubmissionStatus { Off, Waiting, NoEligibleCasters, Submitted, Invalidated, InputsUnavailable, Failed };
 	struct SubmissionFacts
 	{
 		SubmissionStatus status = SubmissionStatus::Waiting;
@@ -131,7 +150,7 @@ namespace GPUParticlesTransmittance
 		       std::abs(m._44 - 1.f) <= 4 * std::numeric_limits<float>::epsilon();
 	}
 	/** @brief Validates uploaded matrix/inverse roundtrips and sunlight endpoint orientation. No guessed sign. */
-	inline bool ValidateLight(const Light& light, DirectX::XMFLOAT4& sourceDepth)
+	inline bool ValidateLight(const Light& light, DirectX::XMFLOAT4& sourceDepth, DirectX::XMFLOAT3* unitTravel = nullptr)
 	{
 		using namespace DirectX;
 		if (!light.sun || !light.directional)
@@ -182,7 +201,14 @@ namespace GPUParticlesTransmittance
 		if (reversed[0] != reversed[1])
 			return false;
 		sourceDepth = { reversed[0] ? 1.f : 0.f, reversed[1] ? 1.f : 0.f, 0, 0 };
+		if (unitTravel)
+			XMStoreFloat3(unitTravel, travel);
 		return true;
+	}
+	/** @brief Caster policy filters the draw ranges, not the index space of the metadata SRV. */
+	inline bool VolumeEmitterDisabled(const Input& input, uint32_t emitter)
+	{
+		return std::binary_search(input.disabledVolumeEmitters.begin(), input.disabledVolumeEmitters.end(), emitter);
 	}
 	/** @brief Flattens accepted Volume quotas without emitter-boundary batch fragmentation or truncation. */
 	inline bool BuildRanges(const Input& input, std::vector<Range>& ranges)
@@ -195,6 +221,8 @@ namespace GPUParticlesTransmittance
 		for (uint32_t i = 0; i < input.metadata.size(); ++i) {
 			const auto& m = input.metadata[i];
 			const auto& s = m.slots;
+			if (VolumeEmitterDisabled(input, s.z))
+				continue;
 			if (!s.y || s.x < previousEnd || s.x > identity.slots || s.y > identity.slots - s.x ||
 				s.y > MaximumSlots - total || s.z >= identity.emitters || !Affine(m.normalizedWorldToUVW) ||
 				!std::isfinite(m.dimensions.x) || !std::isfinite(m.dimensions.y) || !std::isfinite(m.dimensions.z) ||

@@ -7,10 +7,8 @@
 // ParticleFade.hlsli on purpose - it must not call the helpers it is judging.
 #include "GPUParticles/MaterialDiagnostics.hlsli"
 
-// Required by ExponentialHeightFog.hlsli (SampleVolumetricFog). It has to be
-// declared before that include: HLSL resolves global resources in source
-// order and SampleVolumetricFog references this sampler. We only take the
-// NoVolumetric fog path, which never actually samples it.
+// Retain the shared lighting sampler name. The opt-in particle scene-fog
+// path aliases its own lookup to the explicitly bound linear clamp (s1).
 SamplerState SampColorSampler : register(s0);
 
 // The sprite's sampler.
@@ -31,6 +29,10 @@ SamplerState SampColorSampler : register(s0);
 SamplerState GPUParticles_LinearClamp : register(s1);
 #define GPUPARTICLES_MATERIAL_SAMPLER
 #define GPUParticles_MaterialSampler GPUParticles_LinearClamp
+#ifdef GPUPARTICLES_RIBBON_RENDER
+SamplerState GPUParticles_RibbonWrap : register(s2);
+#define GPUPARTICLES_MATERIAL_SAMPLE(tex, coordinates) (ribbonTile ? tex.SampleGrad(GPUParticles_RibbonWrap, coordinates, uvDx, uvDy) : tex.Sample(GPUParticles_MaterialSampler, coordinates))
+#endif
 #include "GPUParticles/MaterialInputs.hlsli"
 
 // The lighting. The shadow map is read with the particle pass's own linear clamp
@@ -44,7 +46,7 @@ SamplerState GPUParticles_LinearClamp : register(s1);
 #include "GPUParticles/ShadowDiagnostics.hlsli"
 #undef LinearSampler
 
-#include "ExponentialHeightFog/ExponentialHeightFog.hlsli"
+#include "GPUParticles/ParticleSceneFog.hlsli"
 
 // The pixel shader no longer needs the emitter block: the grouped draw renders
 // several emitters at once, so there is no single emitter whose constant buffer
@@ -76,11 +78,6 @@ static const uint GPUPARTICLES_FLAG_SOFT_UV_POSITION_CS = 1u;
 // do not use (bits 0-6 are taken: the soft UV probe, the projection probe in bits 1-4, the
 // terrain view projection and the magenta tint), and they change what this shader does with
 // the sprite - never how the frame is composited. The C++ side is GPUParticles.h.
-//
-// GPUPARTICLES_PREMULTIPLIED used to select the sprite's representation here. It no longer
-// does: the material is the same in every variant, and only the blend state differs. The
-// define is still compiled (the variant is still built and still bound) so the shader set
-// and its stage gate stay as they are.
 static const uint GPUPARTICLES_FLAG_DIAG_WHITE_RGB = 1u << 7;
 static const uint GPUPARTICLES_FLAG_DIAG_IGNORE_ALPHA = 1u << 8;
 static const uint GPUPARTICLES_FLAG_DIAG_BYPASS_TINT = 1u << 9;
@@ -144,6 +141,7 @@ static const uint GPUPARTICLES_FLAG_USE_TEXTURE_COLOUR = 1u << 24;
 // The mode: what the diagnostic shows. Three bits.
 static const uint GPUPARTICLES_SHADOWDIAG_MODE_SHIFT = 25u;
 static const uint GPUPARTICLES_SHADOWDIAG_MODE_MASK = 0x7u;
+static const uint GPUPARTICLES_FLAG_DEBUG_ISOLATE_BOUNCE = 1u << 29;
 
 // Every emitter's sprite lives in one texture array, one slice per distinct
 // texture file. The grouped draw binds the array and samples the slice the
@@ -211,6 +209,10 @@ void PublishClipProbe(float2 a_screenUV, float2 a_positionCS)
 // helper: the shadow map is read with it, and HLSL resolves a resource at its
 // declaration.
 
+#if defined(GPUPARTICLES_TRANSPARENT_MOTION) && GPUPARTICLES_TRANSPARENT_MOTION == 1 && !defined(GPUPARTICLES_CLIP_PROBE) && !defined(GPUPARTICLES_NO_SPRITE_PS_ENTRY)
+#define GPUPARTICLES_SPRITE_MOTION
+#endif
+
 struct PSInput
 {
 	float4 positionCS : SV_POSITION;
@@ -227,15 +229,25 @@ struct PSInput
 	// same value, so it arrives here unchanged: it is the point the shadow and the
 	// sky's visibility are taken at.
 	float3 particleCenterWS : TEXCOORD6;
+#ifdef GPUPARTICLES_RIBBON_RENDER
+	float3 pointLighting : TEXCOORD7;
+	nointerpolation uint ribbonTile : TEXCOORD8;
+#else
 	nointerpolation float3 pointLighting : TEXCOORD7;
+#endif
+#ifdef GPUPARTICLES_SPRITE_MOTION
+	float3 motionVelocityWS : TEXCOORD14;
+#endif
 };
 
-// The sprite is shaped here and composited by the blend state, which is additive by
-// default and ONE / INV_SRC_ALPHA for the premultiplied mode. Only the premultiplied
-// variant has anything to do beyond shaping the sprite, so the two paths share one
-// function and differ in the last statement (see GPUPARTICLES_PREMULTIPLIED).
-float4 main(PSInput input) : SV_TARGET
+// The shader produces a premultiplied material. OM selects additive (ONE / ONE)
+// or sorted alpha composition (ONE / INV_SRC_ALPHA) without a shader permutation.
+float4 GPUParticles_ShadeSprite(PSInput input)
 {
+#ifdef GPUPARTICLES_RIBBON_RENDER
+	// Evaluate derivatives before diagnostics, source selection or any divergent branch.
+	float2 ribbonDx=ddx(input.uv), ribbonDy=ddy(input.uv);
+#endif
 	// TEMPORARY probe (panel: "Debug: tint particles magenta"): whatever turns magenta on screen
 	// is what this draw produced, which settles "is the bright blob ours" without any log.
 	if ((GPUParticles_Flags & 64u) != 0u) {
@@ -289,7 +301,11 @@ float4 main(PSInput input) : SV_TARGET
 		// a sprite (docs/issues/blending-modes.md).
 		const uint slice = renderData.slotParams.x;
 		const float2 spriteUV = input.uv * renderData.uvScale.xy;
+#ifdef GPUPARTICLES_RIBBON_RENDER
+		sample = input.ribbonTile != 0 ? particleTextures.SampleGrad(GPUParticles_RibbonWrap, float3(spriteUV, slice), ribbonDx*renderData.uvScale.xy, ribbonDy*renderData.uvScale.xy) : particleTextures.Sample(GPUParticles_LinearClamp, float3(spriteUV, slice));
+#else
 		sample = particleTextures.Sample(GPUParticles_LinearClamp, float3(spriteUV, slice));
+#endif
 	} else {
 		sample = 0.0f.xxxx; // No prepared sprite source; constants/radial/new DDS resolve below.
 	}
@@ -298,7 +314,11 @@ float4 main(PSInput input) : SV_TARGET
 		renderData.materialEmission, renderData.materialParams.x, renderData.materialTextureIndices, input.uv,
 		(legacyDiagnostics && (flags & GPUPARTICLES_FLAG_DIAG_BYPASS_TINT) != 0u) ? 1.0f.xxxx : input.color,
 		(flags & GPUPARTICLES_FLAG_USE_TEXTURE_COLOUR) != 0u &&
-			!(legacyDiagnostics && (flags & GPUPARTICLES_FLAG_DIAG_WHITE_RGB) != 0u), sources, sample);
+			!(legacyDiagnostics && (flags & GPUPARTICLES_FLAG_DIAG_WHITE_RGB) != 0u), sources, sample
+#ifdef GPUPARTICLES_RIBBON_RENDER
+		, input.ribbonTile != 0, ribbonDx, ribbonDy
+#endif
+		);
 	// The historical stage oracle starts at the RESOLVED input, not at source selection.
 	// Its premultiplied reference is diagnostic bookkeeping only; normal composition uses inputs.
 	sample = float4(inputs.baseColor * inputs.opacity, inputs.opacity);
@@ -448,14 +468,19 @@ float4 main(PSInput input) : SV_TARGET
 	// a scene that does not use it. An emitter that only emits still needs the
 	// application below, so the two conditions are separate.
 	float3 lightingFactor = 1.0f.xxx;
-	if (!stageDiagActive && renderData.lightParams.x > 0.0f) {
+	GPUParticlesMaterialInputs composeInputs = inputs;
+	float composeLit = stageDiagActive ? 0.0f : renderData.lightParams.x;
+	if (!stageDiagActive && (GPUParticles_Flags & GPUPARTICLES_FLAG_DEBUG_ISOLATE_BOUNCE) != 0u) {
+		lightingFactor = renderData.lightParams.x > 0.0f ? input.pointLighting * saturate(renderData.lightParams.x) : 0.0f.xxx;
+		composeInputs.emission = 0.0f.xxx;
+		composeLit = 1.0f;
+	} else if (!stageDiagActive && renderData.lightParams.x > 0.0f) {
 		const ParticleLightingTerms lightingTerms = GPUParticles_GatherLightingTerms(
 			input.particleCenterWS, input.cameraWS, input.positionCS.xy, renderData.lightParams.y);
 		lightingFactor = GPUParticles_LightingFactor(lightingTerms, input.pointLighting);
 	}
 	// The ONLY shipping compose: source resolution, lighting, independent emission, coverage.
-	material = GPUParticles_ComposeMaterialInputs(inputs, lightingFactor,
-		stageDiagActive ? 0.0f : renderData.lightParams.x, tint.a);
+	material = GPUParticles_ComposeMaterialInputs(composeInputs, lightingFactor, composeLit, tint.a);
 	tintStage = material;
 
 	// Soft particles: fade the sprite out wherever the scene is nearer than the
@@ -520,39 +545,11 @@ float4 main(PSInput input) : SV_TARGET
 		}
 	}
 
-	// Fog: attenuate the sprite by the exponential height fog transmittance so
-	// distant particles fade into the atmosphere instead of reading as pasted on
-	// top of it.
-	//
-	// ExponentialHeightFog's w is the fog AMOUNT, not the transmittance. The engine's own
-	// shaders use it as the lerp factor towards the fog colour (Water.hlsl:
-	// lerp(finalColorPreFog, fogColor, exponentialHeightFog.w)), and the transmittance is
-	// 1 - w (ExponentialHeightFog.hlsli: analyticalTransmittance = 1.0f - analyticalFog.w).
-	// Multiplying by w therefore had the fog backwards: in clear weather, where the amount
-	// is near zero, it turned the sprite black while leaving its alpha alone - and an
-	// alpha blended sprite that is black punches a hole in the scene instead of fading
-	// into it. The fog is a fade like any other, so it enters the fade factor and scales
-	// the material like every other fade: the sprite dissolves into the fog rather than
-	// occluding the background with a colour it no longer has. The fog colour itself is
-	// not added: this pass passes white as the fog base and has no access to the scene's
-	// fog colour, and a particle has no business glowing with it.
-	//
-	// The position the fog is asked about is CAMERA RELATIVE. The fog API's
-	// positionWS is the vector from the camera to the point: it is the ray the fog
-	// is integrated along (ExponentialHeightFog.hlsli:149: viewToPos = positionWS,
-	// and the ray's length and its height change are read from it), and the camera
-	// itself is passed separately as the second argument. The engine's own sky
-	// does the same: Sky.hlsl:309 builds its fog position out of FogPosition, which
-	// the sky's vertex shader made camera relative (Sky.hlsl:124).
-	//
-	// The particle's position was passed in ABSOLUTE world space, so the ray the
-	// fog integrated was tens of thousands of units long and its height change was
-	// the particle's absolute altitude. The fog's density then came from how high
-	// the camera is, not from how far away the particle is.
+	// Use the fragment's camera-relative position, not the billboard centre or
+	// the depth of the background. The existing fade and diagnostic both use T.
 	if (!legacyDiagnostics || (flags & GPUPARTICLES_FLAG_DIAG_BYPASS_FOG) == 0u) {
 		if (SharedData::exponentialHeightFogSettings.enabled) {
-			float4 fog = ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(input.positionWS - input.cameraWS, input.cameraWS, float3(1.0, 1.0, 1.0));
-			fogFactor = 1.0f - fog.w;
+			fogFactor = GPUParticles_SceneFogTransmittance(input.positionWS - input.cameraWS, input.cameraWS);
 			fade *= fogFactor;
 		}
 	}
@@ -622,3 +619,23 @@ float4 main(PSInput input) : SV_TARGET
 	}
 	return outputColor;
 }
+
+#ifndef GPUPARTICLES_NO_SPRITE_PS_ENTRY
+#ifdef GPUPARTICLES_SPRITE_MOTION
+#include "GPUParticles/ParticleMotion.hlsli"
+
+GPUParticles_MotionTargets main(PSInput input)
+{
+	float4 color = GPUParticles_ShadeSprite(input);
+	return GPUParticles_ApplyMotion(color, input.positionWS, input.cameraWS,
+		GPUParticles_MotionDisplacement(input.motionVelocityWS, GPUParticles_DeltaTimeAndTime.x),
+		(GPUParticles_Flags & GPUParticles_MotionDrawFlag) != 0u);
+}
+#else
+// The clip probe occupies u1/u2, so it must keep the single color target.
+float4 main(PSInput input) : SV_TARGET
+{
+	return GPUParticles_ShadeSprite(input);
+}
+#endif
+#endif

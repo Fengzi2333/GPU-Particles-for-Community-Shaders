@@ -3,16 +3,26 @@ $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = (Resolve-Path (Join-Path $dir '..\..')).Path
 $cs = Join-Path $root 'CommunityShaders'
-$build = Join-Path $cs 'build\ALL\shader-runtime-regression'
-$workspace = Join-Path $build ("workspace-$Label-" + [Guid]::NewGuid().ToString('N'))
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (Join-Path $cs 'build\ALL\shader-runtime-regression')
+$workspace = if ($env:GPUPARTICLES_LEGACY_OUTPUT_ROOT) {
+    # The real runtime handler uses Win32/CRT file APIs: keep its mirrored CWD short.
+    $short = Assert-LegacyRegressionDirectory (Join-Path $env:GPUPARTICLES_LEGACY_OUTPUT_ROOT 'w') $env:GPUPARTICLES_LEGACY_OUTPUT_ROOT
+    if (Test-Path -LiteralPath $short) { throw 'Runtime mirror already exists; choose a fresh isolated run' }
+    $short
+} else { Join-Path $build ("workspace-$Label-" + [Guid]::NewGuid().ToString('N')) }
 $mirror = Join-Path $workspace 'Data\Shaders'
 $source = Join-Path $cs 'features\GPUParticles\Shaders\GPUParticles'
-$aio = Join-Path $cs 'build\ALL\aio\Shaders'
-if (-not (Test-Path $aio)) { throw "Required final aio shaders missing: $aio" }
-New-Item -ItemType Directory -Path $mirror -Force | Out-Null
-# Bulk mirror/extraction needs filesystem APIs; never write to aio or game Data.
-Copy-Item -Path "$aio\*" -Destination $mirror -Recurse -Force
-Copy-Item -Path $source -Destination $mirror -Recurse -Force
+# Runtime include resolution needs a single Data/Shaders tree. Build the
+# fixture mirror from current sources instead of requiring a fresh AIO package.
+$includeRoots = @('package\Shaders')
+$includeRoots += foreach ($feature in @('IBL','Skylighting','Volumetric Shadows','Exponential Height Fog','Light Limit Fix','Inverse Square Lighting','Dynamic Cubemaps','Screen-Space Shadows','Terrain Shadows','Cloud Shadows','GPUParticles')) {
+    "features\$feature\Shaders"
+}
+New-Item -ItemType Directory -Path $build,$mirror -Force | Out-Null
+foreach ($includeRoot in $includeRoots) {
+    Copy-Item -Path (Join-Path $cs "$includeRoot\*") -Destination $mirror -Recurse -Force
+}
 $utf8 = New-Object Text.UTF8Encoding($false)
 $d3d = [IO.File]::ReadAllText((Join-Path $cs 'src\Utils\D3D.cpp'))
 $match = [regex]::Match($d3d, '(?ms)^\s*struct CustomInclude : public ID3DInclude\s*\{.*?^\s*\};')

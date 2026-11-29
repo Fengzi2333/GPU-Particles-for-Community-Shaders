@@ -4,7 +4,13 @@
 #include <atomic>
 #include <thread>
 namespace globals::features {
- struct GPU { bool wanted=true; bool NeedsPointShadows() { return wanted; } } gpuParticles;
+ struct GPU {
+  bool wanted=true;unsigned meshRevocations=0,unexpectedMeshAdmissions=0;
+  bool NeedsPointShadows() { return wanted; }
+  bool NeedsLegacyPointShadows() { return wanted; }
+  bool AdmitMeshPointShadowSnapshot(uint64_t,uint64_t) noexcept {++unexpectedMeshAdmissions;return false;}
+  void InvalidateMeshPointShadowPublication(bool) noexcept {++meshRevocations;}
+ } gpuParticles;
  struct Feature : LightLimitFix { bool loaded=true; } lightLimitFix;
 }
 namespace REL { struct Module { static bool IsVR() { return false; } }; }
@@ -144,6 +150,7 @@ int main() {
   Expect(production.Epoch()!=oldEpoch && Is(GetDiagnostics().consume.reason,"publication_not_ready") && !view,"R16 same-frame new production invalidates old publication");
   Freeze(); End();
   ++state.frameCount; feature.GetFrozenParticleShadows(records,view); Expect(!view && records[0].parameters.w==0,"R16 next-frame never reuses frozen records");
+  Expect(globals::features::gpuParticles.unexpectedMeshAdmissions==0 && globals::features::gpuParticles.meshRevocations>0,"legacy runtime never authorizes Mesh snapshot allocation; invalidation boundary observed");
   if(queue) {
    unsigned warnings=0; for(UINT64 i=0;i<queue->GetNumStoredMessages();++i) {
     SIZE_T bytes{}; Check(queue->GetMessage(i,nullptr,&bytes)); std::vector<unsigned char> storage(bytes); auto message=reinterpret_cast<D3D11_MESSAGE*>(storage.data()); Check(queue->GetMessage(i,message,&bytes));

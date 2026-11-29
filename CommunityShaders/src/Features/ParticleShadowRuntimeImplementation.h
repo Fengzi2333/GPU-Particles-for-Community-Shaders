@@ -18,6 +18,9 @@ namespace ParticleShadowRuntime
 		void Invalidated(const char* reason) noexcept { if (std::strcmp(pending.invalidation, "none") == 0) pending.invalidation = reason; }
 		ParticleShadowProduction::Tracker production;
 		ParticleShadowAtlas::Snapshot atlas;
+		std::atomic<uint64_t> meshSnapshotBytes{0}, residentSnapshotBytes{0};
+		void PublishSnapshotBudget() noexcept { meshSnapshotBytes.store(atlas.MeshBytes(),std::memory_order_release); residentSnapshotBytes.store(atlas.ResidentBytes(),std::memory_order_release); }
+		bool AuthorizeMeshAtlas(void*,uint64_t resident,uint64_t candidate) noexcept { return globals::features::gpuParticles.AdmitMeshPointShadowSnapshot(resident,candidate); }
 		winrt::com_ptr<ID3D11Texture2D> source;
 		winrt::com_ptr<ID3D11ShaderResourceView> sourceView;
 		D3D11_SHADER_RESOURCE_VIEW_DESC sourceDescription{};
@@ -91,6 +94,9 @@ namespace ParticleShadowRuntime
 
 	void Begin() noexcept
 	{
+		struct PublishBudget { ~PublishBudget() { PublishSnapshotBudget(); } } publishBudget;
+		atlas.Poll();
+		globals::features::gpuParticles.InvalidateMeshPointShadowPublication(false);
 		if (producerDepth++ != 0) {
 			++pending.nesting; Invalidated("nested_producer");
 			// A nested producer cannot publish an inner atlas while outer writes resume.
@@ -209,7 +215,7 @@ namespace ParticleShadowRuntime
 	{
 		// Only the matching ProductionScope may consume producerDepth.
 		collecting.store(false, std::memory_order_release);
-		struct PublishProduction { ~PublishProduction() { pending.foreign = foreignObservations.load(std::memory_order_relaxed); pending.frozen = frozenCount; diagnostics.production = pending; } } publish;
+		struct PublishProduction { ~PublishProduction() { pending.foreign = foreignObservations.load(std::memory_order_relaxed); pending.frozen = frozenCount; diagnostics.production = pending; PublishSnapshotBudget(); } } publish;
 		try {
 			const char* gate = nullptr;
 			if (ownerThread.load(std::memory_order_relaxed) != GetCurrentThreadId()) gate = "owner_thread_mismatch";
@@ -253,16 +259,25 @@ namespace ParticleShadowRuntime
 				ID3D11ShaderResourceView* empty{}; globals::d3d::context->CSSetShaderResources(6, 1, &empty);
 			}
 			if (previous) previous->Release();
+			ParticleShadowAtlas::CaptureBudget budget;
+			budget.meshOnly = !globals::features::gpuParticles.NeedsLegacyPointShadows();
+			budget.authorize = AuthorizeMeshAtlas;
 			if (!atlas.Capture(globals::d3d::device, globals::d3d::context, source.get(), sourceDescription,
-				globals::state->frameCount, production.Epoch(), NameAtlas)) { frozenCount = 0; pending.reason = "atlas_capture_failed"; }
+				globals::state->frameCount, production.Epoch(), NameAtlas, budget)) {
+				frozenCount = 0; pending.reason = "atlas_capture_failed";
+				globals::features::gpuParticles.InvalidateMeshPointShadowPublication(true);
+			}
 			else pending.reason = "captured";
 			pending.atlasReason = atlas.LastReason(); pending.atlasResult = atlas.LastResult();
-		} catch (...) { pending.reason = "exception"; atlas.Invalidate(); frozenCount = 0; }
+		} catch (...) { pending.reason = "exception"; atlas.Invalidate(); frozenCount = 0; globals::features::gpuParticles.InvalidateMeshPointShadowPublication(true); }
 	}
 	Diagnostics GetDiagnostics() noexcept { auto result = diagnostics; result.hookMask = installedHooks.load(std::memory_order_acquire); return result; }
 	void PublishHookMask(uint32_t mask) noexcept { installedHooks.store(mask, std::memory_order_release); }
 	uint64_t Epoch() noexcept { return production.Epoch(); }
 	uint64_t SnapshotBytes() noexcept { return atlas.Bytes(); }
+	uint64_t MeshSnapshotBytes() noexcept { return meshSnapshotBytes.load(std::memory_order_acquire); }
+	uint64_t SnapshotResidentBytes() noexcept { return residentSnapshotBytes.load(std::memory_order_acquire); }
+	void PollSnapshotRetirement() noexcept { atlas.Poll(); PublishSnapshotBudget(); }
 	uint32_t FrozenCount() noexcept { return atlas.Ready(globals::state->frameCount, production.Epoch()) ? frozenCount : 0; }
 }
 

@@ -182,3 +182,29 @@ Shaders\GPUParticles\{GPUParticles.hlsli, RenderVS.hlsl, RenderPS.hlsl, Simulate
 - **教训**：**枚举游戏 `Data\` 下的目录一律用抛出版本 + `try/catch`**；带 `error_code` 的重载在 USVFS 下会
   **静默漏文件**（不报错、不抛异常，最难排查）。
 
+### 14.10 Mesh 桥接 CS 的运行期 include 根不一致（2026-11-16）
+
+- **现象**：用户日志已出现 `Mesh asset source: Skyrim resource system`，随后
+  `MeshTriangleCountCS.hlsl(1): error X1507: failed to open source file: 'GPUParticles.hlsli'`，
+  再报 `Mesh post-sort bridge aggregate resource transaction rejected`。这不是旧的资产物理同根拒绝。
+- **根因**：[生产 include 处理器](../../CommunityShaders/src/Utils/D3D.cpp)的 `CustomInclude::Open`
+  忽略父文件位置，一律从 `Data/Shaders/<include 名>` 打开；五个 `MeshTriangle*CS` 却使用裸文件名。
+  普通 FXC 会额外搜索源文件同目录，因而语法门禁可通过，不能代替运行期 include 契约。
+- **处置**：Count 的公共粒子头改为 `GPUParticles/GPUParticles.hlsli`；Count／Scan／Add／Expand／Args
+  的桥接头均改为 `GPUParticles/MeshTriangleCommon.hlsli`。只修 include，不修改公共处理器、计算算法、
+  粒子布局、DLL 或 stage 集合；不用往 `Shaders/` 根目录复制同名替身来掩盖错误。
+- **连带消息**：桥接 shader 编译失败会令资源事务不提交，随后被上层统一报告为 aggregate transaction
+  rejected；不能仅凭这个统一错误增加 GPU 预算。
+- **校验**：[运行期正例](../../CommunityShaders/build/ALL/mesh-shader-include/run-20261116-runtime-include-02/positive/results.tsv)
+  使用原文提取的生产处理器，五阶段均成功编译并创建 WARP compute shader；[旧写法负例](../../CommunityShaders/build/ALL/mesh-shader-include/run-20261116-runtime-include-02/negative/results.tsv)
+  在子目录依赖仍存在、根级无替身的条件下，五阶段均准确复现 X1507。修前旧 SHA 精确还原后，仅在测试 baseline 放根别名让其可编译，
+  [五份 DXBC 均与修后逐字节一致](../../CommunityShaders/build/ALL/mesh-shader-include/run-20261116-runtime-include-02/dxbc-comparison.tsv)。
+  [全量 FXC 记录](../../CommunityShaders/build/ALL/mesh-shader-include/gate01/result.json)在1800秒超时：已完成105项均0，含完整15项基础门禁；不能称661项矩阵全部通过。
+  `PREPARE_SHADERS_EXIT=0`；[补丁与源码快照清单](../../CommunityShaders/build/ALL/mesh-shader-include/package01/package-result.json)逐项核对 AIO／源码／已编译正例与 ZIP 字节。
+  以上未执行实际 dispatch 或游戏画面验证，真实游戏复验仍由用户执行。
+- **用户复验**：手动覆盖本次 shader 补丁并重启，保留上一版引擎资源读取 DLL 和匹配基础数据。
+  预期不再有上述两个 include 名的 X1507，随后出现 `Mesh resource <generation> matched main <generation>:`；
+  资源准备成功也不单独证明画面／GPU 完成。若仍失败，反馈第一条新的 shader／asset 错误。
+
+设计与边界回链：[Mesh 粒子设计与实机步骤](../design/mesh-particles.md#11-用户实机步骤与证据边界)。
+

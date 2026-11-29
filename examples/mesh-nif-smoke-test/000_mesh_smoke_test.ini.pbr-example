@@ -1,0 +1,98 @@
+; PBR material test for the SAME static statue and SAME emitter filename.
+; Package as 000_mesh_smoke_test.ini, replacing the earlier blue Unlit preset.
+; The two DDS references are from the original NIF; the game resource system supplies them.
+; No 180-degree rotation, winding change, two-sided fallback, or self-emission.
+[Emitter]
+Name = Mesh_NIF_Statue_Test
+RenderMode = Mesh
+Texture =
+; Explicit Mesh-only opaque forward: single color+depth draw, no alpha/soft/near coverage.
+; Use the existing Alpha/Premultiplied modes for continuous transparency, not cutout.
+BlendMode = Opaque
+DepthTest = On
+MaxParticles = 1
+
+[Mesh]
+Asset = meshes/gpuparticles/tests/magestatue_static.nif
+AxisScale = 1, 1, 1
+FlipV = false
+
+[Orientation]
+Source = World
+UpdateMode = AtSpawn
+EulerDegrees = 0, 0, 0
+
+[MeshRotation]
+EulerDegrees = 0, 0, 0
+RandomMin = 0, 0, 0
+RandomMax = 0, 0, 0
+AngularVelocityMin = 0, 0, 0
+AngularVelocityMax = 0, 0, 0
+Space = Local
+
+[MeshMaterial]
+Shading = PBR
+BaseColor = 1, 1, 1
+BaseColorTexture = textures/architecture/winterhold/magestatue_d.dds
+Opacity = 1
+OpacityTexture =
+NormalTexture = textures/architecture/winterhold/magestatue_n.dds
+; XYZ tangent-space normal; the existing DDS preparation also reconstructs BC5 Z.
+NormalEncoding = XYZ
+NormalStrength = 1
+; Explicit nonmetal/roughness subset, not a conversion of vanilla gloss/specular.
+Metallic = 0
+MetallicTexture =
+Roughness = 0.65
+RoughnessTexture =
+Occlusion = 1
+OcclusionTexture =
+DielectricF0 = 0.04
+EmissionColor = 0, 0, 0
+EmissionStrength = 0
+EmissionTexture =
+DoubleSided = false
+VertexColor = false
+
+[Emission]
+SpawnRate = 0
+SpawnRateDistance = 0
+MaxSpawnPerFrame = 1
+
+[Burst]
+Count = 1
+Interval = 1
+Cycles = 1
+
+[Life]
+LifeMin = 3600
+LifeMax = 3600
+
+[Shape]
+Type = Point
+Radius = 0
+Position = 0, 0, 0
+
+[Velocity]
+SpeedMin = 0
+SpeedMax = 0
+Direction = 0, 0, 1
+Spread = 0
+
+[Forces]
+Gravity = 0, 0, 0
+
+[Appearance]
+Size0 = 0.12
+Size1 = 0.12
+Size2 = 0.12
+Size3 = 0.12
+Color0 = 255, 255, 255, 255
+Color1 = 255, 255, 255, 255
+Color2 = 255, 255, 255, 255
+Color3 = 255, 255, 255, 255
+Softness = 0
+SoftenNearFade = 0
+; MeshMaterial.Shading selects the Mesh BRDF; Lit is not its mode selector.
+Lit = 1
+Emissive = 0

@@ -1,7 +1,8 @@
 $ErrorActionPreference='Stop'
 $dir=Split-Path -Parent $MyInvocation.MyCommand.Path
 $cs=(Resolve-Path "$dir\..\..\CommunityShaders").Path
-$evidence="$cs\build\ALL\l4-consumption"
+. "$dir\legacy_regression_paths.ps1"
+$evidence=Resolve-LegacyRegressionBuildDirectory "$cs\build\ALL\l4-consumption"
 $cases=@(
  @('squareT','actual solar T1/.5/.25 exactly once'),
  @('wrongOffset','actual solar T1/.5/.25 exactly once'),
@@ -11,7 +12,9 @@ $cases=@(
  @('neverClear','Off On clears first frame'),
  @('alwaysClear','never enabled preserves original baseline')
 )
-$cpuFixture="$evidence\task-2b-tests\task-2b-cpu-under-test.h"
+. "$dir\legacy_regression_scattering_paths.ps1"
+$legacyBuild=[IO.Path]::GetFullPath("$cs\build\ALL\l4-consumption\task-2b-tests")
+$cpuFixture=Join-Path (Resolve-LegacyScatteringBuildDirectory $legacyBuild) 'task-2b-cpu-under-test.h'
 $originalFixture=[IO.File]::ReadAllBytes($cpuFixture)
 try { foreach($case in $cases){
  $mode=$case[0];$log="$evidence\task-2b-negative-$mode.log";$stderr="$log.stderr"

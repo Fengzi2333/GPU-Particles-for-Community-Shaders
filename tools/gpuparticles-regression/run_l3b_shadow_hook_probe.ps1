@@ -1,15 +1,24 @@
 $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = (Resolve-Path (Join-Path $dir '..\..')).Path
-$build = Join-Path $root 'CommunityShaders\build\ALL\l3b-shadow-hook-probe'
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (Join-Path $root 'CommunityShaders\build\ALL\l3b-shadow-hook-probe')
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $source = [IO.File]::ReadAllText((Join-Path $root 'CommunityShaders\src\Hooks.cpp'))
+# Share only the enum, not the native receiver/Decal implementation: this is a non-Mesh host.
+$receiverSource = [IO.File]::ReadAllText((Join-Path $root 'CommunityShaders\src\DeferredSurfaceShadowReceiver.h'))
+$drawKind = [regex]::Matches($receiverSource, 'enum class DrawKind\s*\{[^}]+\};')
+if ($drawKind.Count -ne 1) { throw 'receiver DrawKind declaration missing/duplicated' }
+[IO.File]::WriteAllText((Join-Path $build 'l3b_shadow_hook_draw_kind.h'), "namespace DeferredSurfaceShadowReceiver {`n" + $drawKind[0].Value + "`n}`n", [Text.UTF8Encoding]::new($false))
 $names = @('UtilityProbeDraw', 'UtilityProbeDrawIndexed', 'UtilityProbeDrawInstanced', 'UtilityProbeDrawIndexedInstanced', 'UtilityProbeDrawAuto', 'UtilityProbeDrawIndirect', 'ParticleShadowClearDepthStencilView', 'ParticleShadowCopySubresourceRegion', 'ParticleShadowCopyResource', 'ParticleShadowUpdateSubresource', 'ParticleShadowResolveSubresource', 'ParticleShadowExecuteCommandList')
-$extracted = [regex]::Match($source, 'static bool particleShadowHooksInstalled = false;').Value + "`n"
+$installGate = [regex]::Matches($source, 'static bool particleShadowHooksInstalled = false;')
+if ($installGate.Count -ne 1) { throw 'shadow hook install gate missing/duplicated' }
+$extracted = $installGate[0].Value + "`n"
 foreach ($name in $names) {
     $pattern = '(?s)(?:template\s*<\s*int\s+Tag\s*>\s*)?struct\s+' + $name + '\s*\{.*?\r?\n\};'
-    $match = [regex]::Match($source, $pattern)
-    if ($match.Success) { $extracted += "#define HAS_$name 1`n" + $match.Value + "`n" }
+    $matches = [regex]::Matches($source, $pattern)
+    if ($matches.Count -ne 1) { throw "hook wrapper missing/duplicated: $name" }
+    $extracted += "#define HAS_$name 1`n" + $matches[0].Value + "`n"
 }
 [IO.File]::WriteAllText((Join-Path $build 'l3b_shadow_hooks_extracted.h'), $extracted, [Text.UTF8Encoding]::new($false))
 $vs = 'C:\Program Files\Microsoft Visual Studio\18\Community'

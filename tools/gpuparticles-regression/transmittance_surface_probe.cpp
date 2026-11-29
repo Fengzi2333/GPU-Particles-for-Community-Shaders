@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include "legacy_regression_scattering_oracle.h"
 using Microsoft::WRL::ComPtr;
 template<class T> using Ptr = ComPtr<T>;
 static void HR(HRESULT h){if(FAILED(h))throw std::runtime_error("HRESULT="+std::to_string(unsigned(h)));}
@@ -82,7 +83,8 @@ static void BindConstants(ID3D11ShaderReflection* reflection,bool sun){
 }
 struct Consumer {float projection[32]{};float inverse[32]{};unsigned config[4]{32,32,32,1};unsigned batch[4]{};float source[4]{};unsigned control[4]{1,0,0,0};};
 static void BindField(float transmittance,bool enabled){
- Consumer constants;float scale=waterSpatial?128.f:4096.f;for(unsigned c=0;c<2;++c){auto* m=constants.projection+16*c;m[0]=1.f/scale;m[5]=1.f/4096;m[12]=.5f-10000.f/scale;m[13]=.5f-20000.f/4096;m[14]=.5f;m[15]=1;}
+ Consumer constants;// Keep both water endpoints inside coverage; otherwise neutral edge fade makes the endpoint negative vacuous.
+ float scale=waterSpatial?256.f:4096.f;for(unsigned c=0;c<2;++c){auto* m=constants.projection+16*c;m[0]=1.f/scale;m[5]=1.f/4096;m[12]=.5f-10000.f/scale;m[13]=.5f-20000.f/4096;m[14]=.5f;m[15]=1;}
  constants.control[0]=enabled?1:0;
  D3D11_BUFFER_DESC b{};b.ByteWidth=sizeof(constants);b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;D3D11_SUBRESOURCE_DATA cbdata{&constants,0,0};Ptr<ID3D11Buffer> buffer;HR(device->CreateBuffer(&b,&cbdata,&buffer));auto* cb=buffer.Get();context->PSSetConstantBuffers(13,1,&cb);
  float tau=-std::log(transmittance)/281474976710656.f;
@@ -119,11 +121,15 @@ int main(int argc,char** argv){try{
  if(spatial){
  float n=52.9829189f*std::fmod(2.5f*.06711056f+2.5f*.00583715f,1.f);n-=std::floor(n);
  for(float trans:{1.f,.5f,.25f}){auto value=Draw(reflection.Get(),trans,true,true);Check(std::abs(value[3]-n)<2e-5f,"actual sampling noise matches independent pixel oracle");
- auto at=[&](float x){float u=.5f+x/(waterSpatial?128.f:4096.f);if(u<0||u>1)return 1.f;int pixel=std::min(31,int(u*32));return std::pow(trans,.25f+.75f*(pixel+.5f)/32);};
- unsigned samples=waterSpatial?4:8;float average=0;for(unsigned i=0;i<samples;++i){float t=(i+n)/samples;float x=waterSpatial?64-128*t:-1536+2050*t;average+=at(x)/samples;}
- float expected=waterSpatial?average:.056419f+.6f*average;
+ auto historicalAt=[&](double x){double u=.5+x/(waterSpatial?256.:4096.);if(u<0||u>1)return 1.;int pixel=std::min(31,int(u*32));return std::pow(double(trans),.25+.75*(pixel+.5)/32.);};
+ auto at=[&](double x){return LegacyScatteringOracle::RampQuery(.5+x/(waterSpatial?256.:4096.),.5,.5,trans);};
+ unsigned samples=waterSpatial?4:8;double average=0,historicalAverage=0;for(unsigned i=0;i<samples;++i){double t=(i+double(n))/samples;double x=waterSpatial?64-128*t:-1536+2050*t;average+=at(x)/samples;historicalAverage+=historicalAt(x)/samples;}
+ double expected=waterSpatial?average:.056419+.6*average;
+ std::cout<<"SPATIAL_MODELS public_double="<<average<<" historical_nearest="<<historicalAverage<<'\n';
+ if(trans<1)Check(std::abs(average-historicalAverage)>1e-5,"public spatial oracle differs from historical nearest-texel model");
  std::cout<<"SPATIAL T="<<trans<<" actual="<<value[0]<<" expected="<<expected<<" nativeOut="<<value[1]<<" sun="<<value[2]<<'\n';
  Check(std::abs(value[0]-expected)<3e-5f,"actual complete spatial consumer samples every path position exactly once");
+ if(waterSpatial&&trans<1)Check(std::abs(at(-64)-at(64))>.01,"water own surface and wrong endpoint have nonvacuous distinct public T");
  if(waterSpatial){Check(std::abs(value[1]-1)<1e-6f,"water native surface out excludes path T");Check(std::abs(value[2]-.6f*(1-std::exp(-1.f))*at(-64))<3e-5f,"water sun samples actual surface, not last path endpoint");}
  }context->ClearState();context->Flush();std::cout<<"SPATIAL_ACTUAL_FUNCTION_GREEN=PASS\n";return 0;}
  for(float native: (gpu?std::vector<float>{0,.5f,1}:std::vector<float>{1}))for(float strength:(gpu?std::vector<float>{0,.5f,1}:std::vector<float>{1}))for(float lit:(gpu?std::vector<float>{0,1}:std::vector<float>{1})){

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include "legacy_regression_scattering_oracle.h"
 using Microsoft::WRL::ComPtr;
 template<class T> using Ptr=ComPtr<T>;
 static void HR(HRESULT h){if(FAILED(h))throw std::runtime_error("HRESULT="+std::to_string(unsigned(h)));}
@@ -90,9 +91,7 @@ int main(int argc,char** argv){try{Check(argc>=3,"host fixture mode [red]");std:
   auto baseline=Execute(r.Get(),1,false,true),attenuated=Execute(r.Get(),.25f,true,true);double expected=(1-std::exp(-.7))*.6*.6;std::cout<<"NATIVE_SQUARED baseline="<<baseline[0]<<" oracle="<<expected<<'\n';Check(std::abs(baseline[0]-expected)<2e-5,"original native h squared remains in R16 raymarch, not T");Check(std::abs(baseline[0]-attenuated[0])<1e-6,"shared scalar baseline must not consume L4");return 0;
  }
  if(spatialApply){
-  auto base=Execute(r.Get(),1,false,true);double noise=52.9829189*std::fmod(2.5*.06711056+2.5*.00583715,1.);noise-=std::floor(noise);double sum=0,loss=0,view=1;
-  for(unsigned i=0;i<16;++i){double a=double(i)/16,b=double(i+1)/16;a*=a;b*=b;double t=a+(b-a)*noise;double transmission=std::exp(-.7*(b-a));double w=(1-transmission)*view;sum+=w;if(t<.5)loss+=.75*w;view*=transmission;}
-  auto value=Execute(r.Get(),.25f,true,true);double ratio=value[0]/base[0],oracle=1-loss/sum,continuous=1-.75*(1-std::exp(-.35))/(1-std::exp(-.7));std::cout<<"APPLY_STEP ratio="<<ratio<<" discrete_double="<<oracle<<" continuous_double="<<continuous<<'\n';Check(std::isfinite(ratio)&&ratio>=0&&ratio<=1&&std::abs(ratio-oracle)<3e-5,"Apply 16 native-weighted samples match independent double step oracle");Check(std::abs(ratio-continuous)<.07,"16 sample quadrature bounded against continuous step integral");return 0;
+#include "legacy_regression_scattering_case.inc"
  }
  if(mode=="math"){
   for(mathCase=7;mathCase<13;++mathCase){const double fs[]{.009,.011,-.009,-.011,.4,-.4};double f=fs[mathCase-7];spatial=1;auto v=Execute(r.Get(),.25f,true,true);auto q=[&](double u){return std::exp(-std::log(2.)*.01*80*(-std::expm1(-std::log(2.)*f*u))/f);};double expected=1-.75*(1-q(.5))/(1-q(1));std::cout<<"NONZERO_F_STEP F="<<f<<" excluded=10 length=80 actual="<<v[0]<<" independent_double="<<expected<<'\n';Check(std::abs(v[0]-expected)<3e-5,"nonzero positive/negative falloff spatial Q difference oracle");}
@@ -106,7 +105,7 @@ int main(int argc,char** argv){try{Check(argc>=3,"host fixture mode [red]");std:
  if(mode=="froxel-local"){localLights=false;auto without=Execute(r.Get(),1,false,false);Check(ambient[0]-without[0]>1e-4f,"local lighting nonzero and independently isolated");std::cout<<"LOCAL_LIGHT_INVARIANCE=PASS local="<<ambient[0]-without[0]<<" sky/emissive="<<without[0]<<'\n';}
  if(history){double current=.09+.6*.2/(4*3.141592653589793);Check(std::abs(full[0]-(.8*.4+.2*current))<2e-5,"actual history entry retains original h weight");Check(std::abs(half[0]-(.8*.4+.2*(.09+.5*(current-.09))))<2e-5,"moving T step mixes old processed fog, permits trailing");Check(half[0]>.3,"history tail is deliberately not continually suppressed");std::cout<<"ACTUAL_TEMPORAL_ENTRY=PASS h=.8 original processed history plus current T step\n";}
  if(analytic){
-  spatial=1;auto step=Execute(r.Get(),.25f,true,true);double qHalf=std::exp(-.01*50*std::log(2.)*std::log(2.)),qEnd=std::exp(-.01*100*std::log(2.)*std::log(2.));double expected=1-.75*(1-qHalf)/(1-qEnd);double ratio=(step[0]-ambient[0])/(full[0]-ambient[0]);std::cout<<"ANALYTIC_STEP actual="<<ratio<<" oracle="<<expected<<'\n';Check(std::abs(ratio-expected)<2e-4,"analytic half-path Q integral oracle, not endpoint");
+  spatial=1;auto step=Execute(r.Get(),.25f,true,true);double qHalf=std::exp(-.01*50*std::log(2.)*std::log(2.)),qEnd=std::exp(-.01*100*std::log(2.)*std::log(2.));double historical=1-.75*(1-qHalf)/(1-qEnd);double expected=LegacyScatteringOracle::Analytical(0,100,[](double u){return std::exp(-.01*100*std::log(2.)*std::log(2.)*u);});double ratio=(step[0]-ambient[0])/(full[0]-ambient[0]);std::cout<<"ANALYTIC_STEP actual="<<ratio<<" oracle="<<expected<<" historical_hard_double="<<historical<<'\n';Check(std::abs(expected-historical)>1e-3,"analytic public query differs nonvacuously from historical hard step");Check(std::abs(ratio-expected)<2e-4,"analytic half-path Q integral oracle, not endpoint");
   exclude=50;spatial=2;auto excludedFull=Execute(r.Get(),1,false,true),excluded=Execute(r.Get(),.25f,true,true);Check(std::abs(excluded[0]-excludedFull[0])<2e-5f,"shadow in excluded segment must not attenuate remaining fog");
   spatial=0;exclude=0;
  }

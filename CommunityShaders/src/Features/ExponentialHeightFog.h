@@ -36,6 +36,12 @@ public:
 	 * light scattering, and front-to-back integration.
 	 */
 	virtual void Prepass() override;
+	/** @brief Recomputes a pending current-frame preview against final scene depth, then commits its history once. */
+	void RefreshForFinalSceneDepth();
+	/** @brief Commits a still-valid current-frame preview once when deferred scene depth was not merged. */
+	void CommitPendingSceneDepthHistory() noexcept;
+	/** @brief Binds same-frame t19 (or null) for an immediate main-view draw. Caller scopes/restores t19. */
+	void BindIntegratedLightScatteringForMainView(ID3D11DeviceContext* context, ID3D11Buffer* frameBuffer, const float3& eye) noexcept;
 
 	virtual void RestoreDefaultSettings() override;
 	virtual void LoadSettings(json& o_json) override;
@@ -101,6 +107,10 @@ private:
 	};
 	STATIC_ASSERT_ALIGNAS_16(VolumetricFogCB);
 
+	void ComputeVolumetricFog(bool commitHistory);
+	void ResetVolumetricHistory() noexcept;
+	bool HasCurrentPendingSceneDepthHistory() const noexcept;
+	void CommitSceneDepthHistory() noexcept;
 	void EnsureVolumetricResources();
 	void ReleaseVolumetricResources();
 	void BindIntegratedLightScattering();
@@ -123,6 +133,16 @@ private:
 	bool volumetricShadersFailed = false;
 	bool hasIntegratedLightScattering = false;
 	uint32_t integratedLightScatteringFrame = 0;
+	// The late main-view draw can re-use the engine buffer only while it still
+	// describes the view used to build the froxels. Pointers are identity only.
+	struct IntegratedLightScatteringView
+	{
+		float4x4 unjitteredViewProjection{};
+		float3 eye{};
+		ID3D11Buffer* frameBuffer = nullptr;
+		ID3D11Device* device = nullptr;
+		ID3D11DeviceContext* context = nullptr;
+	} integratedLightScatteringView;
 	ID3D11ComputeShader* materialSetupCS = nullptr;
 	ID3D11ComputeShader* conservativeDepthCS = nullptr;
 	ID3D11ComputeShader* lightScatteringCS = nullptr;
@@ -135,6 +155,17 @@ private:
 		bool requested = false, authorized = false, textureColor = false;
 		bool operator==(const SolarHistoryKey&) const = default;
 	} solarHistoryKey;
+	SolarHistoryKey CaptureSolarHistoryKey() const;
+	struct PendingSceneDepthHistory
+	{
+		SolarHistoryKey solarKey;
+		uint64_t resourceGeneration = 0;
+		// Same-frame identity tokens only; neither owns nor dereferences a device/context.
+		uintptr_t deviceIdentity = 0, contextIdentity = 0;
+		uint32_t frame = UINT32_MAX;
+		bool temporalEnabled = false, depthPresent = false, valid = false;
+	} pendingSceneDepthHistory;
+	uint64_t volumetricResourceGeneration = 0;
 	bool hasLightScatteringHistory = false;
 	bool hasConservativeDepthHistory = false;
 	uint32_t lastPrepassFrame = UINT32_MAX;

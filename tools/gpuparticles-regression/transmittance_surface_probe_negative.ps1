@@ -1,6 +1,8 @@
 $ErrorActionPreference='Stop'
 $dir=$PSScriptRoot
-$build=(Resolve-Path "$dir\..\..\CommunityShaders\build\ALL\l4-consumption").Path
+. "$dir\legacy_regression_paths.ps1"
+$build=Resolve-LegacyRegressionBuildDirectory ([IO.Path]::GetFullPath("$dir\..\..\CommunityShaders\build\ALL\l4-consumption"))
+New-Item -ItemType Directory -Force $build | Out-Null
 foreach($mode in @('wrongOffset','duplicateT','ambientLeak','grassMissing','vsmGate','nativeGate','pathEndpoint','waterSunEndpoint')){
  $log="$build\task-2a-negative-$mode.log"
  $p=Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$dir\run_transmittance_surface_probe.ps1`" -Mutation $mode" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.stderr"

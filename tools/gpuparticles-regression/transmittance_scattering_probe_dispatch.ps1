@@ -1,5 +1,7 @@
 param([string]$Mutation='')
 $ErrorActionPreference='Stop';$dir=Split-Path -Parent $MyInvocation.MyCommand.Path;$root=(Resolve-Path "$dir\..\..").Path;$cs="$root\CommunityShaders";$e="$cs\build\ALL\l4-consumption";$build="$e\task-2b-dispatch-tests"
+. "$dir\legacy_regression_paths.ps1"
+$build=Resolve-LegacyRegressionBuildDirectory $build
 New-Item -ItemType Directory -Force $build|Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem;$zip=[IO.Compression.ZipFile]::OpenRead("$e\task-2b-round0.zip")
 function Old($p){$r=New-Object IO.StreamReader($zip.GetEntry($p).Open());try{$r.ReadToEnd()}finally{$r.Dispose()}}

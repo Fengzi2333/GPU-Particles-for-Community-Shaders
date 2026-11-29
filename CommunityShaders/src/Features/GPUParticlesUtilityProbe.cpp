@@ -189,9 +189,35 @@ void RegisterPixelShader(ID3D11PixelShader* target, const void* bytecode, size_t
  const uint32_t contract = contractMagic | binding.BindPoint;
  target->SetPrivateData(contractGuid,sizeof(contract),&contract);
 }
+bool QueryDirectionalShadowmaskContract(ID3D11PixelShader* pixelShader, uint32_t& shadowSrvSlot) noexcept
+{
+ shadowSrvSlot = 0;
+ if (!pixelShader) return false;
+ uint32_t magic{};
+ UINT bytes = sizeof(magic);
+ if (FAILED(pixelShader->GetPrivateData(contractGuid, &bytes, &magic)) || (magic & ~7u) != contractMagic) return false;
+ shadowSrvSlot = magic & 7u;
+ return true;
+}
 void BeforeDraw(ID3D11DeviceContext* context)
 {
  ParticleShadowDiagnostics::BeforeLocalShadowDraw(context);
+ if (context) {
+  winrt::com_ptr<ID3D11PixelShader> currentPS;
+  context->PSGetShader(currentPS.put(), nullptr, nullptr);
+  uint32_t shadowSlot = 0;
+  if (QueryDirectionalShadowmaskContract(currentPS.get(), shadowSlot)) {
+   winrt::com_ptr<ID3D11ShaderResourceView> mainSRV, sceneDepthSRV;
+   winrt::com_ptr<ID3D11Buffer> b0, b2, b12;
+   context->PSGetShaderResources(shadowSlot, 1, mainSRV.put());
+   context->PSGetShaderResources(2, 1, sceneDepthSRV.put());
+   context->PSGetConstantBuffers(0, 1, b0.put());
+   context->PSGetConstantBuffers(2, 1, b2.put());
+   context->PSGetConstantBuffers(12, 1, b12.put());
+   globals::features::gpuParticles.ObserveMeshSunShadowUtilityBeforeDraw(context, shadowSlot,
+    mainSRV.get(), sceneDepthSRV.get(), b0.get(), b2.get(), b12.get());
+  }
+ }
  auto& anchor = globals::features::gpuParticles.shadowAnchorDiagnostics;
  if (!anchor.enabled || !anchor.captured || busy) return;
  struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} } guard;
@@ -248,6 +274,12 @@ void BeforeDraw(ID3D11DeviceContext* context)
   pendingSample.mapGeneration=vsm.shadowMapGeneration; pendingSample.mapFrame=vsm.shadowMapFrame; pending=true;
  } catch(const std::exception& e) { logger::warn("[GPU Particles] Utility probe unavailable: {}",e.what()); }
 }
+void AfterDraw(ID3D11DeviceContext* context) noexcept
+{
+	if (!context) return;
+	globals::features::gpuParticles.ObserveMeshSunShadowUtilityAfterDraw(context);
+}
+
 void DrawReadout()
 {
  const auto& anchor = globals::features::gpuParticles.shadowAnchorDiagnostics;

@@ -28,5 +28,10 @@ namespace ParticleShadowRuntime
 	void UnknownCommands(ID3D11DeviceContext* context) noexcept;
 	uint64_t Epoch() noexcept;
 	uint64_t SnapshotBytes() noexcept;
+	/** @brief Published render-thread residency, including Mesh-only EVENT-retired snapshots; atomic CPU read. */
+	uint64_t MeshSnapshotBytes() noexcept;
+	uint64_t SnapshotResidentBytes() noexcept;
+	/** @brief Immediate-context owner only; never blocks or flushes. */
+	void PollSnapshotRetirement() noexcept;
 	uint32_t FrozenCount() noexcept;
 }

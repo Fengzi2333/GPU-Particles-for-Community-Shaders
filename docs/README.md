@@ -18,16 +18,21 @@
 | 文档 | 主题 |
 |---|---|
 | [tech-design.md](./design/tech-design.md) | 总体技术方案：5 阶段流水线 / 两级数据 / 渲染与接驳（原 `PLAN §5` 独立版） |
+| [surface-bounce.md](./design/surface-bounce.md) | 世界空间表面反弹：复用原生碰撞查询、有界 opt-in 批次、沿用 GPU 渲染和实机验收 |
 | [mvp-blueprint.md](./design/mvp-blueprint.md) | MVP 骨架蓝图（原 `PLAN §10`） |
 | [emission-pool.md](./design/emission-pool.md) | 发射子系统与全局粒子池设计 D1/D2/D4/D5/D6/D7/D8（原 `particle-emission-pool §0–§11`） |
 | [appearance-features.md](./design/appearance-features.md) | 方向 A：贴图 / 软粒子 / 颜色·尺寸曲线（原 `PLAN §16`） |
 | [emitter-shapes.md](./design/emitter-shapes.md) | 每发射器贴图（**一张 `Texture2DArray`**）+ 数据驱动形状（Sphere / Box / Cone / Cylinder / PointCloud，Volume·Surface 可组合） |
-| [depth-sorting.md](./design/depth-sorting.md) | 深度排序与 `Alpha` 混合（按相机距离分桶的 D3D11 计数排序；**每渲染组**一份，跨发射器全局排序**临时停用**，当前为每发射器排序） |
+| [mesh-emission.md](./design/mesh-emission.md) | Mesh 发射形状（`ShapeType::Mesh`）：`1-34-0` 已于 2026-11-29 完成当前已测环境实机视觉验收并落档，见[实机记录](./issues/mesh-emission.md)；支持离线 `.nif`/`.obj` 与场景推模式 `VS Stream-Out`（Static/Skinned）、空间半径平滑法线场、离屏刚体/静态分批缓存、1P 世界眼位对齐与 `SpawnRateArea` 面积比例发射；4 项 Phase 2 拓展项已登记；VR 与全压测矩阵不扩验 |
+| [depth-sorting.md](./design/depth-sorting.md) | 深度排序与 `Alpha` 混合：按相机径向距离分桶的 D3D11 计数排序，每 blend×depth 渲染组共享列表与直方图、跨发射器交错；[Ribbon 段](./design/ribbon.md#7-材质受光与透明组)与旧粒子/Cross 同组排序 |
+| [cross-billboard.md](./design/cross-billboard.md) | Cross-billboard 候选已实现：可配置平面/完整姿态/旋转、32B Cross 辅助状态、保持64B主粒子与共享径向排序；2026-11-11 离线门禁及独立审查通过，实机/性能/VR待用户 |
+| [ribbon.md](./design/ribbon.md) | Ribbon 1-19-0 候选已实现：源历史/模拟粒子连带、可靠身份/断带、共享端点、Tile/曲线、统一段排序与局部受光；64B主粒子不变，不参与L4密度生产。2026-11-12 离线门禁和独立审查完成；实机/性能/VR待用户 |
+| [mesh-particles.md](./design/mesh-particles.md) | Mesh `1-21-1` 已于2026-11-22完成当前用户已测环境实机视觉验收并落档，见[实机记录](./issues/mesh-particles.md)；NIF＋OBJ、PBR＋Unlit，Opaque接入Lighting／八MRT／主深度与CS后续消费，预算及旧透明保留。各版本离线门禁／交付身份分别保留，不冒称本次重跑；完整G0／G6矩阵、真实引擎寿命、GPU性能及VR不扩验 |
 | [culling-indirect.md](./design/culling-indirect.md) | 视锥剔除 + `DrawInstancedIndirect`（原 `PLAN §20`） |
-| [particle-lighting.md](./design/particle-lighting.md) | 当前粒子接收光照 / 阴影与 `Emissive` 自发光：**1-13-4 已完成并于 2026-10-29 用户实机验收**；L3a IBL 于 2026-10-30 实机验收完成，L3b 集群点光及局部阴影于 2026-11-03 在当前已测环境实机验收完成；L4 粒子投射阴影等仍未实现 |
+| [particle-lighting.md](./design/particle-lighting.md) | 当前粒子接收光照 / 阴影与 `Emissive` 自发光：**1-13-4 已完成并于 2026-10-29 用户实机验收**；L3a IBL 于 2026-10-30 实机验收完成，L3b 集群点光及局部阴影于 2026-11-03 在当前已测环境实机验收完成；L4 已独立实现，并于 2026-11-11 获用户确认当前已测环境阴影视觉正确，见[实机记录](./issues/l4-transmittance-shadows.md)；不扩为性能/VR已验收 |
 | [particle-material-inputs.md](./design/particle-material-inputs.md) | 统一材质输入1-15-1：贴图或保底、BaseColor/发光色独立来源切换、多DDS、覆盖与光学厚度分离；[离线检查已完成，实机待用户](./design/particle-material-inputs-plan.md#8-本次迁移结果与检查边界) |
 | [particle-frame-lifecycle.md](./design/particle-frame-lifecycle.md) | 粒子核心帧生命周期 1-16-4：唯一更新、早期状态发布、帧号/世代/来源和晚期消费；29 组离线回归通过，2026-11-05 用户实机回报通过；不是 L4 专用，不实现 L4/F3；[实施计划](./design/particle-frame-lifecycle-plan.md) |
-| [l4-translucent-shadowing.md](./design/l4-translucent-shadowing.md) | L4 半透明遮光设计：[阶段B生产原型](./design/l4-transmittance-production-plan.md)1-17-0已交付，离线门禁通过，用户确认Off/室外诊断和receiver端点反应；GPU耗时及部分恢复链待测。用户已批准并执行[阶段C全材质与粒子双端消费](./design/l4-transmittance-consumption-plan.md)，当前实现公共消费接口，尚无阶段C运行包；不做F3 |
+| [l4-translucent-shadowing.md](./design/l4-translucent-shadowing.md) | L4 半透明遮光：[生产](./design/l4-transmittance-production-plan.md)、[全材质与粒子消费及 CS 公共入口](./design/l4-transmittance-consumption-plan.md)均已实现；2026-11-11 用户确认当前已测环境阴影视觉正确并授权落档，见[实机记录](./issues/l4-transmittance-shadows.md)。GPU性能/VR及未逐项回报的恢复链仍不扩验；不做F3 |
 | [l3-lighting.md](./design/l3-lighting.md) | L3a IBL 已于 2026-10-30 用户实机验收完成；L3b 于 2026-11-03 在当前已测环境验收完成 |
 | [l3b-point-lighting.md](./design/l3b-point-lighting.md) | L3b 集群点光及局部阴影已于 2026-11-03 实机验收落档；合同、历史离线证据与覆盖边界 |
 | [particle-lighting-architecture.md](./design/particle-lighting-architecture.md) | 整个粒子受光五层架构；真实 include 后端与失败重试门禁已补齐，修复包随 L3b 在当前已测环境实机验收闭合 |

@@ -1,5 +1,23 @@
 #define LIGHTING
 
+#if defined(GPUPARTICLES_MESH_DEPTH_COVERAGE) && !defined(GPUPARTICLES_MESH_DEPTH)
+#	error Mesh depth coverage output requires Mesh depth.
+#endif
+
+#if defined(GPUPARTICLES_MESH_DEPTH) && !defined(GPUPARTICLES_MESH_SURFACE)
+#	error Mesh depth is only valid for the explicit Mesh surface source.
+#endif
+
+#if defined(GPUPARTICLES_MESH_SURFACE)
+#	if !defined(PSHADER) || !defined(DEFERRED) || !defined(TRUE_PBR) || defined(VSHADER)
+#		error Mesh surface source requires PSHADER, DEFERRED and TRUE_PBR.
+#	endif
+// Explicit metallic/roughness subset, not a game TruePBR material permutation.
+#	if defined(LANDSCAPE) || defined(SKINNED) || defined(MODELSPACENORMALS) || defined(FACEGEN) || defined(FACEGEN_RGB_TINT) || defined(HAIR) || defined(EYE) || defined(TREE_ANIM) || defined(PROJECTED_UV) || defined(LODOBJECTS) || defined(LODOBJECTSHD) || defined(LODLANDSCAPE) || defined(LODLANDNOISE) || defined(WORLD_MAP) || defined(LOD_LAND_BLEND) || defined(DO_ALPHA_TEST) || defined(GLINT) || defined(EXTENDED_MATERIALS) || defined(WETNESS_EFFECTS) || defined(TERRAIN_VARIATION) || defined(EXTENDED_TRANSLUCENCY) || defined(CS_SKIN) || defined(SNOW) || defined(PARALLAX) || defined(MULTI_LAYER_PARALLAX) || defined(ENVMAP) || defined(RIM_LIGHTING) || defined(SOFT_LIGHTING) || defined(BACK_LIGHTING) || defined(WATER_EFFECTS)
+#		error Unsupported Mesh surface material permutation.
+#	endif
+#endif
+
 #include "Common/Color.hlsli"
 #include "Common/FrameBuffer.hlsli"
 #include "Common/GBuffer.hlsli"
@@ -17,7 +35,8 @@
 #	define SKIN
 #endif
 
-#if !defined(DYNAMIC_CUBEMAPS) && defined(IBL)
+// Mesh surface sources publish diffuse SH explicitly, independently of dynamic cubemaps.
+#if !defined(DYNAMIC_CUBEMAPS) && defined(IBL) && !defined(GPUPARTICLES_MESH_SURFACE)
 #	undef IBL
 #endif
 
@@ -54,41 +73,7 @@ struct VS_INPUT
 #endif  // EYE
 };
 
-struct VS_OUTPUT
-{
-	float4 Position: SV_POSITION0;
-#if (defined(PROJECTED_UV) && !defined(SKINNED)) || defined(LANDSCAPE)
-	float4
-#else
-	float2
-#endif  // (defined (PROJECTED_UV) && !defined(SKINNED)) || defined(LANDSCAPE)
-		TexCoord0: TEXCOORD0;
-
-#if defined(WORLD_MAP)
-	float3 InputPosition: TEXCOORD4;
-#endif
-
-#if defined(SKINNED) || !defined(MODELSPACENORMALS)
-	float3 TBN0: TEXCOORD1;
-	float3 TBN1: TEXCOORD2;
-	float3 TBN2: TEXCOORD3;
-#endif  // defined(SKINNED) || !defined(MODELSPACENORMALS)
-#if defined(EYE)
-	float3 EyeNormal: TEXCOORD6;
-#elif defined(LANDSCAPE)
-	float4 LandBlendWeights1: TEXCOORD6;
-	float4 LandBlendWeights2: TEXCOORD7;
-#elif defined(PROJECTED_UV) && !defined(SKINNED)
-	float3 TexProj: TEXCOORD7;
-#endif  // EYE
-
-	float4 WorldPosition: POSITION1;
-	float4 PreviousWorldPosition: POSITION2;
-	float4 Color: COLOR0;
-	float4 FogParam: COLOR1;
-
-	float3 ModelPosition: TEXCOORD12;
-};
+#include "Common/LightingVertexInterface.hlsli"
 #ifdef VSHADER
 
 cbuffer PerTechnique : register(b0)
@@ -280,8 +265,6 @@ VS_OUTPUT main(VS_INPUT input)
 }
 #endif  // VSHADER
 
-typedef VS_OUTPUT PS_INPUT;
-
 #if !defined(LANDSCAPE)
 #	undef TERRAIN_BLENDING
 #endif
@@ -356,7 +339,7 @@ SamplerState SampEnvSampler : register(s4);
 SamplerState SampEnvMaskSampler : register(s5);
 #		endif
 
-#		if defined(TRUE_PBR) && !defined(FACEGEN)
+#		if defined(TRUE_PBR) && !defined(FACEGEN) && !defined(GPUPARTICLES_MESH_SURFACE)
 SamplerState SampParallaxSampler : register(s4);
 #		endif
 #		if defined(TRUE_PBR)
@@ -548,12 +531,20 @@ cbuffer PerMaterial : register(b1)
 
 	float4 CharacterLightParams : packoffset(c14);
 
+#	if !defined(GPUPARTICLES_MESH_SURFACE)
 	uint PBRFlags : packoffset(c15.x);
+#	endif
 	float3 PBRParams1 : packoffset(c15.y);  // roughness scale, displacement scale, specular level
 	float4 PBRParams2 : packoffset(c16);    // subsurface color, subsurface opacity
 
 	float3 MaterialObjectRGBScale : packoffset(c17);  // RGB multipliers for material objects
 };
+
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+// Global fixed-zero initialization, never assigned or exposed as material data.
+// Non-const syntax avoids FXC X3554 on public [branch] attributes; DXBC is identical.
+static uint PBRFlags = 0;
+#	endif
 
 cbuffer PerGeometry : register(b2)
 {
@@ -898,9 +889,41 @@ float GetSnowParameterY(float texProjTmp, float alpha)
 
 #	include "Common/LightingEval.hlsli"
 
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+#		include "GPUParticles/MeshSurfaceSource.hlsli"
+#		if defined(LIGHT_LIMIT_FIX)
+#			include "GPUParticles/MeshNativeReceiver.hlsli"
+#		endif
+#		include "Common/SurfaceComposition.hlsli"
+#	endif
+
+#	if defined(GPUPARTICLES_MESH_DEPTH)
+#		if defined(GPUPARTICLES_MESH_DEPTH_COVERAGE)
+uint main(PS_INPUT input, bool frontFace : SV_IsFrontFace) : SV_Target0
+#		else
+void main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
+#		endif
+{
+	MeshReadSurface(input, frontFace);
+#		if defined(GPUPARTICLES_MESH_DEPTH_COVERAGE)
+	return 1;
+#		endif
+}
+#	else
 PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 {
 	PS_OUTPUT psout;
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	MeshSurfaceInput meshSurface = MeshReadSurface(input, frontFace);
+	const bool meshLit = !meshSurface.unlit && MeshSurfaceLightingCurrent();
+	const bool meshSunAvailable = meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::Sun) &&
+		all(isfinite(DirLightDirection)) && isfinite(dot(DirLightDirection,DirLightDirection)) &&
+		dot(DirLightDirection,DirLightDirection)>1e-12 && all(isfinite(DirLightColor));
+	float meshTransmittance = 1;
+	if (meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::Volume))
+		meshTransmittance = ShadowSampling::GetVolumeTransmittance(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);
+	float3 meshNoSunLightsDiffuse = 0;
+#	endif
 
 	float3 viewPosition = mul(FrameBuffer::CameraView, float4(input.WorldPosition.xyz, 1)).xyz;
 	float3 viewDirection = -normalize(input.WorldPosition.xyz);
@@ -920,7 +943,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	if defined(SKINNED) || !defined(MODELSPACENORMALS)
 	float3x3 tbn = float3x3(input.TBN0.xyz, input.TBN1.xyz, input.TBN2.xyz);
 
-#		if !defined(TREE_ANIM) && !defined(LOD)
+#		if !defined(TREE_ANIM) && !defined(LOD) && !defined(GPUPARTICLES_MESH_SURFACE)
 	// Fix incorrect vertex normals on double-sided meshes
 	if (!frontFace)
 		tbn = lerp(tbn, -tbn, nearFactor);
@@ -1384,6 +1407,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		if defined(TRUE_PBR)
 	rawRMAOS = blendedRMAOS;
 #		endif
+#	elif defined(GPUPARTICLES_MESH_SURFACE)
+	float4 rawBaseColor = float4(meshSurface.linearBase, 1);
+	baseColor = float4(Color::Diffuse(meshSurface.linearBase), 1);
+	// The source's normal map has already passed the shared Mesh TBN decoder.
+	normal = float4(0.5, 0.5, 1, 1);
 #	else  // Non-landscape code
 	float4 rawBaseColor;
 	MESH_TV_SAMPLE_BIAS(rawBaseColor, TexColorSampler, SampColorSampler, diffuseUv);
@@ -1596,8 +1624,13 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	uint numLights = min(7, uint(NumLightNumShadowLight.x));
 	uint numShadowLights = min(4, uint(NumLightNumShadowLight.y));
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	if (!meshLit || !MeshSurfaceTermReady(MeshSurfaceTerms::Point)) numLights = numShadowLights = 0;
+#	endif
 
-#	if defined(MODELSPACENORMALS) && !defined(SKINNED)
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	float3 worldNormal = meshSurface.normal;
+#	elif defined(MODELSPACENORMALS) && !defined(SKINNED)
 	float3 worldNormal = normal.xyz;
 	float3x3 tbnTr = ReconstructTBN(input.WorldPosition.xyz, worldNormal, screenUV);
 #	else
@@ -1667,7 +1700,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	float2 baseShadowUV = 1.0.xx;
 	float4 shadowColor = 1.0;
-	if ((Permutation::PixelShaderDescriptor & Permutation::LightingFlags::DefShadow) && ((Permutation::PixelShaderDescriptor & Permutation::LightingFlags::ShadowDir) || inWorld) || numShadowLights > 0) {
+	if (((Permutation::PixelShaderDescriptor & Permutation::LightingFlags::DefShadow) && ((Permutation::PixelShaderDescriptor & Permutation::LightingFlags::ShadowDir) || inWorld) || numShadowLights > 0)
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+		&& meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::ShadowMask)
+#	endif
+	) {
 		baseShadowUV = input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy;
 		float2 adjustedShadowUV = baseShadowUV * VPOSOffset.xy + VPOSOffset.zw;
 		float2 shadowUV = FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(adjustedShadowUV);
@@ -1778,7 +1815,10 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	material.F0 = 0;
 	material.Roughness = 1;
 
-#	if defined(TRUE_PBR)
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	material = MeshCreateSurfaceMaterial(meshSurface, screenNoise);
+	float3 coatWorldNormal = worldNormal;
+#	elif defined(TRUE_PBR)
 	material.Noise = screenNoise;
 
 	material.Roughness = clamp(rawRMAOS.x, PBR::Constants::MinRoughness, PBR::Constants::MaxRoughness);
@@ -2034,7 +2074,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		if defined(SKYLIGHTING_SHADOW_VIS)
 	float skylightingShadowVisibility = 1.0;
 #		endif
-#		if defined(DEFERRED)
+#		if defined(GPUPARTICLES_MESH_SURFACE)
+	sh2 skylightingSH = Skylighting::UNIT_SH;
+	if (meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::Skylight))
+		skylightingSH = Skylighting::Sample(positionMSSkylight, worldNormal);
+#		elif defined(DEFERRED)
 	sh2 skylightingSH = Skylighting::Sample(positionMSSkylight, worldNormal
 #			if defined(SKYLIGHTING_SHADOW_VIS)
 		,
@@ -2168,9 +2212,16 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	float llDirLightMult = SharedData::linearLightingSettings.enableLinearLighting && !SharedData::linearLightingSettings.isDirLightLinear && (inWorld || inReflection) && !SharedData::InInterior ? SharedData::linearLightingSettings.dirLightMult : 1.0f;
 	float3 dirLightColor = Color::DirectionalLight(DirLightColor.xyz / max(llDirLightMult, 1e-5), SharedData::linearLightingSettings.isDirLightLinear) * llDirLightMult;
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	if (!meshSunAvailable) dirLightColor = 0;
+#	endif
 
 #	if defined(EXP_HEIGHT_FOG)
-	if (SharedData::exponentialHeightFogSettings.enabled) {
+	if (SharedData::exponentialHeightFogSettings.enabled
+#		if defined(GPUPARTICLES_MESH_SURFACE)
+		&& meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::SunFog)
+#		endif
+	) {
 		dirLightColor *= ExponentialHeightFog::GetSunlightFogAttenuation(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz);
 	}
 #	endif
@@ -2180,8 +2231,13 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif
 
 	// Apply world shadow (terrain shadows, cloud shadows) directly to light color
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	if ((inWorld || inReflection) && meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::WorldShadow))
+		dirLightColor *= ShadowSampling::GetWorldShadow(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz);
+#	else
 	if (inWorld || inReflection)
 		dirLightColor *= ShadowSampling::GetWorldShadowWithVolume(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz);
+#	endif
 
 	float dirLightAngle = dot(worldNormal.xyz, DirLightDirection.xyz);
 
@@ -2198,7 +2254,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float dirVSMDetailedShadow = 1.0;
 
 #	if defined(VOLUMETRIC_SHADOWS) && !(defined(DEFERRED) && defined(SKYLIGHTING_SHADOW_VIS))
-	if (inWorld && !inReflection && ShadowSampling::HasDirectionalShadows())
+	if (inWorld && !inReflection && ShadowSampling::HasDirectionalShadows()
+#		if defined(GPUPARTICLES_MESH_SURFACE)
+		&& meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::VarianceShadow)
+#		endif
+	)
 #		if !defined(SKYLIGHTING_SHADOW_VIS)
 		dirSoftShadow =
 #		endif
@@ -2220,8 +2280,19 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 #	endif
 
+#	if defined(GPUPARTICLES_MESH_SURFACE) && defined(VOLUMETRIC_SHADOWS)
+	// Deferred native PBR normally obtains detailed visibility from t14. Until
+	// that mask is proved for Mesh depth, use the same authorized native VSM
+	// receiver lookup's detailed result, never the previous background mask.
+	if (!MeshSurfaceTermReady(MeshSurfaceTerms::ShadowMask)) dirDetailedShadow = dirVSMDetailedShadow;
+#	endif
+
 #	if defined(SCREEN_SPACE_SHADOWS) && defined(DEFERRED)
-	if (!SharedData::InInterior && dirLightAngle >= 0.0)
+	if (!SharedData::InInterior && dirLightAngle >= 0.0
+#		if defined(GPUPARTICLES_MESH_SURFACE)
+		&& meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::ScreenShadow)
+#		endif
+	)
 		dirDetailedShadow *= ScreenSpaceShadows::GetScreenSpaceShadow(input.Position.xyz, screenUV, screenNoise);
 #	endif
 
@@ -2278,7 +2349,14 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	DirectContext dirLightContext;
 	DirectLightingOutput dirLightOutput;
 #	if defined(TRUE_PBR)
+#		if defined(GPUPARTICLES_MESH_SURFACE)
+	// A missing sun still needs finite context vectors: normal is only a
+	// neutral zero-radiance placeholder, never an invented lighting direction.
+	float3 meshSunDirection = meshSunAvailable ? DirLightDirection : worldNormal;
+	dirLightContext = CreateDirectLightingContext(worldNormal.xyz, coatWorldNormal, vertexNormal.xyz, refractedViewDirection, viewDirection, meshSunDirection, meshSunDirection, dirLightColor, dirDetailedShadow, dirSoftShadow);
+#		else
 	dirLightContext = CreateDirectLightingContext(worldNormal.xyz, coatWorldNormal, vertexNormal.xyz, refractedViewDirection, viewDirection, refractedDirLightDirection, DirLightDirection, dirLightColor, dirDetailedShadow, dirSoftShadow);
+#		endif
 #	else
 	dirLightContext = CreateDirectLightingContext(worldNormal.xyz, vertexNormal.xyz, viewDirection, DirLightDirection, dirLightColor, dirDetailedShadow, dirSoftShadow);
 #		if defined(CS_HAIR_SHADING)
@@ -2298,7 +2376,13 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif
 
 	lightsDiffuseColor += dirLightOutput.diffuse;
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	// Retain native-full diffuse. Composite applies T after the same nonlinear
+	// native composition to full/no-sun endpoints; specular is already linear.
+	lightsSpecularColor += dirLightOutput.specular * meshTransmittance;
+#	else
 	lightsSpecularColor += dirLightOutput.specular;
+#	endif
 #	if defined(TRUE_PBR)
 	coatLightsDiffuseColor += dirLightOutput.coatDiffuse;
 #		if defined(LOD_LAND_BLEND)
@@ -2357,6 +2441,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			EvaluateWetnessLighting(wetnessNormal, pointLightContext, waterRoughnessSpecular, pointLightOutput);
 #			endif
 		lightsDiffuseColor += pointLightOutput.diffuse;
+#			if defined(GPUPARTICLES_MESH_SURFACE)
+		meshNoSunLightsDiffuse += pointLightOutput.diffuse;
+#			endif
 		lightsSpecularColor += pointLightOutput.specular;
 #			if defined(TRUE_PBR)
 		coatLightsDiffuseColor += pointLightOutput.coatDiffuse;
@@ -2367,6 +2454,13 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		else
 
 	uint numClusteredLights = 0;
+#		if defined(GPUPARTICLES_MESH_SURFACE)
+	float3 meshAbsoluteReceiver = input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz;
+	MeshNativeReceiver::State meshReceiver = MeshNativeReceiver::Prepare(meshAbsoluteReceiver,
+		meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::Point | MeshSurfaceTerms::Clustered));
+	uint totalLightCount = meshReceiver.count;
+	numClusteredLights = meshReceiver.gridCount;
+#		else
 	uint totalLightCount = LightLimitFix::NumStrictLights;
 	uint clusterIndex = 0;
 	uint lightOffset = 0;
@@ -2375,10 +2469,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		totalLightCount += numClusteredLights;
 		lightOffset = LightLimitFix::lightGrid[clusterIndex].offset;
 	}
+#		endif
 
 	[loop] for (uint lightIndex = 0; lightIndex < totalLightCount; lightIndex++)
 	{
 		LightLimitFix::Light light;
+#			if defined(GPUPARTICLES_MESH_SURFACE)
+		uint meshTableIndex;
+		if (!MeshNativeReceiver::Load(meshReceiver, lightIndex, meshTableIndex, light)) continue;
+#			else
 		if (lightIndex < LightLimitFix::NumStrictLights) {
 			light = LightLimitFix::StrictLights[lightIndex];
 		} else {
@@ -2388,9 +2487,13 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			if (LightLimitFix::IsLightIgnored(light))
 				continue;
 		}
+#			endif
 
 		float3 lightDirection = light.positionWS.xyz - input.WorldPosition.xyz;
 		float lightDist = length(lightDirection);
+#			if defined(GPUPARTICLES_MESH_SURFACE)
+		if (!isfinite(lightDist) || lightDist <= 1e-6) continue;
+#			endif
 
 #			if defined(ISL)
 		float intensityMultiplier = InverseSquareLighting::GetAttenuation(lightDist, light);
@@ -2408,12 +2511,17 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		float lightShadow = 1.0;
 
 		float shadowComponent = 1.0;
+#			if defined(GPUPARTICLES_MESH_SURFACE)
+		shadowComponent = MeshNativeReceiver::Shadow(meshTableIndex, meshAbsoluteReceiver);
+		lightShadow *= shadowComponent;
+#			else
 		if (Permutation::PixelShaderDescriptor & Permutation::LightingFlags::DefShadow) {
 			if (light.lightFlags & LightLimitFix::LightFlags::Shadow) {
 				shadowComponent = shadowColor[light.shadowLightIndex];
 				lightShadow *= shadowComponent;
 			}
 		}
+#			endif
 
 		float3 normalizedLightDirection = normalize(lightDirection);
 		float lightAngle = dot(worldNormal.xyz, normalizedLightDirection.xyz);
@@ -2474,6 +2582,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #			endif
 
 		lightsDiffuseColor += pointLightOutput.diffuse;
+#			if defined(GPUPARTICLES_MESH_SURFACE)
+		meshNoSunLightsDiffuse += pointLightOutput.diffuse;
+#			endif
 		lightsSpecularColor += pointLightOutput.specular;
 #			if defined(TRUE_PBR)
 		coatLightsDiffuseColor += pointLightOutput.coatDiffuse;
@@ -2486,7 +2597,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	diffuseColor += lightsDiffuseColor;
 	specularColor += lightsSpecularColor;
 
-#	if !defined(LANDSCAPE)
+#	if !defined(LANDSCAPE) && !defined(GPUPARTICLES_MESH_SURFACE)
 	if (Permutation::PixelShaderDescriptor & Permutation::LightingFlags::CharacterLight) {
 		float charLightMul = saturate(dot(viewDirection, worldNormal.xyz)) * CharacterLightParams.x + CharacterLightParams.y * saturate(dot(float2(0.164398998, -0.986393988), worldNormal.yz));
 		float charLightColor = min(CharacterLightParams.w, max(0, CharacterLightParams.z * TexCharacterLightProjNoiseSampler.Sample(SampCharacterLightProjNoiseSampler, baseShadowUV).x));
@@ -2498,6 +2609,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	worldNormal.xyz = input.EyeNormal;
 #	endif  // EYE
 
+#	if !defined(GPUPARTICLES_MESH_SURFACE)
 	// sRGB by default, linear if LL on
 	float3 emitColor = Color::EmitColor(EmitColor);
 #	if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
@@ -2538,6 +2650,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	if !defined(TRUE_PBR)
 	diffuseColor += emitColor.xyz;
 #	endif
+#	endif // !GPUPARTICLES_MESH_SURFACE: independent output-linear emission only
 
 	IndirectContext indirectContext = (IndirectContext)0;
 	IndirectLobeWeights indirectLobeWeights;
@@ -2571,9 +2684,16 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif
 
 	float3 directionalAmbientColor = Color::Ambient(max(0, mul(DirectionalAmbient, float4(ambientNormal, 1.0))));
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	if (!meshLit || !MeshSurfaceTermReady(MeshSurfaceTerms::Ambient)) directionalAmbientColor = 0;
+#	endif
 
 #	if defined(IBL)
-	if (SharedData::iblSettings.EnableIBL) {
+	if (SharedData::iblSettings.EnableIBL
+#		if defined(GPUPARTICLES_MESH_SURFACE)
+		&& meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::DiffuseIBL)
+#		endif
+	) {
 		if (SharedData::iblSettings.UseStaticIBL && !inWorld && !inReflection) {
 			directionalAmbientColor = ImageBasedLighting::GetStaticDiffuseIBL(ambientNormal, SampColorSampler);
 		}
@@ -2587,7 +2707,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		input.Color.xyz /= max(max(max(input.Color.x, input.Color.y), input.Color.z), EPSILON_DIVISION);
 #	endif
 
-#	if defined(HAIR)
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	float3 vertexColor = 1;
+	float vertexAO = 1;
+#		if defined(SKYLIGHTING)
+	float skylightingDiffuse = 1;
+	if (meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::Skylight))
+		skylightingDiffuse = Skylighting::GetSkylightingDiffuse(skylightingSH, input.WorldPosition.xyz, ambientNormal, vertexAO);
+#		endif
+#	elif defined(HAIR)
 	float3 vertexColor = lerp(1, Color::ColorToLinear(TintColor.xyz), Color::ColorToLinear(input.Color.y));
 	float vertexAO = 1;
 #		if defined(CS_HAIR_SHADING)
@@ -2623,7 +2751,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif  // defined (HAIR)
 
 #	if defined(IBL)
-	if (SharedData::iblSettings.EnableIBL) {
+	if (SharedData::iblSettings.EnableIBL
+#		if defined(GPUPARTICLES_MESH_SURFACE)
+		&& meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::DiffuseIBL)
+#		endif
+	) {
 		if (!(SharedData::iblSettings.UseStaticIBL && !inWorld && !inReflection)) {
 			directionalAmbientColor = ImageBasedLighting::GetDiffuseIBL(directionalAmbientColor, -ambientNormal);
 		}
@@ -2660,6 +2792,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif
 
 	float4 color = 0;
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	float3 meshNoSunColor = meshNoSunLightsDiffuse * material.BaseColor;
+#	endif
 
 	indirectContext = CreateIndirectLightingContext(ambientNormal, vertexNormal.xyz, viewDirection);
 
@@ -2692,10 +2827,12 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		color.xyz += directLightsDiffuseInput;
 	}
 
+#		if !defined(GPUPARTICLES_MESH_SURFACE)
 	[branch] if ((PBRFlags & PBR::Flags::HasEmissive) != 0)
 	{
 		color.xyz += emitColor.xyz;
 	}
+#		endif
 #	else
 	color.xyz += diffuseColor * material.BaseColor;
 #	endif
@@ -2704,6 +2841,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	color.xyz += transmissionColor;
 
 	color.xyz *= vertexColor;
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	meshNoSunColor = (meshNoSunColor + indirectLobeWeights.diffuse * directionalAmbientColor) * vertexColor;
+#	endif
 
 #	if defined(SNOW)
 	if (useSnowSpecular)
@@ -2737,6 +2877,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 #	elif defined(TRUE_PBR)
 	color.xyz *= Color::PBRLightingScale;
+#		if defined(GPUPARTICLES_MESH_SURFACE)
+	meshNoSunColor *= Color::PBRLightingScale;
+#		endif
 	specularColor *= Color::PBRLightingScale;
 	indirectLobeWeights.diffuse *= Color::PBRLightingScale;
 #	endif
@@ -2746,7 +2889,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	directionalAmbientColor *= outputAlbedo;
 
 #	if defined(SKYLIGHTING)
+#		if defined(GPUPARTICLES_MESH_SURFACE)
+	if (meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::Skylight)) {
+		float3 meshNoSunAmbient = directionalAmbientColor;
+		Skylighting::ApplySkylighting(meshNoSunColor, meshNoSunAmbient, outputAlbedo, skylightingDiffuse);
+		Skylighting::ApplySkylighting(color.xyz, directionalAmbientColor, outputAlbedo, skylightingDiffuse);
+	}
+#		else
 	Skylighting::ApplySkylighting(color.xyz, directionalAmbientColor, outputAlbedo, skylightingDiffuse);
+#		endif
 #	endif
 
 #	if !defined(DEFERRED)
@@ -2830,7 +2981,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	color.xyz = 0;
 #	endif
 
-#	if defined(LANDSCAPE) && !defined(LOD_LAND_BLEND)
+#	if defined(GPUPARTICLES_MESH_SURFACE)
+	psout.Diffuse.w = 1;
+#	elif defined(LANDSCAPE) && !defined(LOD_LAND_BLEND)
 	psout.Diffuse.w = 0;
 #	else
 	float alpha = baseColor.w;
@@ -3005,6 +3158,21 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	// Stored as 1 - vertexAO so the cleared default (0) means no occlusion
 	// for pixels that do not write to this RT (sky, water, grass, effects).
 	psout.Masks2 = float4(1.0 - vertexAO, 0, 0, psout.Diffuse.w);
+#		if defined(GPUPARTICLES_MESH_SURFACE)
+	psout.Masks = float4(SurfaceComposition::SourceMarker, meshTransmittance, masksZ, 1);
+	psout.Masks2 = float4(meshNoSunColor, 1);
+	if (!meshLit) {
+		psout.Diffuse.xyz = 0;
+		psout.Albedo.xyz = 0;
+		psout.Reflectance.xyz = 0;
+		psout.Specular.xyz = 0;
+		psout.Masks.yz = float2(1, 0);
+		psout.Masks2.rgb = 0;
+	}
+	// Output-linear surface additive bypasses diffuse AO, L4 and native glowmap.
+	psout.Specular.xyz += meshSurface.emission;
+	if (meshSurface.unlit) psout.Specular.xyz += meshSurface.linearBase;
+#		endif
 
 	float stochasticBlend = (screenNoise * screenNoise) < psout.Diffuse.w ? 1.0 : 0.0;
 	psout.NormalGlossiness.w = stochasticBlend;
@@ -3039,4 +3207,5 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	return psout;
 }
+#	endif // GPUPARTICLES_MESH_DEPTH
 #endif  // PSHADER

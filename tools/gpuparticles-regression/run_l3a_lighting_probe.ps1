@@ -3,7 +3,9 @@ $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = (Resolve-Path (Join-Path $dir '..\..')).Path
 $cs = Join-Path $root 'CommunityShaders'
-$build = Join-Path $cs 'build\ALL\l3a-regression'
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (Join-Path $cs 'build\ALL\l3a-regression')
+if ($env:GPUPARTICLES_LEGACY_OUTPUT_ROOT) { $SkipFaultInjection = $true; Write-Output 'SKIPPED_PRODUCTION_FAULT_INJECTION=l3a-lighting (isolated mode; positive suite retained)' }
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $vs = 'C:\Program Files\Microsoft Visual Studio\18\Community'
 Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
@@ -23,10 +25,10 @@ if (-not $contract) { throw 'production IBL availability contract not found' }
 $sourceHeader = [IO.File]::ReadAllText((Join-Path $cs 'src\Features\DynamicCubemaps.h'))
 $sourceContract = [regex]::Match($sourceHeader, '(?s)struct DynamicCubemapSourceEpoch\s*\{.*?\r?\n\};').Value
 if (-not $sourceContract) { throw 'production cubemap source epoch contract not found' }
-[IO.File]::WriteAllText((Join-Path $build 'l3a_availability_contract.h'), ($sourceContract + "`n" + $contract), (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $build 'l3a_availability_contract.h'), ('#include "DynamicCubemapSpecularPublication.h"' + "`n" + $sourceContract + "`n" + $contract), (New-Object Text.UTF8Encoding($false)))
 Push-Location $build
 try {
-    & cl.exe /nologo /EHsc /std:c++17 /O2 /I "$build" "$dir\l3a_availability_probe.cpp" /Fe:"$build\l3a_availability.exe"
+    & cl.exe /nologo /EHsc /std:c++latest /O2 /I "$build" /I "$cs\src\Features" "$dir\l3a_availability_probe.cpp" /Fe:"$build\l3a_availability.exe"
     if ($LASTEXITCODE -ne 0) { throw "availability cl failed: $LASTEXITCODE" }
     & "$build\l3a_availability.exe"
     if ($LASTEXITCODE -ne 0) { throw "availability behavior failed: $LASTEXITCODE" }

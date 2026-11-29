@@ -12,23 +12,54 @@
 #include <iostream>
 #include <stdexcept>
 #include <vector>
+#include "legacy_regression_mesh_boundary.h"
 #include "../../CommunityShaders/src/Features/GPUParticlesFrameLifecycle.h"
+#include "../../CommunityShaders/src/Features/GPUParticlesRibbon.h"
 namespace eastl { template<class T> using vector = std::vector<T>; }
 namespace logger { template<class... T> void warn(T&&...) {} template<class... T> void error(T&&...) {} }
 namespace globals { namespace d3d { inline void* context = reinterpret_cast<void*>(1); } namespace game { inline void* renderer = reinterpret_cast<void*>(1); } }
 struct ParticleData { float x, y, z, maxLife; };
-struct Emitter { uint32_t maxParticles = 1, quota = 1, slotBase = 0; const char* name = "cloud08"; uint32_t parsedRevision = 0; };
+enum class RenderMode { Billboard, Volume, CrossBillboard, Ribbon, Mesh };
+enum class BlendMode { Additive, Premultiplied, Alpha, Opaque };
+struct Emitter { uint32_t maxParticles = 1, quota = 1, slotBase = 0; const char* name = "cloud08"; uint32_t parsedRevision = 0; RenderMode renderMode = RenderMode::Billboard; GPUParticlesRibbon::Config ribbon; const char* fileName = "legacy-billboard.ini"; BlendMode blendMode = BlendMode::Additive; };
+static unsigned assertions = 0, crossResourceVisits = 0, unexpectedCrossCalls = 0;
+static unsigned ribbonPrepareVisits = 0, ribbonInvalidateVisits = 0, unexpectedRibbonCalls = 0;
 struct GPUParticles {
     GPUParticlesFrame::Lifecycle frameLifecycle;
     void InvalidateTransmittance() {} // Real L4 behavior is exercised by production probe.
     struct {} physicalInputs; // Physical consumer invalidation; full contract tested separately.
     bool loaded = true, failCreate = false;
 #include "emitter_reload_state.h"
-    struct { bool Enabled = true; } settings;
+    struct { bool Enabled = true; uint64_t MeshGpuPeakBytes = UINT64_MAX; } settings;
     struct { void ResetAssets() {} } volumeRenderer;
     std::vector<Emitter> emitters{{}}, disk{{}};
+#include "legacy_regression_mesh_members.h"
+    // Optional resource/invalidation call boundaries, not Ribbon producer behavior.
+    void ObserveNoRibbon()const {
+        if (std::any_of(emitters.begin(), emitters.end(), [](const auto& e) { return e.renderMode == RenderMode::Ribbon; })) {
+            ++unexpectedRibbonCalls;
+            throw std::runtime_error("Ribbon outside Billboard reload fixture scope");
+        }
+    }
+    void InvalidateRibbon(bool) { ++ribbonInvalidateVisits; ObserveNoRibbon(); }
+    void PrepareRibbonResources() { ++ribbonPrepareVisits; ObserveNoRibbon(); }
+    bool crossAvailable = false, crossSnapshotValid = false;
+    void *crossStateBuffer = nullptr, *crossEmitterBuffer = nullptr;
+    // Resource-creation boundary only. No Cross allocation or Cross behavior is
+    // simulated: Billboard/empty pools must keep this optional subsystem absent.
+    void CreateCrossResources() {
+        ++crossResourceVisits;
+        if (crossAvailable || crossSnapshotValid || crossStateBuffer || crossEmitterBuffer ||
+            std::any_of(emitters.begin(), emitters.end(), [](const auto& e) { return e.renderMode == RenderMode::CrossBillboard; })) {
+            ++unexpectedCrossCalls;
+            throw std::runtime_error("Cross allocation outside Billboard reload fixture scope");
+        }
+    }
     uint32_t poolLimit = 1, bufferCapacity = 1, bufferEmitterCount = 1, deadCountStagingCapacity = 1;
-    void *particleBuffer = nullptr, *deadListBuffer = nullptr, *deadCountBuffer = nullptr, *deadCountStaging = nullptr, *particleProbeStaging = nullptr;
+    // Only declarations for unreachable Mesh ownership matching; no D3D owner is created.
+    struct MainBufferBoundary { struct Resource { ID3D11Buffer* get() const { LegacyRegressionMesh::Reject(); } } resource; };
+    MainBufferBoundary *particleBuffer = nullptr, *deadListBuffer = nullptr, *deadCountBuffer = nullptr, *deadCountStaging = nullptr;
+    void* particleProbeStaging = nullptr;
     std::vector<ParticleData> pool{{0, 0, 0, 3600}};
     std::vector<uint32_t> freeSlots{0}, heads{0};
     int rebuilds = 0, continued = 0, invalidations = 0;
@@ -59,7 +90,7 @@ struct GPUParticles {
     }
 };
 #include "emitter_reload_under_test.h"
-static void Check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+static void Check(bool value, const char* message) { ++assertions; if (!value) throw std::runtime_error(message); }
 template<class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 static void HR(HRESULT result) { if (FAILED(result)) throw std::runtime_error("WARP/D3D operation failed"); }
 // Dispatch the unchanged production EmitCS, with the free-list initializers executed
@@ -176,6 +207,14 @@ int main() {
         GPUParticles setup; setup.LoadEmitters(true); setup.CreateParticleBuffer(); setup.PrepareUpdateResources();
         Check(setup.rebuilds == 1 && !setup.particlePoolRebuildPending, "resource setup commits same pending state");
         std::cout << "PASS: production resource-preparation/reload/FCFS/pool initializers (not full Draw): same-size, first nonzero spawn (CPU consumer stub), one-shot, coalescing, partition swap, shrink, growth without pending, empty, zero-quota, disabled, failure/retry, setup, attachment restore call boundary only (no engine node resolution)\n";
+        Check(crossResourceVisits > 0 && unexpectedCrossCalls == 0, "Billboard reload observes optional Cross creation boundary without enabling Cross");
+        Check(ribbonPrepareVisits > 0 && ribbonInvalidateVisits > 0 && unexpectedRibbonCalls == 0, "Billboard reload observes Ribbon boundaries without enabling Ribbon");
+        Check(!p.meshRuntime && LegacyRegressionMesh::forbiddenOperations == 0 && LegacyRegressionMesh::resourceVisits > 0 && LegacyRegressionMesh::assetVisits > 0 && LegacyRegressionMesh::readinessVisits == 0, "Billboard reload keeps Mesh absent without production state calls");
+        Check(LegacyRegressionMesh::motionVisits == 0 && LegacyRegressionMesh::surfaceVisits == 0 && LegacyRegressionMesh::sharedSurfaceQueryVisits > 0 && LegacyRegressionMesh::snapshotQueryVisits > 0, "Billboard reload observes separate zero native-surface/shadow budgets without Mesh operations");
+        std::cout << "LEGACY_MESH_SHARED_SURFACE_QUERIES=" << LegacyRegressionMesh::sharedSurfaceQueryVisits << "; SNAPSHOT_QUERIES=" << LegacyRegressionMesh::snapshotQueryVisits << '\n';
+        std::cout << "LEGACY_MESH_BOUNDARY=PASS (inert fake only; not Mesh coverage)\n";
+        std::cout << "RIBBON_PREPARE_VISITS=" << ribbonPrepareVisits << "; RIBBON_INVALIDATE_VISITS=" << ribbonInvalidateVisits << "; UNEXPECTED_RIBBON_CALLS=" << unexpectedRibbonCalls << '\n';
+        std::cout << "ASSERTIONS=" << assertions << "; CROSS_RESOURCE_VISITS=" << crossResourceVisits << "; UNEXPECTED_CROSS_CALLS=" << unexpectedCrossCalls << '\n';
         return 0;
     } catch (const std::exception& e) { std::cout << "FAIL: " << e.what() << '\n'; return 1; }
 }

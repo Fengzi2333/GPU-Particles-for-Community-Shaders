@@ -10,13 +10,17 @@
 #include <cstring>
 #include <cwctype>
 #include <fstream>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <tuple>
 
 #include <DirectXTex.h>
+#include <RE/B/BSFogProperty.h>
 
 #include "Deferred.h"
 #include "ShaderCache.h"
+#include "Effects11.h"
 #include "Effects11/D3D11StateBackup.h"
 #include "GPUParticlesSpritePrep.h"
 #include "GPUParticlesMaterialTexture.h"
@@ -25,6 +29,9 @@
 #include "GPUParticlesUtilityProbe.h"
 #include "GPUParticlesStateBackup.h"
 #include "GPUParticlesUpdateBindings.h"
+#include "GPUParticlesContactNative.h"
+#include "GPUParticlesNativeInputs.h"
+#include "GPUParticlesCrossBindings.h"
 #include "HDRDisplay.h"
 #include "IBL.h"
 #include "ScreenSpaceGI.h"
@@ -38,6 +45,17 @@
 #include "ParticleLightingSources.h"
 #include "GPUParticlesPointLighting.h"
 #include "ParticleShadowRuntime.h"
+#include "GPUParticlesMeshMainRuntime.h"
+#include "GPUParticlesMeshDrawBindings.h"
+#include "GPUParticlesShadowRoute.h"
+#include "DynamicCubemaps.h"
+#include "CloudShadows.h"
+#include "ExponentialHeightFog.h"
+#include "InverseSquareLighting.h"
+#include "LightLimitFix.h"
+#include "ScreenSpaceShadows.h"
+#include "TerrainBlending.h"
+#include "TerrainShadows.h"
 
 #include "../I18n/I18n.h"
 
@@ -55,7 +73,22 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	GPUParticles::Settings,
 	Enabled,
+	MeshGpuPeakBytes,
+	MeshTrianglesPerGroup,
+	MeshCpuPeakBytes,
+	MeshFileBytes,
+	MeshVertices,
+	MeshTriangles,
+	MeshMaterials,
+	MeshSubmeshes,
+	MeshHierarchyDepth,
+	MeshLineBytes,
+	MeshPolygonWork,
 	DirectionalTransmittance,
+	EnableParticleSceneLighting,
+	MaxParticleSceneLights,
+	EnableScreenSpaceBounce,
+	TransparentMotionVectors,
 	FrustumCulling,
 	Scale,
 	UseTextureColor,
@@ -79,6 +112,14 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 
 namespace
 {
+	// Public CS target/consumer growth is a single global charge, never repeated in retired Mesh owners.
+	uint64_t MeshSharedSurfaceBytes() noexcept
+	{
+		return (globals::deferred ? globals::deferred->SurfaceCompositionAllocatedBytes() : 0) +
+			(globals::features::terrainBlending.finalSceneDepthPublicationShader ? 4096ull : 0) +
+			(globals::features::terrainBlending.meshOffPrepassDepthShader ? 4096ull : 0);
+	}
+
 	/**
 	 * @brief Saves one pixel shader sampler slot and puts the previous one back.
 	 * @details Effects11Util::D3D11ScopedPostFxBackup - the state backup this feature
@@ -564,8 +605,7 @@ namespace
 		{ "cylinder", GPUParticles::ShapeType::Cylinder, GPUParticles::kShapeModeVolume, true },
 		{ "pointcloud", GPUParticles::ShapeType::PointCloud, GPUParticles::kShapeModeSurface, true },
 		{ "cloud", GPUParticles::ShapeType::PointCloud, GPUParticles::kShapeModeSurface, true },
-		// Reserved numeric value: an importer can claim it later, no sampler implements it.
-		{ "mesh", GPUParticles::ShapeType::Mesh, GPUParticles::kShapeModeSurface, false },
+		{ "mesh", GPUParticles::ShapeType::Mesh, GPUParticles::kShapeModeSurface, true },
 	};
 
 	bool FindShapeKind(const std::string& a_name, GPUParticles::ShapeType& a_typeOut, uint32_t& a_defaultModeOut, bool& a_implementedOut)
@@ -632,8 +672,20 @@ namespace
 
 void GPUParticles::LoadEmitters(bool a_reloadAssets)
 {
+	GPUParticlesNativeInputs::Inputs::Get().Invalidate();
+	InvalidateNativeContact(true);
+	if (nativeContact) {
+		// Rebuild replaces the whole pool before any consumer can read the new definitions.
+		nativeContact->published = false;
+		nativeContact->resetRanges = false;
+		nativeContact->attempted = false;
+	}
+	nativeContactSlots = nativeContactEmitters = 0;
+	if (meshRuntime) { meshRuntime->committed = false; if (meshRuntime->states) meshRuntime->states->Invalidate("configuration reload"); }
+	InvalidateMeshSunShadowCapture("emitter reload");
 	physicalInputs = {};
 	frameLifecycle.Invalidate();
+	InvalidateRibbon(true);
 	InvalidateTransmittance();
 	// Definitions own slot partitions and emission timelines. Even identical sizes must
 	// discard the old live particles and freelist before using the new definitions.
@@ -694,6 +746,10 @@ void GPUParticles::LoadEmitters(bool a_reloadAssets)
 	if (emitterPaths.empty()) {
 		logger::warn("[GPU Particles] Emitter folder not found (tried: {}), no emitters loaded",
 			FormatCandidates(emitterDirectories));
+		QueueMeshAssets();
+		// Zero emitters still have a resolved quota for this capacity. The pool
+		// rebuild clears the pending flag; a stale capacity must not reopen it.
+		quotaCapacity = GetParticleCapacity();
 		return;
 	}
 
@@ -737,6 +793,7 @@ void GPUParticles::LoadEmitters(bool a_reloadAssets)
 	// stays in the list with quota 0 so its settings still show, but is skipped by the
 	// draw (docs/particle-emission-pool.md section 10, step 3).
 	const uint32_t capacity = GetParticleCapacity();
+	quotaCapacity = capacity;
 
 	// Say the over-allocation out loud once, before the walk: the per emitter warnings
 	// below only repeat the symptom, and reading them one at a time never tells you what
@@ -744,18 +801,49 @@ void GPUParticles::LoadEmitters(bool a_reloadAssets)
 	// to shrink (docs/particle-emission-pool.md section 6.4).
 	uint64_t totalDemand = 0;
 	for (const auto& emitter : emitters)
-		totalDemand += emitter.maxParticles;
+		if (emitter.renderMode != RenderMode::Ribbon || emitter.ribbon.source == GPUParticlesRibbon::SourceKind::ParticleChain)
+			totalDemand += emitter.maxParticles;
 	if (totalDemand > capacity) {
 		logger::warn("[GPU Particles] Pool exhausted: {} emitter(s) ask for {} particle(s) in total but the pool capacity is {}; serving them first come, first served in file name order and truncating the rest",
 			emitters.size(), totalDemand, capacity);
 	}
 
 	uint32_t nextSlot = 0;
-	for (auto& emitter : emitters) {
-		const uint32_t requested = emitter.maxParticles;
+	nativeContactSlots = nativeContactEmitters = 0;
+	uint64_t meshMinimumReserve = (meshRuntime ? meshRuntime->ActualGpuBytes() + meshRuntime->RetainedBytes() : 0) + ParticleShadowRuntime::MeshSnapshotBytes() + MeshSharedSurfaceBytes();
+	bool meshMinimumAllocated = false, opaqueMinimumAllocated = false;
+	std::vector<size_t> allocationOrder;
+	for (size_t index = 0; index < emitters.size(); ++index) if (emitters[index].renderMode != RenderMode::Mesh) allocationOrder.push_back(index);
+	for (size_t index = 0; index < emitters.size(); ++index) if (emitters[index].renderMode == RenderMode::Mesh) allocationOrder.push_back(index);
+	for (auto index : allocationOrder) {
+		auto& emitter = emitters[index];
+		const uint32_t requested = emitter.renderMode == RenderMode::Ribbon && emitter.ribbon.source == GPUParticlesRibbon::SourceKind::SourceHistory ? 0u : emitter.maxParticles;
 		const uint32_t available = nextSlot < capacity ? capacity - nextSlot : 0u;
 		emitter.slotBase = nextSlot;
-		emitter.quota = std::min(requested, available);
+		emitter.contactBase = emitter.contactInput = UINT32_MAX;
+		const bool contact = emitter.contact.mode != GPUParticlesContact::Mode::Off;
+		if (contact && (requested == 0 || requested > available)) {
+			emitter.quota = 0;
+			logger::warn("[GPUParticles Contact] '{}' rejected: requested={} pool_available={}", emitter.fileName, requested, available);
+			continue;
+		}
+		emitter.quota = emitter.renderMode == RenderMode::Mesh && requested > available ? 0u : std::min(requested, available);
+		if (emitter.renderMode == RenderMode::Mesh && emitter.quota) {
+			// Main/state growth is Mesh-introduced; only Opaque owns a 64B previous-pose row.
+			const bool opaque = emitter.blendMode == BlendMode::Opaque;
+			const uint64_t history = opaque ? 64ull * emitter.quota + 32ull +
+				(opaqueMinimumAllocated ? 0ull : 32ull * emitters.size() + 64ull + 8192ull) : 0ull;
+			const uint64_t minimum = 116ull * emitter.quota + 200ull + history + (meshMinimumAllocated ? 0ull : 224ull * emitters.size() + 144ull);
+			if (meshMinimumReserve > settings.MeshGpuPeakBytes || minimum > settings.MeshGpuPeakBytes - meshMinimumReserve) {
+				logger::warn("[GPU Particles] Mesh '{}': minimum main/state resource peak rejected before main allocation",emitter.fileName);
+				emitter.quota = 0;
+			} else { meshMinimumReserve += minimum; meshMinimumAllocated = true; opaqueMinimumAllocated = opaqueMinimumAllocated || opaque; }
+		}
+		if (contact && emitter.quota != 0) {
+			emitter.contactBase = nativeContactSlots;
+			emitter.contactInput = nativeContactEmitters++;
+			nativeContactSlots += emitter.quota;
+		}
 		nextSlot += emitter.quota;
 
 		if (emitter.quota < requested) {
@@ -778,6 +866,7 @@ void GPUParticles::LoadEmitters(bool a_reloadAssets)
 	LoadEmitterTextures();
 	LoadMaterialTextures();
 	LoadPointClouds();
+	QueueMeshAssets();
 }
 
 std::string GPUParticles::NormalizeAssetPath(const std::string& a_path)
@@ -869,6 +958,7 @@ void GPUParticles::InvalidateParticleProbes()
 void GPUParticles::ClearEmitterTextures()
 {
 	for (auto& pool : materialTextureArrays) pool = nullptr;
+	meshShadowOpticalDepthArray = nullptr;
 	for (auto& emitter : emitters) emitter.materialTextureIndices.fill(kNoTexture);
 	for (auto& emitter : emitters) {
 		emitter.textureIndex = kNoTexture;
@@ -881,12 +971,16 @@ void GPUParticles::ClearEmitterTextures()
 void GPUParticles::LoadMaterialTextures()
 {
 	for (auto& pool : materialTextureArrays) pool = nullptr;
+	meshShadowOpticalDepthArray = nullptr;
 	for (auto& emitter : emitters) emitter.materialTextureIndices.fill(kNoTexture);
 	auto* context = globals::d3d::context;
 	if (!globals::d3d::device || !context)
 		return;
 
-	for (size_t usage = 0; usage < materialTextureArrays.size(); ++usage) {
+	for (size_t pass = 0; pass <= materialTextureArrays.size(); ++pass) {
+		const bool meshShadow = pass == materialTextureArrays.size();
+		const size_t usage = meshShadow ? 2u : pass;
+		auto& output = meshShadow ? meshShadowOpticalDepthArray : materialTextureArrays[usage];
 		const char* field = GPUParticlesMaterial::TextureKeys[usage];
 		const bool scalar = usage == 1 || usage == 2;
 		struct Source
@@ -901,6 +995,10 @@ void GPUParticles::LoadMaterialTextures()
 		try {
 			for (size_t index = 0; index < emitters.size(); ++index) {
 				const auto& emitter = emitters[index];
+				// Admit Mesh shadow-only slices after the four legacy arrays, without
+				// changing their dimensions, slot order, or failure/constant fallbacks.
+				if ((emitter.renderMode == RenderMode::Mesh) != meshShadow ||
+					(meshShadow && (!emitter.castShadows || emitter.blendMode == BlendMode::Opaque))) continue;
 				// Rebinding opacity separates old RGB from its old alpha: decode original RGB,
 				// rather than recovering already-lost transparent texels from the prepared sprite.
 				const std::string& path = GPUParticlesMaterial::TexturePath(emitter.material, usage, emitter.texturePath);
@@ -991,7 +1089,7 @@ void GPUParticles::LoadMaterialTextures()
 			desc.SampleDesc.Count = 1;
 			desc.Usage = D3D11_USAGE_DEFAULT;
 			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-			const std::string resourceName = std::string("GPUParticles::Material::") + field;
+			const std::string resourceName = std::string(meshShadow ? "GPUParticles::MeshShadow::" : "GPUParticles::Material::") + field;
 			auto pool = eastl::make_unique<Texture2D>(desc, resourceName.c_str());
 			D3D11_SHADER_RESOURCE_VIEW_DESC view{};
 			view.Format = desc.Format;
@@ -1007,14 +1105,15 @@ void GPUParticles::LoadMaterialTextures()
 					context->UpdateSubresource(pool->resource.get(), D3D11CalcSubresource(mip, slice, desc.MipLevels), nullptr, image.pixels, static_cast<UINT>(image.rowPitch), 0);
 				}
 			}
-			materialTextureArrays[usage] = std::move(pool);
+			output = std::move(pool);
 			for (UINT slice = 0; slice < desc.ArraySize; ++slice)
 				for (size_t owner : prepared[slice].owners) emitters[owner].materialTextureIndices[usage] = slice;
-			logger::info("[GPU Particles] [Material] {} pool loaded: {} slices, {}x{}, {} mip levels", field, desc.ArraySize, desc.Width, desc.Height, desc.MipLevels);
+			logger::info("[GPU Particles] [Material] {}{} pool loaded: {} slices, {}x{}, {} mip levels", meshShadow ? "Mesh shadow " : "", field, desc.ArraySize, desc.Width, desc.Height, desc.MipLevels);
 		} catch (const std::exception& error) {
-			materialTextureArrays[usage] = nullptr;
-			for (auto& emitter : emitters) emitter.materialTextureIndices[usage] = kNoTexture;
-			logger::warn("[GPU Particles] [Material] {} pool failed ({}); using the material input fallback", field, error.what());
+			output = nullptr;
+			for (auto& emitter : emitters)
+				if ((emitter.renderMode == RenderMode::Mesh) == meshShadow) emitter.materialTextureIndices[usage] = kNoTexture;
+			logger::warn("[GPU Particles] [Material] {}{} pool failed ({}); using the material input fallback", meshShadow ? "Mesh shadow " : "", field, error.what());
 		}
 	}
 }
@@ -1047,6 +1146,7 @@ void GPUParticles::LoadEmitterTextures()
 	std::vector<std::string> seen;
 
 	for (const auto& emitter : emitters) {
+		if (emitter.renderMode == RenderMode::Mesh) continue;
 		if (emitter.texturePath.empty())
 			continue;
 
@@ -1313,15 +1413,26 @@ void GPUParticles::ClearPointClouds()
 	for (auto& emitter : emitters) {
 		emitter.shape.pointCloud = nullptr;
 		emitter.shape.pointCount = 0;
+		emitter.shape.contactPoints = {};
 	}
 	pointClouds.clear();
 }
 
 void GPUParticles::LoadPointClouds()
 {
+	std::set<std::string> contactClouds;
+	uint32_t contactPointsAvailable = 1'000'000u;
+	if (nativeContactSlots != 0) {
+		for (const auto& emitter : emitters)
+			if (emitter.contactBase != UINT32_MAX && emitter.shape.type == ShapeType::PointCloud)
+				contactClouds.insert(NormalizeAssetPath(emitter.shape.cloudPath));
+		for (const auto& [key, asset] : pointClouds)
+			contactPointsAvailable -= std::min(contactPointsAvailable, static_cast<uint32_t>(asset.contactPoints.size()));
+	}
 	for (auto& emitter : emitters) {
 		emitter.shape.pointCloud = nullptr;
 		emitter.shape.pointCount = 0;
+		emitter.shape.contactPoints = {};
 
 		if (emitter.shape.type != ShapeType::PointCloud || emitter.shape.cloudPath.empty())
 			continue;
@@ -1330,7 +1441,8 @@ void GPUParticles::LoadPointClouds()
 		auto existing = pointClouds.find(key);
 		if (existing == pointClouds.end()) {
 			PointCloudAsset asset;
-			if (!LoadPointCloudFile(emitter.shape.cloudPath, emitter.iniFolder, asset.count, asset.buffer)) {
+			auto* contactOut = contactClouds.contains(key) ? &asset.contactPoints : nullptr;
+			if (!LoadPointCloudFile(emitter.shape.cloudPath, emitter.iniFolder, asset.count, asset.buffer, contactOut, contactPointsAvailable)) {
 				logger::warn("[GPU Particles] Emitter '{}': point cloud '{}' could not be loaded; falling back to a sphere",
 					emitter.name, emitter.shape.cloudPath);
 				// The shape becomes a sphere, not just the point count. A PointCloud whose
@@ -1341,18 +1453,31 @@ void GPUParticles::LoadPointClouds()
 				emitter.shape.type = ShapeType::Sphere;
 				continue;
 			}
+			contactPointsAvailable -= static_cast<uint32_t>(asset.contactPoints.size());
 			existing = pointClouds.emplace(key, std::move(asset)).first;
+		} else if (contactClouds.contains(key) && existing->second.contactPoints.empty() && existing->second.count <= contactPointsAvailable) {
+			// A capacity change can admit a previously rejected contact emitter. Re-read only
+			// its bounded CPU points; never recreate the preserved GPU buffer on this branch.
+			auto& asset = existing->second;
+			if (LoadPointCloudFile(emitter.shape.cloudPath, emitter.iniFolder, asset.count, asset.buffer,
+				&asset.contactPoints, contactPointsAvailable, true)) contactPointsAvailable -= static_cast<uint32_t>(asset.contactPoints.size());
 		}
 
 		emitter.shape.pointCloud = existing->second.buffer.get();
 		emitter.shape.pointCount = existing->second.count;
+		if (emitter.contactBase != UINT32_MAX) {
+			emitter.shape.contactPoints = existing->second.contactPoints;
+			if (emitter.shape.contactPoints.empty())
+				logger::warn("[GPUParticles Contact] '{}' unavailable: PointCloud CPU mirror not admitted", emitter.fileName);
+		}
 	}
 }
 
-bool GPUParticles::LoadPointCloudFile(const std::string& a_relativePath, const std::filesystem::path& a_iniFolder, uint32_t& a_countOut, eastl::unique_ptr<Buffer>& a_bufferOut)
+bool GPUParticles::LoadPointCloudFile(const std::string& a_relativePath, const std::filesystem::path& a_iniFolder, uint32_t& a_countOut, eastl::unique_ptr<Buffer>& a_bufferOut,
+	std::vector<GPUParticlesContact::Vec3>* a_contactOut, uint32_t a_contactAvailable, bool a_contactOnly)
 {
 	auto* device = globals::d3d::device;
-	if (!device)
+	if (!device && !a_contactOnly)
 		return false;
 
 	// The same candidates as the textures: the game's Data folder, the game root relative
@@ -1418,6 +1543,18 @@ bool GPUParticles::LoadPointCloudFile(const std::string& a_relativePath, const s
 		return false;
 	}
 
+	const auto buildMirror = [&]() -> bool {
+		if (!a_contactOut || points.size() > a_contactAvailable) return false;
+		try {
+			std::vector<GPUParticlesContact::Vec3> mirror;
+			mirror.reserve(points.size());
+			for (const auto& point : points) mirror.push_back(GPUParticlesContact::ToContact(point));
+			a_contactOut->swap(mirror);
+			return true;
+		} catch (const std::bad_alloc&) { return false; }
+	};
+	if (a_contactOnly) return points.size() == a_countOut && buildMirror();
+
 	D3D11_BUFFER_DESC desc{};
 	desc.Usage = D3D11_USAGE_IMMUTABLE;
 	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -1437,6 +1574,7 @@ bool GPUParticles::LoadPointCloudFile(const std::string& a_relativePath, const s
 	srvDesc.Buffer.NumElements = static_cast<UINT>(points.size());
 	buffer->CreateSRV(srvDesc);
 
+	if (a_contactOut) (void)buildMirror();
 	a_countOut = static_cast<uint32_t>(points.size());
 	a_bufferOut = std::move(buffer);
 
@@ -1522,31 +1660,128 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	const std::string blendMode = GetIniString(ini, "Emitter", "BlendMode", "Additive");
 	if (EqualsIgnoreCase(blendMode, "Additive")) {
 		parsed.blendMode = BlendMode::Additive;
-	} else if (EqualsIgnoreCase(blendMode, "Premultiplied") || EqualsIgnoreCase(blendMode, "Premult")) {
-		parsed.blendMode = BlendMode::Premultiplied;
-	} else if (EqualsIgnoreCase(blendMode, "Alpha")) {
-		// Straight alpha blends with the sprite's own alpha, so it needs the particles
-		// back to front - which the depth sort provides (docs/design/depth-sorting.md).
+	} else if (EqualsIgnoreCase(blendMode, "Alpha") || EqualsIgnoreCase(blendMode, "Premultiplied") || EqualsIgnoreCase(blendMode, "Premult")) {
 		parsed.blendMode = BlendMode::Alpha;
+	} else if (EqualsIgnoreCase(blendMode, "Opaque")) {
+		parsed.blendMode = BlendMode::Opaque;
 	} else {
 		WarnUnimplementedValue(parsed.name, "Emitter", "BlendMode", blendMode, "Additive");
 		parsed.blendMode = BlendMode::Additive;
 	}
 
 	const std::string renderMode = GetIniString(ini, "Emitter", "RenderMode", "Billboard");
-	parsed.volume = EqualsIgnoreCase(renderMode, "Volume");
+	parsed.renderMode = EqualsIgnoreCase(renderMode, "Mesh") ? RenderMode::Mesh : EqualsIgnoreCase(renderMode, "Ribbon") ? RenderMode::Ribbon : EqualsIgnoreCase(renderMode, "Volume") ? RenderMode::Volume : EqualsIgnoreCase(renderMode, "CrossBillboard") ? RenderMode::CrossBillboard : RenderMode::Billboard;
+	if (parsed.blendMode == BlendMode::Opaque && parsed.renderMode != RenderMode::Mesh) {
+		logger::warn("[GPU Particles] Emitter '{}': BlendMode=Opaque requires RenderMode=Mesh; definition rejected", parsed.fileName);
+		return false;
+	}
+	if (parsed.renderMode == RenderMode::Mesh) {
+		auto warning = [&](const char* section, const char* key, const std::string& message) {
+			logger::warn("[GPU Particles] Mesh '{}': [{}] {}: {}", parsed.fileName, section, key, message);
+		};
+		parsed.mesh = GPUParticlesMesh::Parse([&](const char* section, const char* key) { return ini.GetValue(section, key); }, warning);
+		if (!parsed.mesh.valid || !GPUParticlesMesh::Paths::SafeRelative(parsed.mesh.asset)) return false;
+		const auto surfaceMask = [&](const char* section) {
+			uint32_t mask = 0;
+			const char* keys[]{"Metallic","Roughness","Occlusion","NormalTexture","MetallicTexture","RoughnessTexture","OcclusionTexture","MetallicChannel","RoughnessChannel","OcclusionChannel"};
+			for (uint32_t bit = 0; bit < std::size(keys); ++bit) if (ini.GetValue(section, keys[bit])) mask |= 1u << bit;
+			return mask;
+		};
+		parsed.meshSurfaceAuthored[""] = surfaceMask("MeshMaterial");
+		const auto readMaterial = [&](const char* section, const GPUParticlesMesh::Surface& surface) -> GPUParticlesMesh::Asset::Result<GPUParticlesMesh::Asset::MaterialSource> {
+			const auto checkedMaterial = GPUParticlesMesh::Integration::ParseMaterial([&](const char* key) { return ini.GetValue(section, key); },
+				[&](const char* key) { warning(section, key, "invalid material input; default retained"); });
+			if(!checkedMaterial)return std::unexpected(checkedMaterial.error());
+			const auto& m = *checkedMaterial;
+			const std::string identity = std::string_view(section).starts_with("MeshMaterial:") ? std::string(section + 13) : std::string{};
+			parsed.meshMaterialInputs[identity] = m;
+			const char* keys[]{"BaseColor","Opacity","EmissionColor","EmissionStrength","BaseColorTexture","OpacityTexture","EmissionTexture"};
+			uint32_t mask = 0; for (uint32_t bit = 0; bit < std::size(keys); ++bit) if (ini.GetValue(section,keys[bit])) mask |= 1u << bit;
+			parsed.meshMaterialAuthored[identity] = mask;
+			GPUParticlesMesh::Asset::MaterialSource source;
+			source.baseColor = {m.baseColor[0], m.baseColor[1], m.baseColor[2], m.opacity};
+			for (size_t channel = 0; channel < 3; ++channel)
+				source.emission[channel] = (m.textures[3].empty() ? m.emissionColor[channel] : 1.0f) * (m.emissionStrengthSpecified ? m.emissionStrength : 1.0f);
+			source.baseColorTexture.path = m.textures[0]; source.opacityTexture.path = m.textures[1]; source.emissionTexture.path = m.textures[3];
+			source.metallic = surface.metallic; source.roughness = surface.roughness; source.ambientOcclusion = surface.occlusion; source.explicitMetallicRoughness = true;
+			source.normalTexture.path = surface.textures[0]; source.metallicTexture.path = surface.textures[1]; source.roughnessTexture.path = surface.textures[2]; source.ambientOcclusionTexture.path = surface.textures[3];
+			return source;
+		};
+		// A complete explicit fallback also authorizes unsupported native materials; mere PBR knobs do not.
+		const auto fallback = readMaterial("MeshMaterial", parsed.mesh.surface);
+		if(!fallback){warning("MeshMaterial","texture",fallback.error().message);return false;}
+		if (ini.GetValue("MeshMaterial", "BaseColor") || ini.GetValue("MeshMaterial", "BaseColorTexture"))
+			parsed.meshFallback = *fallback;
+		CSimpleIniA::TNamesDepend sections; ini.GetAllSections(sections);
+		for (const auto& section : sections) {
+			const std::string name = section.pItem;
+			if (!name.starts_with("MeshMaterial:") || name.size() == 13) continue;
+			if (parsed.meshSurfaces.size() >= settings.MeshMaterials) { warning(name.c_str(), "section", "material override count exceeds MeshMaterials; emitter rejected"); return false; }
+			const auto slot = name.substr(13);
+			const auto surface = GPUParticlesMesh::ParseSurface([&](const char* key) { return ini.GetValue(name.c_str(), key); },
+				[&](const char* key, const char* message) { warning(name.c_str(), key, message); }, parsed.mesh.surface);
+			parsed.meshSurfaces[slot] = surface;
+			parsed.meshSurfaceAuthored[slot] = surfaceMask(name.c_str());
+			const auto source = readMaterial(name.c_str(), surface);
+			if(!source){warning(name.c_str(),"texture",source.error().message);return false;}
+			if (ini.GetValue(name.c_str(), "BaseColor") || ini.GetValue(name.c_str(), "BaseColorTexture")) parsed.meshMaterials[slot] = *source;
+		}
+	}
+	if (parsed.renderMode == RenderMode::Ribbon) {
+		parsed.ribbon = GPUParticlesRibbon::Parse(
+			[&](const char* section, const char* key) { return ini.GetValue(section, key); },
+			[&](const char* section, const char* key, const std::string& effective) {
+				logger::warn("[GPU Particles] Ribbon '{}': [{}] {}='{}'; {} (this configuration generation)", parsed.fileName, section, key, ini.GetValue(section, key, ""), effective);
+			});
+	}
+	// Keep the existing Volume-only producer predicate unchanged; it is not a three-state dispatcher.
+	parsed.volume = parsed.renderMode == RenderMode::Volume;
+	// Missing means legacy behaviour, not a change in the global L4 setting.
+	parsed.castShadows = parsed.volume;
+	if (const char* cast = ini.GetValue("Shadow", "CastShadows")) {
+		parsed.castShadows = EqualsIgnoreCase(cast, "On");
+		if (!parsed.castShadows && !EqualsIgnoreCase(cast, "Off"))
+			logger::warn("[GPU Particles] Emitter '{}': [Shadow] CastShadows='{}' must be On or Off; casting disabled", parsed.fileName, cast);
+	}
+	if (parsed.renderMode == RenderMode::CrossBillboard) {
+		parsed.cross = GPUParticlesCross::Parse(
+			[&](const char* section, const char* key) { return ini.GetValue(section, key); },
+			[&](const char* section, const char* key, const std::string& effective) {
+				logger::warn("[GPU Particles] Emitter '{}': [{}] {}='{}' invalid/range order; effective '{}' (this configuration generation)", parsed.fileName, section, key, ini.GetValue(section, key, ""), effective);
+			});
+	} else if (parsed.renderMode != RenderMode::Mesh && (ini.GetSectionSize("CrossBillboard") >= 0 || ini.GetSectionSize("Orientation") >= 0 || ini.GetSectionSize("Rotation") >= 0)) {
+		logger::warn("[GPU Particles] Emitter '{}': CrossBillboard/Orientation/Rotation sections are not consumed by RenderMode='{}'", parsed.fileName, renderMode);
+	}
 	if (parsed.volume) {
 		// Reference-quality fullscreen integration scans only this emitter's quota.
 		// Opting in without an explicit quota must not scan 4096 default slots.
 		parsed.maxParticles = 1;
 		parsed.volumeAsset = GetIniString(ini, "Volume", "Asset", "");
+		const std::string volumeType = GetIniString(ini, "Volume", "Type", "Cloud");
+		if (EqualsIgnoreCase(volumeType, "Smoke"))
+			parsed.volumeShading.multiScatter = 0.04f;
+		else if (EqualsIgnoreCase(volumeType, "Dust"))
+			parsed.volumeShading.multiScatter = 0.08f;
+		else if (EqualsIgnoreCase(volumeType, "Mist"))
+			parsed.volumeShading.multiScatter = 0.15f;
+		else {
+			if (!EqualsIgnoreCase(volumeType, "Cloud"))
+				WarnUnimplementedValue(parsed.name, "Volume", "Type", volumeType, "Cloud");
+			parsed.volumeShading.multiScatter = 0.25f;
+		}
+		if (ini.GetValue("Volume", "MultiScatter", nullptr) != nullptr)
+			parsed.volumeShading.multiScatter = std::clamp(GetIniFloat(ini, "Volume", "MultiScatter", parsed.volumeShading.multiScatter), 0.0f, 1.0f);
+		parsed.volumeShading.shadowStrength = std::clamp(GetIniFloat(ini, "Volume", "ShadowStrength", parsed.volumeShading.shadowStrength), 0.0f, 4.0f);
+		parsed.volumeShading.scatteringG = std::clamp(GetIniFloat(ini, "Volume", "ScatteringG", parsed.volumeShading.scatteringG), -0.85f, 0.85f);
+		parsed.volumeShading.ambientOcclusion = std::clamp(GetIniFloat(ini, "Volume", "AmbientOcclusion", parsed.volumeShading.ambientOcclusion), 0.0f, 4.0f);
+		parsed.volumeShading.maxSteps = std::clamp(GetIniUInt(ini, "Volume", "MaxSteps", parsed.volumeShading.maxSteps), 8u, 96u);
 		try {
 			(void)GPUParticlesVolume::Renderer::AssetKey(parsed.volumeAsset);
 		} catch (const std::exception& error) {
 			logger::warn("[GPU Particles] Emitter '{}': {}; volume emitter disabled", parsed.name, error.what());
 			return false;
 		}
-	} else if (!EqualsIgnoreCase(renderMode, "Billboard")) {
+	} else if (parsed.renderMode == RenderMode::Billboard && !EqualsIgnoreCase(renderMode, "Billboard")) {
 		WarnUnimplementedValue(parsed.name, "Emitter", "RenderMode", renderMode, "Billboard");
 	}
 
@@ -1573,12 +1808,25 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	// section 10, step 3). The clamp to ParticleCapacity happens there, where every
 	// emitter is known, instead of per file.
 	parsed.maxParticles = GetIniUInt(ini, "Emitter", "MaxParticles", parsed.maxParticles);
+	const auto contact = GPUParticlesContact::Parse(ini.GetValue("Collision", "Mode"),
+		ini.GetValue("Collision", "Restitution"), ini.GetValue("Collision", "TangentialDamping"));
+	if (!contact) {
+		logger::warn("[GPUParticles Contact] '{}' rejected: invalid [Collision] value", parsed.fileName);
+		return false;
+	}
+	parsed.contact = *contact;
+	if (parsed.contact.mode != GPUParticlesContact::Mode::Off &&
+		(parsed.volume || parsed.renderMode == RenderMode::Ribbon || !GPUParticlesContact::NativeContactSupported())) {
+		logger::warn("[GPUParticles Contact] '{}' rejected: unsupported render mode or runtime", parsed.fileName);
+		return false;
+	}
 	parsed.spawnRate = GetIniFloat(ini, "Emission", "SpawnRate", parsed.spawnRate);
 	// Distance mode: particles per world unit travelled rather than per second, which
 	// holds the density steady for an emitter that rides something fast (a trail, a
 	// wheel track, a flight path). It stacks with SpawnRate instead of replacing it,
 	// and 0 leaves it off, so an INI written before this existed keeps its behaviour.
 	parsed.spawnRateDistance = std::max(GetIniFloat(ini, "Emission", "SpawnRateDistance", parsed.spawnRateDistance), 0.0f);
+	parsed.spawnRateArea = std::max(GetIniFloat(ini, "Emission", "SpawnRateArea", parsed.spawnRateArea), 0.0f);
 	// Ceiling on the rate modes for a single frame. A stalled frame (a load, a
 	// breakpoint) can make the accumulator arbitrarily large, so this is what stops it
 	// dumping a whole quota at once; bursts are discrete events and are not subject to
@@ -1633,6 +1881,20 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	parsed.shape.cloudPath = GetIniString(ini, "Shape", "Cloud", "");
 	if (parsed.shape.cloudPath.empty())
 		parsed.shape.cloudPath = GetIniString(ini, "Shape", "File", "");
+	const std::string meshSourceName = GetIniString(ini, "Shape", "Source", "File");
+	if (EqualsIgnoreCase(meshSourceName, "Scene")) {
+		parsed.shape.meshSource = MeshShapeSource::Scene;
+	} else {
+		if (!EqualsIgnoreCase(meshSourceName, "File"))
+			logger::warn("[GPU Particles] Emitter '{}': [Shape] Source = '{}' is unknown; using 'File'", parsed.name, meshSourceName);
+		parsed.shape.meshSource = MeshShapeSource::File;
+	}
+	parsed.shape.meshUseSurfaceNormal = GetIniInt(ini, "Shape", "UseSurfaceNormal", 0) != 0;
+	parsed.shape.meshNormalSmooth = std::clamp(GetIniFloat(ini, "Shape", "NormalSmooth", 1.0f), 0.0f, 1.0f);
+	parsed.shape.meshNormalSmoothRadius = std::clamp(GetIniFloat(ini, "Shape", "NormalSmoothRadius", 8.0f), 0.5f, 128.0f);
+	parsed.shape.meshMaxTriangles = std::clamp(
+		static_cast<uint32_t>(std::max(0, GetIniInt(ini, "Shape", "MaxTriangles", static_cast<int>(GPUParticlesMeshEmission::kMaxTriangles)))),
+		1u, GPUParticlesMeshEmission::kMaxTriangles);
 
 	// A cone can be authored by base radius or by half angle; the angle form derives the
 	// radius here so the GPU block only ever carries one convention.
@@ -1673,6 +1935,22 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 				parsed.name);
 		}
 		break;
+	case ShapeType::Mesh:
+		if ((parsed.shape.mode & kShapeModeVolume) != 0u) {
+			logger::warn("[GPU Particles] Emitter '{}': [Shape] Type = Mesh only supports Surface sampling (set Jitter > 0 for surface-normal thickness); using 'Surface'",
+				parsed.name);
+			parsed.shape.mode = (parsed.shape.mode & ~kShapeModeVolume) | kShapeModeSurface;
+		}
+		if (parsed.shape.meshSource == MeshShapeSource::File &&
+			(parsed.shape.cloudPath.empty() || !GPUParticlesMesh::Paths::SafeRelative(parsed.shape.cloudPath) ||
+				parsed.shape.cloudPath.size() < 4 ||
+				(!EqualsIgnoreCase(parsed.shape.cloudPath.substr(parsed.shape.cloudPath.size() - 4), ".nif") &&
+					!EqualsIgnoreCase(parsed.shape.cloudPath.substr(parsed.shape.cloudPath.size() - 4), ".obj")))) {
+			logger::warn("[GPU Particles] Emitter '{}': [Shape] Type = Mesh (Source = File) needs File = <safe Data-relative .nif or .obj>; using 'Sphere'",
+				parsed.name);
+			parsed.shape.type = ShapeType::Sphere;
+		}
+		break;
 	default:
 		break;
 	}
@@ -1705,6 +1983,41 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	// exactly as it did before the lighting existed. The value is clamped into 0..1,
 	// because it is a blend factor and a value outside that range has no meaning.
 	parsed.litAmount = std::clamp(GetIniFloat(ini, "Appearance", "Lit", parsed.litAmount), 0.0f, 1.0f);
+
+	// F3: per-particle clustered scene lighting (opt-in, default off).
+	if (const char* emitLightVal = ini.GetValue("Lighting", "EmitLight")) {
+		parsed.sceneLight.emitLight = EqualsIgnoreCase(emitLightVal, "true") || EqualsIgnoreCase(emitLightVal, "on") || EqualsIgnoreCase(emitLightVal, "1");
+	}
+	parsed.sceneLight.radius = GetIniFloat(ini, "Lighting", "LightRadius", parsed.sceneLight.radius);
+	parsed.sceneLight.radiusScale = std::max(GetIniFloat(ini, "Lighting", "LightRadiusScale", parsed.sceneLight.radiusScale), 0.01f);
+	parsed.sceneLight.intensity = std::max(GetIniFloat(ini, "Lighting", "LightIntensity", parsed.sceneLight.intensity), 0.0f);
+	if (const char* tintVal = ini.GetValue("Lighting", "LightColorTint")) {
+		float3 tint = parsed.sceneLight.colorTint;
+		if (ParseFloat3(tintVal, tint)) {
+			parsed.sceneLight.colorTint = float3((std::max)(tint.x, 0.0f), (std::max)(tint.y, 0.0f), (std::max)(tint.z, 0.0f));
+		}
+	}
+	parsed.sceneLight.maxCount = std::clamp(GetIniUInt(ini, "Lighting", "LightMaxCount", parsed.sceneLight.maxCount), 1u, 256u);
+	parsed.sceneLight.stride = GetIniUInt(ini, "Lighting", "LightStride", parsed.sceneLight.stride);
+	if (const char* attenVal = ini.GetValue("Lighting", "LightAttenuation")) {
+		if (EqualsIgnoreCase(attenVal, "InverseSquare")) {
+			parsed.sceneLight.useInverseSquare = true;
+		} else if (EqualsIgnoreCase(attenVal, "Regular")) {
+			parsed.sceneLight.useInverseSquare = false;
+		} else {
+			logger::warn("[GPU Particles] Emitter '{}': [Lighting] LightAttenuation='{}' must be Regular or InverseSquare; using Regular", parsed.fileName, attenVal);
+		}
+	}
+	if (const char* fadeVal = ini.GetValue("Lighting", "LightFadeInOut")) {
+		parsed.sceneLight.fadeInOut = EqualsIgnoreCase(fadeVal, "true") || EqualsIgnoreCase(fadeVal, "on") || EqualsIgnoreCase(fadeVal, "1");
+	}
+	parsed.sceneLight.maxDistance = std::max(GetIniFloat(ini, "Lighting", "LightMaxDistance", parsed.sceneLight.maxDistance), 0.0f);
+	if (const char* colorCurveVal = ini.GetValue("Lighting", "LightUseColorCurve")) {
+		parsed.sceneLight.useColorCurve = EqualsIgnoreCase(colorCurveVal, "true") || EqualsIgnoreCase(colorCurveVal, "on") || EqualsIgnoreCase(colorCurveVal, "1");
+	}
+	parsed.sceneLight.lightSize = std::clamp(GetIniFloat(ini, "Lighting", "LightSize", parsed.sceneLight.lightSize), 0.01f, 50.0f);
+	parsed.sceneLight.fadeZoneOverride = std::max(GetIniFloat(ini, "Lighting", "LightFadeZone", parsed.sceneLight.fadeZoneOverride), 0.0f);
+	parsed.sceneLight.sizeBiasOverride = std::max(GetIniFloat(ini, "Lighting", "LightSizeBias", parsed.sceneLight.sizeBiasOverride), 0.0f);
 
 	if (const char* value = ini.GetValue("Shape", "Position"))
 		ParseFloat3(value, parsed.position);
@@ -1744,6 +2057,17 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	parsed.burstCount = GetIniUInt(ini, "Burst", "Count", parsed.burstCount);
 	parsed.burstInterval = std::max(GetIniFloat(ini, "Burst", "Interval", parsed.burstInterval), 0.01f);
 	parsed.burstCycles = GetIniInt(ini, "Burst", "Cycles", parsed.burstCycles);
+	if (const auto trigger = GPUParticlesNativeInputs::ParseTriggerEvent(ini.GetValue("Burst", "TriggerEvent")))
+		parsed.triggerEvent = *trigger;
+	else
+		logger::warn("[GPU Particles] Emitter '{}': invalid [Burst] TriggerEvent, using None", parsed.name);
+	if (const auto* value = ini.GetValue("Velocity", "SourceVelocityScale")) {
+		double scale = 0.0;
+		if (GPUParticlesCross::Number(value, scale) && scale >= 0.0 && scale <= 4.0)
+			parsed.sourceVelocityScale = static_cast<float>(scale);
+		else
+			logger::warn("[GPU Particles] Emitter '{}': [Velocity] SourceVelocityScale must be in [0, 4]; using 0", parsed.name);
+	}
 
 	logger::info("[GPU Particles] Emitter '{}' ({} particles) loaded from '{}'", parsed.name, parsed.maxParticles, a_path.filename().string());
 
@@ -1804,31 +2128,27 @@ bool GPUParticles::GetSourceRefPosition(int a_source, float3& a_out)
 	}
 }
 
-RE::NiAVObject* GPUParticles::GetSourceRoot(int a_source)
+RE::NiAVObject* GPUParticles::GetSourceRoot(int a_source, RE::ObjectRefHandle* a_owner)
 {
-	// All four sources are read fresh every call rather than cached: the console selection and
-	// the crosshair target both change during play, and a cached pointer would keep the cloud
-	// attached to whatever happened to be selected the first time.
+	if (a_owner) *a_owner = {};
+	const auto getRoot = [a_owner](RE::TESObjectREFR* ref) -> RE::NiAVObject* {
+		auto* root = ref ? ref->Get3D() : nullptr;
+		if (root && a_owner && ref->IsHandleValid()) *a_owner = ref->GetHandle();
+		return root;
+	};
 	switch (static_cast<NodeSource>(a_source)) {
 	case NodeSource::Player:
-		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
-			return player->Get3D();
-		}
-		return nullptr;
+		return getRoot(RE::PlayerCharacter::GetSingleton());
 	case NodeSource::CrosshairTarget:
 		if (auto* pick = RE::CrosshairPickData::GetSingleton()) {
-			// The handle owns the reference while it is alive; Get3D() returns a node owned by
-			// the reference's loaded 3D, which is what the caller keeps alive from then on.
-			if (auto target = pick->GetActiveTarget().get()) {
-				return target->Get3D();
-			}
+			auto target = pick->GetActiveTarget().get();
+			return getRoot(target.get());
 		}
 		return nullptr;
-	case NodeSource::ConsoleSelected:
-		if (auto selected = RE::Console::GetSelectedRef()) {
-			return selected->Get3D();
-		}
-		return nullptr;
+	case NodeSource::ConsoleSelected: {
+		auto selected = RE::Console::GetSelectedRef();
+		return getRoot(selected.get());
+	}
 	case NodeSource::Camera:
 		return RE::Main::WorldRootCamera();
 	default:
@@ -1862,11 +2182,14 @@ RE::NiAVObject* GPUParticles::FollowNodePath(RE::NiAVObject* a_root, const std::
 
 void GPUParticles::ApplyAttachments()
 {
+	GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 	// Every emitter is cleared first, so an emitter can never keep a node it was attached
 	// to in an earlier frame - the only way an emitter that was not selected could follow
 	// a node is a leftover from a previous attachment.
 	for (auto& definition : emitters) {
 		definition.attachNode.reset();
+		definition.attachOwner = {};
+		definition.attachRootIdentity = nullptr;
 		definition.attachLabel.clear();
 		definition.attachRotateDirection = false;
 		definition.attachSource = static_cast<int>(NodeSource::ConsoleSelected);
@@ -1903,7 +2226,8 @@ void GPUParticles::ApplyAttachments()
 		// attachment is dangling instead of showing nothing at all.
 		definition.attachSource = spec.source;
 
-		auto* root = GetSourceRoot(spec.source);
+		RE::ObjectRefHandle owner;
+		auto* root = GetSourceRoot(spec.source, &owner);
 		auto* node = root ? FollowNodePath(root, spec.path) : nullptr;
 		if (!node) {
 			// Keep the label: it is the only place the failed target is still named.
@@ -1914,6 +2238,8 @@ void GPUParticles::ApplyAttachments()
 		}
 
 		definition.attachNode.reset(node);
+		definition.attachOwner = owner;
+		definition.attachRootIdentity = owner ? root : nullptr;
 		definition.attachLabel = spec.label;
 		definition.attachRotateDirection = spec.rotateDirection;
 		definition.attachAnchor = spec.anchor;
@@ -2199,7 +2525,7 @@ float3 GPUParticles::ResolveWorldOrigin(const EmitterDefinition& a_definition) c
  * built a backlog has that backlog dropped rather than queued, while the fraction
  * belonging to the current schedule survives.
  */
-uint32_t GPUParticles::ComputeSpawnCount(EmitterDefinition& a_definition, float a_deltaTime, float a_travelDistance, uint32_t a_totalSlots) const
+uint32_t GPUParticles::ComputeSpawnCount(EmitterDefinition& a_definition, float a_deltaTime, float a_travelDistance, uint32_t a_totalSlots, float a_surfaceArea) const
 {
 	if (a_totalSlots == 0)
 		return 0;
@@ -2210,6 +2536,8 @@ uint32_t GPUParticles::ComputeSpawnCount(EmitterDefinition& a_definition, float 
 	// accumulator, so each term is skipped rather than evaluated to zero.
 	if (a_deltaTime > 0.0f)
 		accumulator += std::max(a_definition.spawnRate, 0.0f) * a_deltaTime;
+	if (a_deltaTime > 0.0f && a_surfaceArea > 0.0f && a_definition.spawnRateArea > 0.0f)
+		accumulator += a_definition.spawnRateArea * a_surfaceArea * a_deltaTime;
 	if (a_travelDistance > 0.0f)
 		accumulator += std::max(a_definition.spawnRateDistance, 0.0f) * a_travelDistance;
 
@@ -2221,6 +2549,47 @@ uint32_t GPUParticles::ComputeSpawnCount(EmitterDefinition& a_definition, float 
 	const uint32_t capped = static_cast<uint32_t>(std::min(whole, static_cast<float>(a_definition.maxSpawnPerFrame)));
 	// The quota is the hard ceiling: more than the emitter owns cannot be spawned.
 	return std::min(capped, a_totalSlots);
+}
+
+float GPUParticles::ResolveEmissionSurfaceArea(const EmitterDefinition& a_definition, size_t a_emitterIndex) const
+{
+	constexpr float kPi = 3.14159265358979323846f;
+	switch (a_definition.shape.type) {
+	case ShapeType::Mesh:
+		if (a_definition.shape.meshSource == MeshShapeSource::Scene) {
+			std::shared_ptr<GPUParticlesMeshEmission::Surface> sceneSurface;
+			DirectX::XMFLOAT4X4 sceneTransform{};
+			bool sceneApplyTransform = false;
+			if (meshSceneCapture.ResolveForEmit(static_cast<uint32_t>(a_emitterIndex), sceneSurface, sceneTransform, sceneApplyTransform) &&
+				sceneSurface && sceneSurface->hasCachedArea) {
+				return sceneSurface->cachedTotalArea;
+			}
+			return 0.0f;
+		}
+		if (a_emitterIndex < meshEmissionSurfaces.size()) {
+			const auto& surf = meshEmissionSurfaces[a_emitterIndex];
+			if (surf && surf->hasCachedArea) {
+				const float sx = std::abs(a_definition.shape.scale.x);
+				const float sy = std::abs(a_definition.shape.scale.y);
+				const float sz = std::abs(a_definition.shape.scale.z);
+				const float areaScale = std::sqrt((sx * sy) * (sx * sy) + (sy * sz) * (sy * sz) + (sz * sx) * (sz * sx)) / 1.7320508f;
+				return surf->cachedTotalArea * areaScale;
+			}
+		}
+		return 0.0f;
+	case ShapeType::Sphere:
+		return 4.0f * kPi * a_definition.radius * a_definition.radius;
+	case ShapeType::Box:
+		return 8.0f * (a_definition.shape.halfExtents.x * a_definition.shape.halfExtents.y +
+			a_definition.shape.halfExtents.y * a_definition.shape.halfExtents.z +
+			a_definition.shape.halfExtents.z * a_definition.shape.halfExtents.x);
+	case ShapeType::Cylinder:
+		return 2.0f * kPi * a_definition.radius * (a_definition.shape.height + a_definition.radius);
+	case ShapeType::Cone:
+		return kPi * a_definition.radius * (a_definition.radius + std::sqrt(a_definition.radius * a_definition.radius + a_definition.shape.height * a_definition.shape.height));
+	default:
+		return 0.0f;
+	}
 }
 
 /**
@@ -2264,21 +2633,15 @@ uint32_t GPUParticles::UpdateBurst(EmitterDefinition& a_definition, float a_delt
 
 /**
  * @brief Slot count of the pool the loaded emitters occupy.
- * @details Step 3 of docs/particle-emission-pool.md section 10: the pool is the sum of
- * every emitter's requested MaxParticles, clamped to ParticleCapacity. The requests are
- * INI content and do not change with the capacity, so this value tracks ParticleCapacity
- * in both directions - which is what lets Draw() notice a shrink or a grow and rebuild
- * the pool. The FCFS quotas sum to the same number once LoadEmitters() has run, so
- * CreateParticleBuffer() can safely size the buffers from it. See section 12.5 for the
- * shrink crash this guards against.
+ * @details Size only the admitted partitions. A request rejected by the shared pool
+ * or Mesh resource budget owns no range. quotaCapacity separately detects a new setting.
  */
 uint32_t GPUParticles::ComputeTotalSlots() const
 {
 	uint32_t total = 0;
 	for (const auto& emitter : emitters)
-		total += emitter.maxParticles;
-
-	return std::min(total, GetParticleCapacity());
+		if (emitter.quota != 0) total = std::max(total, emitter.slotBase + emitter.quota);
+	return total;
 }
 
 
@@ -2436,21 +2799,10 @@ bool GPUParticles::EmitterOccluded(const EmitterDefinition& a_definition) const
 
 /**
  * @brief Rebuilds the render groups from the current emitters.
- * @details A group is one (blend mode, depth state) pair, because a draw binds
- * exactly one of each.
- *
- * The alpha and the premultiplied emitters that agree on both are merged into
- * ONE group, so they share a histogram, a set of per bin counters and one
- * sorted list: their particles interleave by depth instead of one emitter's
- * whole block being drawn over the other's.
- *
- * The sharing machinery is the group entry base (the first entry an emitter
- * owns inside its group's list), the group wide histogram and the group wide
- * per bin counters. The sort passes offset their array accesses with the
- * entry base, which is what lets one histogram serve several emitters.
- *
- * The additive emitters are not grouped: they are order independent, so they
- * keep their own per emitter draw and need neither a group nor a sort.
+ * @details Alpha, Premultiplied and Premult all resolve to the same blend state.
+ * There is one sorted group per effective depth state. All its emitters share
+ * a histogram and a sorted list, with groupEntryBase locating each input range.
+ * Additive, Opaque and Volume keep their separate draw paths.
  */
 void GPUParticles::BuildRenderGroups()
 {
@@ -2459,38 +2811,39 @@ void GPUParticles::BuildRenderGroups()
 	for (size_t index = 0; index < emitters.size(); ++index) {
 		auto& emitter = emitters[index];
 		emitter.groupEntryBase = 0;
-
-		if (emitter.volume || emitter.quota == 0 || emitter.blendMode == BlendMode::Additive)
+		if (emitter.blendMode != BlendMode::Alpha || emitter.volume)
+			continue;
+		const bool ribbon = emitter.renderMode == RenderMode::Ribbon;
+		if (ribbon && (!ribbonConsumer.ready || !settings.DepthSort || !sortBuildCS || !sortHistogramCS || !sortScanCS || !sortScatterCS || !renderPS || !premultipliedBlendState || emitter.ribbonDense >= ribbonRuntime.flows.size()))
+			continue;
+		const uint32_t entries = ribbon ? ribbonRuntime.flows[emitter.ribbonDense].data.ranges.y * emitter.ribbon.subdivisions : emitter.quota;
+		if (entries == 0 ||
+			(emitter.renderMode == RenderMode::Mesh && (!MeshReady(static_cast<uint32_t>(index)) || !meshRuntime->groupAdmission || !settings.DepthSort)) ||
+			(emitter.renderMode == RenderMode::CrossBillboard && !CrossReady()))
 			continue;
 
 		const bool occlude = EmitterOccluded(emitter);
+		const auto group = std::find_if(renderGroups.begin(), renderGroups.end(),
+			[occlude](const RenderGroup& candidate) { return candidate.occlude == occlude; });
+		RenderGroup& target = group != renderGroups.end() ? *group : renderGroups.emplace_back();
+		target.occlude = occlude;
 
-		// The group this emitter belongs to is the one that agrees with it on both
-		// the blend mode and the depth state. The search is over a handful of
-		// groups, so a linear scan is the cheapest thing that works.
-		RenderGroup* merged = nullptr;
-		for (auto& group : renderGroups) {
-			if (group.blendMode == emitter.blendMode && group.occlude == occlude) {
-				merged = &group;
-				break;
-			}
-		}
-
-		if (!merged) {
-			renderGroups.push_back(RenderGroup{});
-			merged = &renderGroups.back();
-			merged->blendMode = emitter.blendMode;
-			merged->occlude = occlude;
-		}
-
-		RenderGroup& target = *merged;
-
-		// The emitter's particles occupy the range [groupEntryBase, groupEntryBase +
-		// quota) of the group's list, which is what the sort passes offset their
-		// accesses with. With one emitter per group the base is always 0.
+		// Both particle slots and Ribbon segments reserve a contiguous input range.
 		emitter.groupEntryBase = target.totalEntries;
-		target.totalEntries += emitter.quota;
+		target.totalEntries += entries;
+		const uint32_t planes = emitter.renderMode == RenderMode::CrossBillboard ? emitter.cross.planeCount : 1u;
+		target.planeBudget = std::max(target.planeBudget, planes);
+		target.effectivePlanes += uint64_t(entries) * planes;
+		target.hasCross = target.hasCross || emitter.renderMode == RenderMode::CrossBillboard;
+		target.hasRibbon = target.hasRibbon || ribbon;
+		target.hasMesh = target.hasMesh || emitter.renderMode == RenderMode::Mesh;
+		target.meshTriangles += uint64_t(entries) * (emitter.renderMode == RenderMode::Mesh ? meshRuntime->drawRows[index].y : 2u * planes);
 		target.emitters.push_back(static_cast<uint32_t>(index));
+	}
+	for(auto& group:renderGroups)if(!group.hasMesh && group.hasRibbon && uint64_t(group.totalEntries)*group.planeBudget>16777216ull){
+		std::erase_if(group.emitters,[&](uint32_t index){return emitters[index].renderMode==RenderMode::Ribbon;});
+		group.totalEntries=0;group.effectivePlanes=0;group.hasRibbon=false;
+		for(auto index:group.emitters){auto& definition=emitters[index];definition.groupEntryBase=group.totalEntries;group.totalEntries+=definition.quota;group.effectivePlanes+=uint64_t(definition.quota)*(definition.renderMode==RenderMode::CrossBillboard?definition.cross.planeCount:1u);}
 	}
 }
 
@@ -2533,22 +2886,50 @@ void GPUParticles::BuildEmitterRenderData()
 	}
 }
 
+bool GPUParticles::QueryPhysicalFrame(uint32_t a_frame, FrameState& a_result) const
+{
+	if (QueryFrameState(a_frame, true, a_result)) return true;
+	// SourceHistory can publish geometry while the main pool is deliberately empty.
+	// It does not authorize a fake particle SRV or bypass the Early-only gate.
+	RibbonFrameState ribbon;
+	if (bufferCapacity != 0 || updatedSlotCount != 0 || !QueryRibbonFrameState(a_frame, ribbon)) return false;
+	a_result.frame = ribbon.frame;
+	a_result.generation = ribbon.mainGeneration;
+	a_result.phase = GPUParticlesFrame::Phase::Early;
+	a_result.advanced = frameLifecycle.Advanced();
+	return true;
+}
+
 void GPUParticles::PreparePhysicalInputs()
 {
 	physicalInputs = {};
 	FrameState state;
-	if (!globals::state || !QueryFrameState(globals::state->frameCount, true, state) ||
+	if (!globals::state || !QueryPhysicalFrame(globals::state->frameCount, state) || emitters.empty() ||
 		emitters.size() > std::numeric_limits<uint32_t>::max() / sizeof(EmitterRenderData)) return;
 	try {
 		std::vector<GPUParticlesVolume::Assets::Request> requests;
+		const bool wantsTransmittance = settings.DirectionalTransmittance || transmittanceMode != GPUParticlesTransmittance::Mode::Off;
+		bool wantsSurface = false;
 		for (uint32_t index = 0; index < emitters.size(); ++index) {
 			const auto& definition = emitters[index];
 			if (definition.volume && definition.quota > 0)
 				requests.push_back({ definition.volumeAsset, index, definition.slotBase, definition.quota, EmitterOccluded(definition) });
+			if (wantsTransmittance && !definition.volume &&
+				GPUParticlesShadows::Classify(definition.castShadows, definition.volume, definition.renderMode == RenderMode::Mesh,
+					definition.blendMode == BlendMode::Opaque) == GPUParticlesShadows::Route::Transmittance &&
+				(definition.quota || definition.renderMode == RenderMode::Ribbon) &&
+				(definition.material.opticalDepth > 0 || definition.materialTextureIndices[2] != kNoTexture))
+				wantsSurface = true;
 		}
-		if (requests.empty()) return;
-		auto assets = volumeRenderer.assets.Prepare(globals::d3d::device, globals::d3d::context, requests);
-		if (!assets.density || !assets.metadata || !assets.count) return;
+		GPUParticlesVolume::Assets::Snapshot assets;
+		if (!requests.empty()) {
+			try {
+				assets = volumeRenderer.assets.Prepare(globals::d3d::device, globals::d3d::context, requests);
+			} catch (...) {
+				// Surface casts do not require a density atlas or a successful Volume metadata upload.
+			}
+		}
+		if ((!assets.density || !assets.metadata || !assets.count) && !wantsSurface) return;
 		BuildEmitterRenderData();
 		const auto count = static_cast<uint32_t>(emitterRenderDataScratch.size());
 		if (!physicalMaterialBuffer || physicalMaterialCapacity != count) {
@@ -2581,9 +2962,9 @@ bool GPUParticles::QueryPhysicalInputs(uint32_t a_frame, PhysicalInputs& a_resul
 {
 	a_result = {};
 	FrameState state;
-	if (!QueryFrameState(a_frame, true, state) || physicalInputs.frame != a_frame ||
+	if (!QueryPhysicalFrame(a_frame, state) || physicalInputs.frame != a_frame ||
 		physicalInputs.particleGeneration != state.generation || !physicalInputs.materials ||
-		!volumeRenderer.assets.IsCurrent(physicalInputs.assets)) return false;
+		(physicalInputs.assets.count && !volumeRenderer.assets.IsCurrent(physicalInputs.assets))) return false;
 	a_result = physicalInputs;
 	return true;
 }
@@ -2782,220 +3163,74 @@ bool GPUParticles::ResolveCameraMatrices(PerFrameData& a_frame, float3& a_camera
 
 bool GPUParticles::NeedsPointShadows() const
 {
-	return loaded && settings.Enabled && std::any_of(emitters.begin(), emitters.end(), [](const auto& emitter) { return emitter.litAmount > 0; });
+	return NeedsLegacyPointShadows() || NeedsMeshPointShadows();
 }
 
 void GPUParticles::DrawSettings()
 {
-	DrawTransmittanceSettings();
 	// The particle counts at the bottom are read back from the GPU, which costs a stall,
-	// so the readback is only requested while this panel is on screen; Draw() consumes the
-	// flag on the next frame. DrawSettings runs while the menu renders, which is after Draw
-	// for the same frame, hence the one frame delay.
+	// so the readback is only requested while this panel is on screen.
 	countReadbackRequested = true;
-	// The panel's own visibility signal, and the gate behind every expensive diagnostic:
-	// this function runs only while these settings are on screen, so the flag it sets is
-	// the panel saying "I am being drawn" (docs/issues/performance.md).
-	diagnosticsPanelVisible = true;
-	// Present increments State::frameCount before drawing this panel. Show the last
-	// publication fact, not current-frame consumer readiness; QueryFrameState stays strict.
-	const uint32_t lastUpdateFrame = frameLifecycle.Frame();
-	const uint32_t updateAge = globals::state ? globals::state->frameCount - lastUpdateFrame : 0;
-	const bool lastUpdateValid = frameLifecycle.IsReady(lastUpdateFrame, false);
-	const char* updateSource = frameLifecycle.Source() == GPUParticlesFrame::Phase::Early ?
-	                              T(TKEY("frame_update_early"), "Early") : T(TKEY("frame_update_late"), "Late fallback");
-	const char* updateResult = !lastUpdateValid ? T(TKEY("frame_update_invalidated"), "Invalidated / unavailable") :
-	                          frameLifecycle.Advanced() ? T(TKEY("frame_update_advanced"), "Advanced") : T(TKEY("frame_update_frozen"), "Frozen");
-	ImGui::Text(T(TKEY("frame_update_status"), "Last CPU update: frame=%u; age=%u; generation=%llu (current=%llu); source=%s; %s"),
-		lastUpdateFrame, updateAge, static_cast<unsigned long long>(frameLifecycle.PublishedGeneration()),
-		static_cast<unsigned long long>(frameLifecycle.Generation()), updateSource, updateResult);
-	ImGui::TextWrapped(T(TKEY("frame_update_boundary"), "Last CPU submission of particle pool/timing only; not current consumer readiness, GPU completion or material/atlas readiness."));
 
 	if (shaderCompilationAttempted && (!renderVS || !renderPS || !simulateCS || !emitCS)) {
 		ImGui::TextWrapped(T(TKEY("shader_compilation_failed"), "Particle shader compilation failed. Per-frame retries are suspended; clear the shader cache after correcting the shader files."));
 	}
-	if (ImGui::TreeNode(T(TKEY("lighting_consumption"), "Last consumed lighting inputs"))) {
-		const auto show = [](const char* name, const ParticleLighting::TermState& term) {
-			ImGui::Text(T(TKEY("lighting_term_state"), "%s: available=%u; frame=%u; epoch=%llu; reason=%s"),
-				name, static_cast<unsigned>(term.available), term.frame, static_cast<unsigned long long>(term.epoch), term.reason);
-		};
-		show(T(TKEY("lighting_core"), "Shared context"), lastLightingFrame.core);
-		show(T(TKEY("lighting_ambient"), "SH ambient"), lastLightingFrame.ambient);
-		show(T(TKEY("lighting_ibl"), "Diffuse IBL"), lastLightingFrame.ibl);
-		show(T(TKEY("lighting_sky"), "Sky visibility"), lastLightingFrame.skyVisibility);
-		show(T(TKEY("lighting_directional"), "Directional light"), lastLightingFrame.directional);
-		show(T(TKEY("lighting_directional_shadow"), "Directional shadow"), lastLightingFrame.directionalShadow);
-		show(T(TKEY("lighting_point"), "Point lighting"), lastLightingFrame.point);
-		show(T(TKEY("lighting_local_shadow"), "Local shadows"), lastLightingFrame.localShadow);
-		ImGui::TreePop();
-	}
 
-	const auto& pointSnapshot = globals::features::lightLimitFix.particleSnapshot;
-	ImGui::Text(T(TKEY("point_lighting_statistics"), "Point lights: %u; shadow records: %u; room boxes: %u; unsupported rooms: %u"),
-		pointSnapshot.publication.count, pointLighting.shadowCount,
-		static_cast<uint32_t>(pointSnapshot.rooms.size()), pointSnapshot.unsupportedRooms);
-
-	auto& writeTrace = ParticleShadowDiagnostics::writeTrace;
-	ImGui::BeginDisabled(writeTrace.status == ParticleShadowDiagnostics::WriteStatus::Armed || writeTrace.status == ParticleShadowDiagnostics::WriteStatus::Collecting);
-	if (ImGui::Button(T(TKEY("point_shadow_write_capture"), "Capture next local-shadow write frame"))) writeTrace.Arm();
-	ImGui::EndDisabled();
-	ImGui::Text(T(TKEY("point_shadow_write_summary"), "Write trace: status=%u (0 idle / 1 armed / 2 collecting / 3 complete); frame=%u; events=%u/64; truncated=%u"),
-		static_cast<unsigned>(writeTrace.status), writeTrace.frame, writeTrace.count, static_cast<unsigned>(writeTrace.truncated));
-	ImGui::TextWrapped(T(TKEY("point_shadow_write_help"), "One full main-shadow frame, CPU metadata only. Automatically completes at the next main-shadow entry. Expand for all bounded events; no events means no scoped local draws were observed. Addresses identify objects only within this capture."));
-	if (ImGui::TreeNode(T(TKEY("point_shadow_write_events"), "Local-shadow write events"))) {
-		static constexpr const char* kindNames[] = { "RenderEntry", "Draw", "RenderExit", "EarlyPrepass", "Consume" };
-		for (uint32_t index = 0; index < writeTrace.count; ++index) {
-			const auto& event = writeTrace.events[index];
-			ImGui::Separator();
-			ImGui::Text(T(TKEY("point_shadow_write_event"), "[%u] %s light=%p draws=%u descriptors=%u flags=%u maps=%u"),
-				index, kindNames[static_cast<unsigned>(event.kind)], reinterpret_cast<void*>(event.light.identity), event.draws,
-				event.light.descriptorCount, event.light.lightTypeFlags, event.light.shadowMapCount);
-			for (uint32_t part = 0; part < 2 && part < event.light.descriptorCount; ++part) {
-				const auto& descriptor = event.light.descriptors[part];
-				ImGui::Text(T(TKEY("point_shadow_descriptor"), "Descriptor[%u]: target=%u index=%u enabled=%u port=(%d,%d,%d,%d)"),
-					part, descriptor.target, descriptor.slice, descriptor.enabled, descriptor.port[0], descriptor.port[1], descriptor.port[2], descriptor.port[3]);
-			}
-			if (event.kind != ParticleShadowDiagnostics::WriteKind::Draw) continue;
-			const auto& depth = event.depth; const auto& texture = event.texture;
-			ImGui::Text(T(TKEY("point_shadow_write_depth"), "DSV=%p resource=%p dimension=%u format=%u array=%u first=%u count=%u mip=%u"),
-				reinterpret_cast<void*>(event.depthView), reinterpret_cast<void*>(event.resource), depth.dimension, depth.format,
-				static_cast<unsigned>(depth.arrayView), depth.firstSlice, depth.sliceCount, depth.mip);
-			ImGui::Text(T(TKEY("point_shadow_write_texture"), "Texture2D=%u size=%ux%u slices=%u format=%u mips=%u samples=%u; viewports=%u"),
-				static_cast<unsigned>(texture.texturePresent), texture.width, texture.height, texture.textureSlices,
-				texture.textureFormat, texture.textureMipLevels, texture.sampleCount, event.viewportCount);
-			for (uint32_t port = 0; port < event.viewportCount && port < event.viewports.size(); ++port) {
-				const auto& viewport = event.viewports[port];
-				ImGui::Text(T(TKEY("point_shadow_write_viewport"), "Viewport[%u]: xy=(%g,%g) size=(%g,%g) depth=(%g,%g)"),
-					port, viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height, viewport.MinDepth, viewport.MaxDepth);
-			}
-		}
-		ImGui::TreePop();
-	}
-
-	ImGui::Text(T(TKEY("point_shadow_private_snapshot"), "Private shadow snapshot: epoch=%llu; frozen records=%u; storage=%.1f MiB"),
-		static_cast<unsigned long long>(ParticleShadowRuntime::Epoch()), ParticleShadowRuntime::FrozenCount(),
-		static_cast<double>(ParticleShadowRuntime::SnapshotBytes()) / (1024.0 * 1024.0));
-	ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_help"), "If frozen records stay at zero, expand Snapshot pipeline diagnostics below. No capture button is required. Compare each attempt's own frame and epoch; legacy descriptor captures do not prove a private snapshot was published."));
-	const auto snapshotDiagnostic = ParticleShadowRuntime::GetDiagnostics();
-	const auto& completedProduction = snapshotDiagnostic.production;
-	const auto& completedConsume = snapshotDiagnostic.consume;
-	ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_summary"), "Snapshot pipeline: begin=%s; freeze=%s; consume=%s; hooks=0x%04X/0x1FFF"),
-		snapshotDiagnostic.begin.reason, completedProduction.reason, completedConsume.reason, snapshotDiagnostic.hookMask);
-	if (ImGui::TreeNode(T(TKEY("point_shadow_pipeline_details"), "Snapshot pipeline diagnostics"))) {
-		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_frames"), "Latest Begin: frame=%u epoch=%llu result=%s; completed production: frame=%u epoch=%llu begin=%s freeze=%s"),
-			snapshotDiagnostic.begin.frame, static_cast<unsigned long long>(snapshotDiagnostic.begin.epoch), snapshotDiagnostic.begin.reason,
-			completedProduction.frame, static_cast<unsigned long long>(completedProduction.epoch), completedProduction.beginReason, completedProduction.reason);
-		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_invalidation"), "First production invalidation=%s; foreign observations=%u; nested producers=%u"),
-			completedProduction.invalidation, completedProduction.foreign, completedProduction.nesting);
-		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_observations"), "Candidates=%u; observed draws=%u; target draws=%u; depth clears=%u; target clears=%u; source writes=%u; unknown command lists=%u"),
-			completedProduction.candidates, completedProduction.draws, completedProduction.targetDraws,
-			completedProduction.clears, completedProduction.targetClears, completedProduction.writes, completedProduction.unknownCommands);
-		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_proofs"), "Missing proofs=%u; invalid proofs=%u; final frozen records=%u; atlas result=%s HRESULT=0x%08X"),
-			completedProduction.proofMissing, completedProduction.proofInvalid, completedProduction.frozen,
-			completedProduction.atlasReason, static_cast<unsigned>(completedProduction.atlasResult));
-		const auto& texture = completedProduction.texture;
-		const auto& view = completedProduction.view;
-		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_texture"), "Source texture: size=%ux%u slices=%u format=%u mips=%u samples=%u quality=%u usage=%u bind=0x%X cpu=0x%X misc=0x%X"),
-			texture.Width, texture.Height, texture.ArraySize, static_cast<unsigned>(texture.Format), texture.MipLevels,
-			texture.SampleDesc.Count, texture.SampleDesc.Quality, static_cast<unsigned>(texture.Usage),
-			texture.BindFlags, texture.CPUAccessFlags, texture.MiscFlags);
-		ImGui::Text(T(TKEY("point_shadow_pipeline_view"), "Source SRV: dimension=%u format=%u"),
-			static_cast<unsigned>(view.ViewDimension), static_cast<unsigned>(view.Format));
-		if (view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY) {
-			ImGui::Text(T(TKEY("point_shadow_pipeline_view_range"), "Source SRV array: first=%u count=%u mip=%u mip levels=%u"),
-				view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize, view.Texture2DArray.MostDetailedMip, view.Texture2DArray.MipLevels);
-		}
-		const auto& makeShadow = completedProduction.makeShadow;
-		for (size_t index = 1; index < makeShadow.reasons.size(); ++index) {
-			if (makeShadow.reasons[index]) {
-				ImGui::Text(T(TKEY("point_shadow_pipeline_make_reason"), "Frozen MakeShadow %s: rejected=%u"),
-					ParticleShadowDiagnostics::Name(static_cast<ParticleShadowDiagnostics::Reason>(index)), makeShadow.reasons[index]);
-			}
-		}
-		if (makeShadow.first.present) {
-			const auto& sample = makeShadow.first;
-			ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_make_first"), "First frozen rejection: reason=%s light=%p descriptors=%u maps=%u failed part=%u radius=%g bias=%g"),
-				ParticleShadowDiagnostics::Name(sample.reason), reinterpret_cast<void*>(sample.identity),
-				sample.descriptorCount, sample.shadowMapCount, sample.failedPart, sample.radius, sample.bias);
-			for (uint32_t part = 0; part < sample.descriptorCount && part < sample.descriptors.size(); ++part) {
-				const auto& descriptor = sample.descriptors[part];
-				ImGui::Text(T(TKEY("point_shadow_descriptor"), "Descriptor[%u]: target=%u index=%u enabled=%u port=(%d,%d,%d,%d)"),
-					part, descriptor.target, descriptor.slice, descriptor.enabled, descriptor.port[0], descriptor.port[1], descriptor.port[2], descriptor.port[3]);
-			}
-		}
-		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_consume"), "Completed consume: frame=%u epoch=%llu publication epoch=%llu result=%s candidates=%u accepted=%u"),
-			completedConsume.frame, static_cast<unsigned long long>(completedConsume.epoch),
-			static_cast<unsigned long long>(completedConsume.publicationEpoch), completedConsume.reason, completedConsume.candidates, completedConsume.accepted);
-		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_hook_bits"), "Hook bits 0..12: DrawIndexed, Draw, IndexedInstanced, Instanced, Auto, indirect39, indirect40, CopyRegion, Copy, Update, Clear, Resolve, Execute. All installed = 0x1FFF. Zero source fields may mean that phase exited before metadata was read. A validation rejection may have HRESULT=0; captured means a validated GPU copy was queued, not CPU-confirmed GPU completion."));
-		ImGui::TreePop();
-	}
-	const auto& shadowDiagnostic = globals::features::lightLimitFix.particleShadowDiagnostics;
-	const auto& shadowCapture = shadowDiagnostic.capture;
-	const auto& shadowConsume = shadowDiagnostic.consume;
-	const char* runtime = REL::Module::IsVR() ? "VR" : (REL::Module::IsAE() ? "AE" : "SE");
-	ImGui::Text(T(TKEY("point_shadow_summary"), "Local shadow diagnostics (%s): capture frame=%u called=%u; consume frame=%u called=%u; current=%u"),
-		runtime, shadowCapture.frame, static_cast<unsigned>(shadowCapture.called), shadowConsume.frame,
-		static_cast<unsigned>(shadowConsume.called), globals::state->frameCount);
-	ImGui::Text(T(TKEY("point_shadow_counts"), "Active shadow entries=%u; legacy descriptor captures=%u; duplicate-invalidated=%u; consumer shadow lights=%u; accepted frozen=%u"),
-		shadowCapture.candidates, shadowCapture.captured, shadowCapture.duplicateInvalidations, shadowConsume.candidates, shadowConsume.accepted);
-	if (ImGui::TreeNode(T(TKEY("point_shadow_details"), "Local shadow diagnostic details"))) {
-		ImGui::Text(T(TKEY("point_shadow_calls"), "Calls (total capture/consume)=%llu/%llu; latest-frame capture/consume calls=%u/%u"),
-			static_cast<unsigned long long>(shadowDiagnostic.earlyCalls), static_cast<unsigned long long>(shadowDiagnostic.consumeCalls),
-			shadowCapture.callsInFrame, shadowConsume.callsInFrame);
-		for (size_t index = 1; index < shadowCapture.reasons.size(); ++index) {
-			if (shadowCapture.reasons[index] || shadowConsume.reasons[index])
-				ImGui::Text(T(TKEY("point_shadow_reason"), "%s: capture=%u consume=%u"),
-					ParticleShadowDiagnostics::Name(static_cast<ParticleShadowDiagnostics::Reason>(index)), shadowCapture.reasons[index], shadowConsume.reasons[index]);
-		}
-		auto drawSample = [&](const ParticleShadowDiagnostics::Sample& sample) {
-			if (!sample.present) return;
-			const auto& view = sample.view;
-			ImGui::Text(T(TKEY("point_shadow_view"), "View: present=%u dimension=%u format=%u mip=%u levels=%u; array=%u first=%u count=%u"),
-				static_cast<unsigned>(view.present), view.dimension, view.format, view.mip, view.viewMipLevels,
-				static_cast<unsigned>(view.arrayView), view.firstSlice, view.sliceCount);
-			if (!view.arrayView)
-				ImGui::TextUnformatted(T(TKEY("point_shadow_nonarray"), "Array fields unavailable: SRV is not Texture2DArray."));
-			ImGui::Text(T(TKEY("point_shadow_texture"), "Texture: resource=%u Texture2D=%u width=%u height=%u arraySize=%u format=%u mips=%u samples=%u"),
-				static_cast<unsigned>(view.resourcePresent), static_cast<unsigned>(view.texturePresent), view.width, view.height,
-				view.textureSlices, view.textureFormat, view.textureMipLevels, view.sampleCount);
-			if (!sample.lightPresent) {
-				ImGui::TextUnformatted(T(TKEY("point_shadow_no_light"), "No light descriptor in this failure sample."));
-				return;
-			}
-			ImGui::Text(T(TKEY("point_shadow_light"), "Light=%p; flags D/P/F=%u/%u/%u; mapCount=%u; descriptors=%u; failedPart=%u; radius=%g; bias=%g"),
-				reinterpret_cast<void*>(sample.identity), sample.lightTypeFlags & 1u, (sample.lightTypeFlags >> 1) & 1u, (sample.lightTypeFlags >> 2) & 1u,
-				sample.shadowMapCount, sample.descriptorCount, sample.failedPart, sample.radius, sample.bias);
-			for (size_t index = 0; index < sample.descriptors.size() && index < sample.descriptorCount; ++index) {
-				const auto& descriptor = sample.descriptors[index];
-				ImGui::Text(T(TKEY("point_shadow_descriptor"), "Descriptor[%u]: target=%u index=%u enabled=%u port=(%d,%d,%d,%d)"),
-					static_cast<unsigned>(index), descriptor.target, descriptor.slice, descriptor.enabled,
-					descriptor.port[0], descriptor.port[1], descriptor.port[2], descriptor.port[3]);
-			}
-		};
-		const char* noFailure = T(TKEY("point_shadow_no_failure"), "none (this invocation)");
-		ImGui::Text(T(TKEY("point_shadow_capture_sample"), "Capture first failure: %s"), shadowCapture.first.present ? ParticleShadowDiagnostics::Name(shadowCapture.first.reason) : noFailure);
-		drawSample(shadowCapture.first);
-		ImGui::Text(T(TKEY("point_shadow_consume_sample"), "Consume first failure: %s"), shadowConsume.first.present ? ParticleShadowDiagnostics::Name(shadowConsume.first.reason) : noFailure);
-		drawSample(shadowConsume.first);
-		ImGui::TreePop();
-	}
-
-	ImGui::Checkbox("Enabled", &settings.Enabled);
+	if (ImGui::Checkbox("Enabled", &settings.Enabled))
+		GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Simulate and draw the loaded emitters.");
-
-	// Frustum culling is disabled again (docs/design/culling-indirect.md section 20.16):
-	// the engine / CS already culls off screen particles, so the toggle is kept, commented,
-	// and the culled path can be restored as a block.
-//	ImGui::Checkbox("Frustum Culling", &settings.FrustumCulling);
-//	if (ImGui::IsItemHovered())
-//		ImGui::SetTooltip("Drop dead and off screen particles before the draw, so only the survivors reach the vertex shader. Turn it off to compare against the previous full range draw.");
 
 	ImGui::SliderFloat("Scale", &settings.Scale, 0.1f, 4.0f, "%.2f");
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Global size multiplier applied on top of each emitter's own size curve.");
 
-	ImGui::SeparatorText(T(TKEY("section_colour"), "Colour"));
+	if (capacityEditValue < 0)
+		capacityEditValue = static_cast<int>(GetParticleCapacity());
+	ImGui::SliderInt("Particle Capacity", &capacityEditValue, static_cast<int>(kMinParticleCapacity), static_cast<int>(kMaxParticleCapacity), "%d slots");
+	if (ImGui::IsItemDeactivatedAfterEdit()) {
+		settings.ParticleCapacity = static_cast<uint32_t>(capacityEditValue);
+		capacityEditValue = -1;
+	}
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Slot count of the particle buffer, which caps how many particles an emitter can keep alive. The buffers are rebuilt as soon as the edit settles, so no restart is needed. Ctrl+click the slider to type an exact value, or edit ParticleCapacity in the Community Shaders settings file.");
+
+	ImGui::SeparatorText(T(TKEY("section_lighting"), "Lighting & Shadows"));
+
+	DrawTransmittanceSettings();
+	ImGui::Checkbox(T(TKEY("enable_scene_lighting"), "Particle Scene Lighting"), &settings.EnableParticleSceneLighting);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_scene_lighting_tooltip"), "Injects GPU-simulated particle lights from emitters with [Lighting] EmitLight=true into Light Limit Fix."));
+	}
+	int maxSceneLights = static_cast<int>(settings.MaxParticleSceneLights);
+	if (ImGui::SliderInt(T(TKEY("max_scene_lights"), "Max Particle Scene Lights"), &maxSceneLights, 0, 256)) {
+		settings.MaxParticleSceneLights = static_cast<uint32_t>(std::clamp(maxSceneLights, 0, 256));
+	}
+	{
+		uint32_t sceneLightEmitterCount = 0;
+		for (const auto& emitter : emitters) {
+			if (emitter.sceneLight.emitLight && emitter.quota > 0)
+				++sceneLightEmitterCount;
+		}
+		const bool llfLoaded = globals::features::lightLimitFix.loaded;
+		ImGui::Text(T(TKEY("scene_lighting_status"), "Particle scene lighting: emitters=%u; cap=%u; LightLimitFix=%s"),
+			sceneLightEmitterCount, settings.MaxParticleSceneLights, llfLoaded ? "Ready" : "Not loaded");
+	}
+	ImGui::Checkbox(T(TKEY("screen_space_bounce"), "Screen-Space Bounce"), &settings.EnableScreenSpaceBounce);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("screen_space_bounce_tooltip"), "Samples Screen Space GI diffuse bounce at particle/volume centers across Billboard, Ribbon, Transparent Mesh, and Froxel Volume (requires SSGI)."));
+	}
+	if (ImGui::Checkbox(T(TKEY("transparent_motion_vectors"), "Transparent Motion Vectors"), &settings.TransparentMotionVectors)) {
+		renderPS = nullptr;
+		renderPSProbe = nullptr;
+		shaderCompilationAttempted = false;
+		volumeRenderer.ClearShaders();
+		ribbonConsumer.pixel[0] = nullptr;
+		ribbonConsumer.attempted = false;
+	}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("transparent_motion_vectors_tooltip"), "Writes coverage-weighted screen-space motion vectors for transparent particles into native kMOTION_VECTOR (skipped in VR or when diagnostics are active)."));
+	}
 
 	ImGui::Checkbox(T(TKEY("use_texture_color"), "Use Texture Colour"), &settings.UseTextureColor);
 	if (ImGui::IsItemHovered())
@@ -3005,13 +3240,6 @@ void GPUParticles::DrawSettings()
 			"On: the sprite's own RGB is the only colour in the material - the emitter's colour is dropped and the sprite is drawn in the colour the DDS carries.\n\n"
 			"Either way the sprite's alpha is the coverage and the emitter's alpha still applies: it is the lifetime and the fade, not the colour. An emitter without a sprite (no Texture in its INI) always uses the emitter's colour, because the procedural fallback has no colour of its own."));
 
-	ImGui::SeparatorText(T(TKEY("section_lighting"), "Lighting"));
-
-	// Which of the scene's lighting terms are actually there. The terms come from the
-	// features that produce them, and a feature that is not loaded leaves its term
-	// out - so an emitter that does not react to the light is otherwise
-	// indistinguishable from one that is not lit at all. The panel says which ones
-	// are available.
 	{
 		const char* skyVisibilityState = lastLightingFrame.skyVisibility.available
 			? T(TKEY("lighting_available"), "available")
@@ -3027,62 +3255,38 @@ void GPUParticles::DrawSettings()
 		if (ImGui::IsItemHovered())
 			ImGui::SetTooltip(T(TKEY("lighting_state_tooltip"),
 				"The scene's real lighting, which the particles receive when their emitter asks for it.\n\n"
-				"Every emitter decides for itself how much of it it takes: the [Appearance] Lit key of the emitter's INI, from 0 (the default - the sprite is self lit, exactly as it was before this existed) to 1 (the scene's lighting is the only thing that decides the colour).\n\n"
+				"Every emitter decides for itself how much of it it takes: the [Appearance] Lit key of the emitter's INI, from 0 (the default - the sprite is self lit) to 1 (the scene's lighting is the only thing that decides the colour).\n\n"
 				"The terms are the ones Community Shaders gives its own opaque surfaces: the ambient light of the sky, reduced by the sky's visibility at the particle's own position (the Skylighting feature), the directional light and its shadow. A term whose feature is not loaded is left out, and the rest of the lighting is unaffected.\n\n"
-				"An emitter can also give out light of its own: the [Appearance] Emissive key, from 0 (the default - the particle does not glow) to 1 (as bright as its own colour) and beyond, which is an HDR glow for embers and fire. It is added to what the scene lights, so it is independent of Lit.\n\n"
-				"The lighting only changes the colour: the alpha, the fades, the fog and the blend are exactly the same whether the emitter is lit or not."));
+				"An emitter can also give out light of its own: the [Appearance] Emissive key, from 0 (the default - the particle does not glow) to 1 (as bright as its own colour) and beyond, which is an HDR glow for embers and fire. It is added to what the scene lights, so it is independent of Lit."));
 	}
 
-	ImGui::SeparatorText("Depth");
+	ImGui::SeparatorText(T(TKEY("section_depth_sorting"), "Depth & Sorting"));
 
 	ImGui::Checkbox("Depth Occlusion", &settings.DepthOcclusion);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Let scene geometry hide particles. The draw tests every pixel against the main depth buffer, so a wall, an actor or the ground in front of a particle hides exactly the pixels it covers. Emitters can override this one by one with [Emitter] DepthTest = On / Off, and the per emitter rows below show what each of them ends up with.");
-
-	// Both entries below are probes (docs/particle-emission-pool.md section 16.4), not settings
-	// anybody should have to understand: one of each pair is the derived value, and the
-	// comparison exists so a single game session can settle it by observation instead of a
-	// rebuild. They are stored as ints, so clamp on the way out - the settings file is editable.
-	ImGui::Combo("Depth Function", &settings.DepthFuncMode, "Less Equal (derived)\0Greater Equal (probe)\0");
-	settings.DepthFuncMode = std::clamp(settings.DepthFuncMode, 0, 1);
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("TEMPORARY probe: the comparison the occlusion depth state uses. Less Equal is the derived value, because the main depth buffer is a non reversed Z buffer where nearer geometry stores the smaller depth. If turning occlusion on makes whole emitters disappear instead of hiding them behind walls, switch to Greater Equal - and if that is the one that works, the other is the value written into the code and this box is deleted.");
-
-	ImGui::Combo("Soft Particle UV", &settings.SoftParticleUVPath, "positionCS (derived)\0viewToUV (probe)\0");
-	settings.SoftParticleUVPath = std::clamp(settings.SoftParticleUVPath, 0, 1);
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("TEMPORARY probe: which screen position the soft particle fade samples the scene depth with. positionCS is the rasterizer's own pixel position, which the full screen viewport makes identical to the depth texel coordinate. viewToUV is the vertex shader chain that shipped misaligned (Softness barely doing anything, a bright spot shaped like the player inside the cluster). Compare the two once, then the wrong one is deleted.");
-
-	// Capacity sizes a GPU buffer, so it is not enough to write the value back: the buffers
-	// only change size when they are recreated, which Draw() does as soon as the committed
-	// value stops matching the size they were built with. The edit is therefore staged in
-	// capacityEditValue and only committed once it settles, because rebuilding up to 256 MiB
-	// of buffer on every frame of a drag would stall the game.
-	if (capacityEditValue < 0)
-		capacityEditValue = static_cast<int>(GetParticleCapacity());
-	ImGui::SliderInt("Particle Capacity", &capacityEditValue, static_cast<int>(kMinParticleCapacity), static_cast<int>(kMaxParticleCapacity), "%d slots");
-	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		settings.ParticleCapacity = static_cast<uint32_t>(capacityEditValue);
-		capacityEditValue = -1;
-	}
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Slot count of the particle buffer, which caps how many particles an emitter can keep alive. The buffers are rebuilt as soon as the edit settles, so no restart is needed. Ctrl+click the slider to type an exact value, or edit ParticleCapacity in the Community Shaders settings file.");
-
-	ImGui::Checkbox("Follow Player", &settings.FollowPlayer);
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Move the emission origin with the player, which makes a new emitter visible right away.\n\nThis is a GLOBAL switch: every emitter that is not attached to a node is spawned from the same player position and the same offset, so with it on, two unattached emitters always sit on top of each other. An emitter attached to a node ignores it.");
+		ImGui::SetTooltip("Let scene geometry hide particles. The draw tests every pixel against the main depth buffer, so a wall, an actor or the ground in front of a particle hides exactly the pixels it covers. Emitters can override this one by one with [Emitter] DepthTest = On / Off.");
 
 	ImGui::Checkbox("Depth Sort", &settings.DepthSort);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Sort each emitter's particles back to front before drawing them.\n\nThe alpha and premultiplied blend modes need it: they blend with the sprite's own alpha, so a sprite drawn after one that is behind it would composite against the wrong thing. With the sort off those emitters are drawn additively instead, which is wrong but stable.\n\nAdditive emitters are not sorted either way - their order does not matter.");
+		ImGui::SetTooltip("Sort each emitter's particles back to front before drawing them.\n\nThe alpha and premultiplied blend modes need it: they blend with the sprite's own alpha. Additive emitters are not sorted either way.");
 
-	// The offset applies to the emission origin whether or not FollowPlayer is on, so the
-	// sliders stay visible and unindented regardless of the checkbox above.
-	ImGui::SliderFloat("Offset X", &settings.FollowOffsetX, -500000.0f, 500000.0f, "%.0f");
-	ImGui::SliderFloat("Offset Y", &settings.FollowOffsetY, -500000.0f, 500000.0f, "%.0f");
-	ImGui::SliderFloat("Offset Z", &settings.FollowOffsetZ, -500000.0f, 500000.0f, "%.0f");
+	ImGui::SeparatorText(T(TKEY("section_placement"), "Placement & Emitters"));
+
+	if (ImGui::Checkbox("Follow Player", &settings.FollowPlayer))
+		GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("World space offset added to the emission origin (the player while Follow Player is on, otherwise the INI Shape/Position).");
+		ImGui::SetTooltip("Move the emission origin with the player.\n\nThis is a GLOBAL switch: every emitter that is not attached to a node is spawned from the same player position and the same offset. An emitter attached to a node ignores it.");
+
+	const auto drawOffsetInput = [](const char* label, float& offset) {
+		const float previous = offset;
+		if (ImGui::InputFloat(label, &offset, 0.0f, 0.0f, "%.3f"))
+			offset = std::isfinite(offset) ? std::clamp(offset, -500000.0f, 500000.0f) : previous;
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip(T(TKEY("offset_tooltip"), "World space offset added to the emission origin (the player while Follow Player is on, otherwise the INI Shape/Position).\n\nType a number directly. Range: -500000 to 500000 world units."));
+	};
+	drawOffsetInput(T(TKEY("offset_x"), "Offset X"), settings.FollowOffsetX);
+	drawOffsetInput(T(TKEY("offset_y"), "Offset Y"), settings.FollowOffsetY);
+	drawOffsetInput(T(TKEY("offset_z"), "Offset Z"), settings.FollowOffsetZ);
 
 	ImGui::Separator();
 
@@ -3090,19 +3294,11 @@ void GPUParticles::DrawSettings()
 	if (emitters.empty())
 		ImGui::TextWrapped("No emitter INI was found under Data\\SKSE\\Plugins\\GPUParticles\\Emitters.");
 
-	// One row per emitter, carrying every number that decides whether it is visible in
-	// game: what it asked the pool for, what the pool actually gave it, and what it did
-	// with that this frame. The granted / requested pair is the important one - a starved
-	// emitter keeps its full request in maxParticles, so a row that showed the request
-	// alone read as "fine" while the emitter rendered nothing at all
-	// (docs/particle-emission-pool.md section 14.5).
 	for (size_t emitterIndex = 0; emitterIndex < emitters.size(); emitterIndex++) {
 		const auto& emitter = emitters[emitterIndex];
 		const uint32_t quota = emitter.quota;
 		const bool starved = quota == 0;
 
-		// The shipped INI gives every copy the same [Emitter] Name, so the file name is
-		// what makes these rows tellable apart.
 		ImGui::BulletText("%s  [%s]", emitter.name.c_str(), emitter.fileName.c_str());
 
 		ImGui::SameLine();
@@ -3114,42 +3310,36 @@ void GPUParticles::DrawSettings()
 			ImGui::Text("%u slots", quota);
 		}
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Slots granted / slots requested. The pool is handed out first come, first served in file name order, so an emitter listed late may get fewer slots - or none at all, in which case the draw skips it entirely.");
+			ImGui::SetTooltip("Slots granted / slots requested. The pool is handed out first come, first served in file name order.");
 
 		ImGui::SameLine();
 		ImGui::Text("| alive %u", emitter.lastAliveCount);
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Live particles in this emitter's pool range, read back from its freelist while this panel is open. A saturated emitter settles at roughly quota / average lifetime, which is why raising SpawnRate past that point stops changing anything.");
+			ImGui::SetTooltip("Live particles in this emitter's pool range, read back from its freelist while this panel is open.");
 
 		ImGui::SameLine();
 		ImGui::Text("| spawned %u", emitter.lastSpawnCount);
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Particles this emitter got to spawn on the last simulated frame, after the pool's quota had its say. A non-zero SpawnRate with 0 here means every new particle was dropped for want of a free slot.");
+			ImGui::SetTooltip("Particles this emitter spawned on the last simulated frame.");
 
 		ImGui::SameLine();
 		ImGui::Text("| burst %u x %.2fs x %d", emitter.burstCount, emitter.burstInterval, emitter.burstCycles);
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Count = particles per burst (0 turns bursts off), Interval = seconds between automatic bursts, Cycles = how many the automatic schedule may fire (-1 unlimited, 0 none). Manual triggers are not limited by Cycles.");
+			ImGui::SetTooltip("Count = particles per burst (0 turns bursts off), Interval = seconds between automatic bursts, Cycles = automatic burst count (-1 unlimited, 0 manual only).");
 
-		// Which occlusion rule this emitter ended up with, resolved here rather than in the
-		// parser so the master toggle is visible in the answer: an INI that says Inherit and a
-		// toggle that is off means "off", and the row should say so.
 		ImGui::SameLine();
 		const char* depthLabel = emitter.depthTest == DepthTest::On   ? "on" :
 		                         emitter.depthTest == DepthTest::Off ? "off" :
 		                                                               (settings.DepthOcclusion ? "on (inherit)" : "off (inherit)");
 		ImGui::Text("| depth: %s", depthLabel);
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Whether scene geometry hides this emitter, from [Emitter] DepthTest. Inherit follows the panel's Depth Occlusion toggle, which is currently %s.", settings.DepthOcclusion ? "on" : "off");
+			ImGui::SetTooltip("Whether scene geometry hides this emitter, from [Emitter] DepthTest. Inherit follows Depth Occlusion (%s).", settings.DepthOcclusion ? "on" : "off");
 
-		// Attachment state. Shown per row because the picker below edits one emitter at a time,
-		// and a row that still reads "not attached" is what tells the user a press landed on a
-		// different emitter than the one they had in mind.
 		ImGui::SameLine();
 		if (emitter.attachNode) {
 			ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.45f, 1.0f), "| node: %s", emitter.attachLabel.c_str());
 			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("This emitter's spawn origin follows this engine node's world position every frame; see the Node Attachment section below.");
+				ImGui::SetTooltip("This emitter's spawn origin follows this engine node's world position every frame.");
 		} else if (!emitter.attachLabel.empty()) {
 			ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "| node: unresolved");
 			if (ImGui::IsItemHovered())
@@ -3158,10 +3348,6 @@ void GPUParticles::DrawSettings()
 			ImGui::TextDisabled("| node: -");
 		}
 
-		// Manual trigger: one burst on the next frame, on top of whatever the schedule owes.
-		// Disabled when there is no burst count to fire, or when the pool starved the
-		// emitter - a trigger that cannot be served is dropped, so offering the button would
-		// promise something the emitter cannot deliver.
 		ImGui::SameLine();
 		ImGui::PushID(static_cast<int>(emitterIndex));
 		ImGui::BeginDisabled(emitter.burstCount == 0 || starved);
@@ -3169,48 +3355,23 @@ void GPUParticles::DrawSettings()
 			TriggerBurstByIndex(emitterIndex);
 		ImGui::EndDisabled();
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Fire one burst of %u particles from this emitter on the next frame. Disabled when Count is 0, or when the pool starved this emitter.", emitter.burstCount);
+			ImGui::SetTooltip("Fire one burst of %u particles from this emitter on the next frame.", emitter.burstCount);
 		ImGui::PopID();
 	}
 
-	// Every burst source at once, through the same signal the per emitter buttons raise, so
-	// one click settles whether the manual path works at all.
 	if (ImGui::Button("Trigger All Burst Sources"))
 		TriggerAllBursts();
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Fire one burst from every loaded emitter on the next frame. Emitters with Count = 0, and emitters the pool starved, spawn nothing.");
+		ImGui::SetTooltip("Fire one burst from every loaded emitter on the next frame.");
+	ImGui::SameLine();
+	if (ImGui::Button(T(TKEY("reload_emitters"), "Reload Emitters")))
+		LoadEmitters(true);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("%s", T(TKEY("reload_emitters_tooltip"), "Re-read Data\\SKSE\\Plugins\\GPUParticles\\Emitters and reload their textures, meshes, and point clouds. Clears existing particles without restarting the game."));
 
-	// The pool as a whole: how many slots exist, how many are live, and how much the INI
-	// set asked for. A total request above the capacity is the same over-allocation the
-	// "Pool exhausted" warning reports in the log, kept on screen so it does not have to be
-	// reconstructed by adding up N truncation messages.
-	//
-	// Two different numbers are on this row and they are NOT the same thing:
-	//
-	//   * the configured capacity is what the settings ask for. It is the budget the
-	//     INI set is measured against, so it is what the over-allocation warning
-	//     has to compare against.
-	//   * the allocated slots are what the particle buffers were actually built
-	//     with. The buffers are built by the draw, on the first frame that draws,
-	//     so this reads 0 until then - which is NOT an allocation failure and NOT
-	//     an over-allocation either.
-	//
-	// Comparing the INI request against the allocated slots instead of against the
-	// configured capacity made the warning fire on a perfectly healthy
-	// configuration: the request was below the capacity, but the pool had not been
-	// built yet, so the request was "bigger" than zero.
 	const uint32_t configuredCapacity = GetParticleCapacity();
 	ImGui::SeparatorText("Particle Counts");
 	ImGui::Text("Pool slots: %u (allocated %u of %u)", lastActiveParticles, bufferCapacity, configuredCapacity);
-	// "Visible after cull" is disabled with the culling pass itself
-	// (docs/design/culling-indirect.md section 20.16); the row is kept, commented, for the
-	// block restore.
-//	if (settings.FrustumCulling) {
-//		const float visiblePercent = lastActiveParticles > 0 ?
-//		                                 100.0f * static_cast<float>(visibleParticleCount) / static_cast<float>(lastActiveParticles) :
-//		                                 0.0f;
-//		ImGui::Text("Visible after cull: %u (%.1f%%)", visibleParticleCount, visiblePercent);
-//	}
 
 	uint64_t totalRequested = 0;
 	uint64_t totalGranted = 0;
@@ -3224,27 +3385,19 @@ void GPUParticles::DrawSettings()
 		static_cast<unsigned long long>(totalRequested),
 		static_cast<unsigned long long>(totalGranted),
 		static_cast<unsigned long long>(totalAlive));
-	// The over-allocation warning compares the INI request against the CONFIGURED
-	// capacity: that is the budget the request has to fit into. The allocated slot
-	// count cannot answer it, because it is a consequence of the allocation and not
-	// its limit.
 	if (totalRequested > configuredCapacity)
 		ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "The INI set asks for more slots than the pool has: raise Particle Capacity, or lower MaxParticles.");
-	// The pool has not been built yet. That is the normal state before the first
-	// frame that draws (the buffers are built by the draw, not by the settings),
-	// so it is reported as what it is - a wait, not a failure.
 	else if (bufferCapacity == 0 && totalRequested > 0)
 		ImGui::TextDisabled("The particle pool has not been built yet - it is built on the first frame the particles are drawn.");
 
-	ImGui::SeparatorText("Node Attachment (test)");
-	ImGui::TextWrapped("Attach an emitter's spawn origin to a real engine node - the same relationship an engine particle system has with the node it hangs under. This is the test that separates the two remaining suspects: a cloud that stays glued to a world object while only the camera rotates clears the emission/space side, while a cloud that still slides has a projection problem.");
+	ImGui::SeparatorText("Node Attachment");
+	ImGui::TextWrapped("Attach an emitter's spawn origin (or Scene Mesh emission target) to a live engine node.");
 
 	if (emitters.empty()) {
 		ImGui::TextUnformatted("No emitters loaded, nothing to attach.");
 	} else {
 		attachTargetEmitter = std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
 
-		// Emitter picker: the file name is what tells duplicate [Emitter] Names apart.
 		{
 			std::vector<std::string> emitterLabels;
 			std::vector<const char*> emitterLabelPointers;
@@ -3261,22 +3414,17 @@ void GPUParticles::DrawSettings()
 				ImGui::SetTooltip("Which loaded emitter the Attach and Detach buttons act on.");
 		}
 
-		// Switching the source rescans: the list is only valid for the root it was walked from.
 		if (ImGui::Combo("Node source", &scanSource, "Player (3D)\0Crosshair target\0Console selected\0Camera (world root)\0")) {
 			ScanNodesForGui(scanSource);
 		}
 		scanSource = std::clamp(scanSource, 0, static_cast<int>(NodeSource::Count) - 1);
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Where the node list is read from. Console selected keeps working after the console closes (click a reference or use prid first); crosshair target is live; player walks the skeleton and everything attached to it; camera is the control case - attached to it the cloud must follow the eye.");
+			ImGui::SetTooltip("Where the node list is read from (Player, Crosshair target, Console selected reference, or World Root Camera).");
 
-		// Which point of the node the emitter follows. The pivot is what an engine child node
-		// inherits (a furniture root sits at its floor-level use point); the bounds centre is the
-		// visible middle of the geometry. Both are in the log line, so this switch only decides
-		// which one is used.
 		ImGui::Combo("Anchor", &attachAnchor, "Node pivot (world.translate)\0Bounds centre (worldBound.center)\0");
 		attachAnchor = std::clamp(attachAnchor, 0, static_cast<int>(AttachAnchor::Count) - 1);
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Which point of the attached node the emission origin follows. Node pivot is the engine's own parent/child semantics, and for a furniture root that pivot is the floor-level use point, not the tabletop. Bounds centre uses the node's world bounding sphere centre, which is the visible middle of its geometry. Re-attach after switching; the resolved pivot, bounds centre and the reference's own position are all printed in the log.");
+			ImGui::SetTooltip("Which point of the attached node the emission origin follows.");
 
 		if (ImGui::Button("Scan nodes")) {
 			ScanNodesForGui(scanSource);
@@ -3309,7 +3457,7 @@ void GPUParticles::DrawSettings()
 
 		ImGui::Checkbox("Rotate direction with node", &attachRotateDirection);
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Apply the node's world rotation to the emitter's Direction and Gravity, so an emitter under a weapon points where the weapon points. Off keeps both in world space, which is what a fire or a mist wants.");
+			ImGui::SetTooltip("Apply the node's world rotation to the emitter's Direction and Gravity.");
 
 		ImGui::BeginDisabled(scanSelection < 0 || scanSelection >= static_cast<int>(scannedNodes.size()));
 		if (ImGui::Button("Attach selected emitter to selected node")) {
@@ -3317,7 +3465,7 @@ void GPUParticles::DrawSettings()
 		}
 		ImGui::EndDisabled();
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("From the next frame this emitter spawns at that node's world position. Particles already alive keep their world positions - the engine's own world-space particle mode (BSParticleShaderProperty::useWorldSpace) - so the cloud follows the node from the moment the press lands.");
+			ImGui::SetTooltip("Bind this emitter's spawn origin to the selected engine node.");
 
 		const auto& selectedEmitter = emitters[attachTargetEmitter];
 		ImGui::SameLine();
@@ -3329,43 +3477,23 @@ void GPUParticles::DrawSettings()
 		if (ImGui::IsItemHovered())
 			ImGui::SetTooltip("Remove this emitter's attachment and fall back to the INI Position / FollowPlayer source.");
 
-		// The anchor, bound to this emitter's node. It sits next to the Attach
-		// button on purpose: the node is picked here, so the binding is made
-		// here too - and it can only be made to a node that RESOLVED, because
-		// an attachment that did not resolve has no node to follow.
-		ImGui::SameLine();
-		ImGui::BeginDisabled(selectedEmitter.attachNode == nullptr);
-		if (ImGui::Button(T(TKEY("shadow_anchor_bind_node"), "Bind anchor to this node"))) {
-			BindShadowAnchorToEmitterNode();
+		if (shadowAnchorDiagnostics.enabled) {
+			ImGui::SameLine();
+			ImGui::BeginDisabled(selectedEmitter.attachNode == nullptr);
+			if (ImGui::Button(T(TKEY("shadow_anchor_bind_node"), "Bind anchor to this node"))) {
+				BindShadowAnchorToEmitterNode();
+			}
+			ImGui::EndDisabled();
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip(T(TKEY("shadow_anchor_bind_node_tooltip"),
+					"Make the fixed world anchor follow this emitter's node."));
 		}
-		ImGui::EndDisabled();
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip(T(TKEY("shadow_anchor_bind_node_tooltip"),
-				"Make the fixed world anchor follow this emitter's node: the anchor sits on the node's own anchor point (the pivot or the bounds centre, whichever the 'Anchor' combo above selects) and follows it while it moves.\n\n"
-				"It is the opposite of 'Place at cloud centre', which pins the anchor once: here the point travels with the node, and Freeze in the anchor panel stops it so the point can be measured while the camera only turns.\n\n"
-				"Only a RESOLVED node can be bound: an attachment that did not resolve has no node, and the anchor would silently end up somewhere else."));
 
-		// The value the draw resolves right now, next to the node it is supposed to equal.
 		const float3 resolvedOrigin = ResolveWorldOrigin(selectedEmitter);
 		ImGui::Text("Origin: (%.2f, %.2f, %.2f)", resolvedOrigin.x, resolvedOrigin.y, resolvedOrigin.z);
 		if (selectedEmitter.attachNode) {
-			const RE::NiPoint3 nodeWorld = selectedEmitter.attachNode->world.translate;
-			const RE::NiPoint3 nodeBound = selectedEmitter.attachNode->worldBound.center;
-			const float3 pivot(nodeWorld.x, nodeWorld.y, nodeWorld.z);
-			const float3 bound(nodeBound.x, nodeBound.y, nodeBound.z);
-			float3 refPosition{};
-			const bool haveRef = GetSourceRefPosition(selectedEmitter.attachSource, refPosition);
 			ImGui::SameLine();
 			ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.45f, 1.0f), "| attached: %s", selectedEmitter.attachLabel.c_str());
-			ImGui::Text("Pivot: (%.2f, %.2f, %.2f)   delta = %.4f", pivot.x, pivot.y, pivot.z, (resolvedOrigin - pivot).Length());
-			ImGui::Text("Bounds: (%.2f, %.2f, %.2f)  r = %.2f   delta = %.4f", bound.x, bound.y, bound.z,
-				selectedEmitter.attachNode->worldBound.radius, (resolvedOrigin - bound).Length());
-			if (haveRef)
-				ImGui::Text("Ref:    (%.2f, %.2f, %.2f)   (TESObjectREFR::data.location)", refPosition.x, refPosition.y, refPosition.z);
-			else
-				ImGui::TextDisabled("Ref:    n/a (source has no reference)");
-			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("Three independent positions of the same target. Pivot is node->world.translate (what an engine child node inherits). Bounds is node->worldBound.center (the visible middle of this node's geometry). Ref is the reference's own data.location, which comes from the object, not from the node transform. Whichever one the Anchor combo selects is the one Origin must equal.");
 		} else if (!selectedEmitter.attachLabel.empty()) {
 			ImGui::SameLine();
 			ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "| %s", selectedEmitter.attachLabel.c_str());
@@ -3373,10 +3501,29 @@ void GPUParticles::DrawSettings()
 			ImGui::SameLine();
 			ImGui::TextDisabled("| not attached");
 		}
+		if (selectedEmitter.shape.type == ShapeType::Mesh) {
+			if (selectedEmitter.shape.meshSource == MeshShapeSource::Scene) {
+				const auto status = meshSceneCapture.DescribeEmitterStatus(static_cast<uint32_t>(attachTargetEmitter));
+				ImGui::Text("Mesh emission (Scene): %s", status.c_str());
+			} else {
+				const auto* surf = static_cast<size_t>(attachTargetEmitter) < meshEmissionSurfaces.size()
+					? meshEmissionSurfaces[static_cast<size_t>(attachTargetEmitter)].get()
+					: nullptr;
+				if (surf && surf->hasCachedArea)
+					ImGui::Text("Mesh emission (File): Ready (%u tris, area=%.0f)", surf->triangleCount, surf->cachedTotalArea);
+				else
+					ImGui::Text("Mesh emission (File): %s (%u tris)", surf ? "Ready" : "Unavailable", surf ? surf->triangleCount : 0u);
+			}
+			if (selectedEmitter.shape.meshNormalSmooth > 0.0f) {
+				ImGui::TextDisabled("  INI NormalSmooth = %.2f, NormalSmoothRadius = %.1f%s",
+					selectedEmitter.shape.meshNormalSmooth, selectedEmitter.shape.meshNormalSmoothRadius,
+					selectedEmitter.spawnRateArea > 0.0f ? ", SpawnRateArea active" : "");
+			} else {
+				ImGui::TextDisabled("  INI NormalSmooth = 0.0 (flat face normals)%s",
+					selectedEmitter.spawnRateArea > 0.0f ? ", SpawnRateArea active" : "");
+			}
+		}
 
-		// The whole table, one line per emitter. The picker above edits one emitter at a
-		// time, so a list of everything that is attached is what answers "did that press
-		// move something else as well" without having to click through every emitter.
 		ImGui::Separator();
 		ImGui::Text("Attached emitters: %zu of %zu", static_cast<size_t>(std::count_if(emitters.begin(), emitters.end(),
 																							  [](const EmitterDefinition& a_definition) { return a_definition.attachNode != nullptr; })),
@@ -3390,9 +3537,6 @@ void GPUParticles::DrawSettings()
 				emitter.attachNode ? emitter.attachLabel.c_str() : "unresolved");
 		}
 
-		// A way out of a table that has grown entries nobody wants: the specs live in the
-		// settings file, so without this the only way to drop a stale one is to edit that
-		// file by hand.
 		ImGui::BeginDisabled(settings.Attachments.empty());
 		if (ImGui::Button("Clear all attachments")) {
 			logger::info("[GPU Particles] Clearing {} attachment spec(s) from the table", settings.Attachments.size());
@@ -3401,182 +3545,310 @@ void GPUParticles::DrawSettings()
 		}
 		ImGui::EndDisabled();
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Remove every attachment, for every emitter. The specs live in the settings file, so this is the way back to a clean state without editing that file by hand.");
+			ImGui::SetTooltip("Remove every attachment for every emitter.");
 
-		ImGui::TextDisabled("Attachments are stored with the settings (source + child index path) and re-resolved on Reload Emitters and after a restart.");
+		ImGui::TextDisabled("Attachments are stored with settings and re-resolved on Reload Emitters or restart.");
 	}
 
-	ImGui::SeparatorText("Debug");
+	if (ImGui::CollapsingHeader(T(TKEY("section_debug_diagnostics"), "Debug & Diagnostics"))) {
+		// Expensive diagnostic readbacks run only while this developer section is expanded.
+		diagnosticsPanelVisible = true;
 
-	// The readout (docs/particle-emission-pool.md section 17). Every number here is an input that
-	// decides where the cloud lands, and each one is printed from the value the draw itself used:
-	// the camera is Draw()'s own upload, the source goes through the same ResolveWorldOrigin() the
-	// draw calls, and the particle position is read back out of the GPU buffer. Putting them side
-	// by side is the entire point, so nothing here is summarised or rounded away.
-	// While the feature is off nothing below is refreshed, so say so rather than presenting the
-	// last drawn frame's numbers as this frame's.
-	if (!settings.Enabled)
-		ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "Disabled: the readout below is from the last frame that drew.");
-	// The emitter these readouts describe. It is the one the attachment picker has
-	// selected, because that is the emitter the user is working with: reading emitter 0
-	// here would report one emitter's origin while the picker has another one selected,
-	// which is exactly how a per emitter feature comes to look like a global one.
-	const int readoutIndex = emitters.empty() ? -1 : std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
-	const float3 worldSource = readoutIndex < 0 ? float3(0.0f, 0.0f, 0.0f) : ResolveWorldOrigin(emitters[readoutIndex]);
-	const float3 sourceToCamera = worldSource - lastCameraPos;
-	const bool readoutAttached = readoutIndex >= 0 && emitters[readoutIndex].attachNode != nullptr;
-	const std::string readoutLabel = readoutIndex < 0 ? std::string() :
-												  emitters[readoutIndex].name + " [" + emitters[readoutIndex].fileName + "]";
-	ImGui::Text("World source%s: (%.2f, %.2f, %.2f)%s%s",
-		readoutLabel.empty() ? "" : (" (" + readoutLabel + ")").c_str(),
-		worldSource.x, worldSource.y, worldSource.z,
-		readoutAttached ? "   [attached: engine node]" : "",
-		(!readoutAttached && sourceOverride) ? "   [override: the probe position below]" : "");
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("ResolveWorldOrigin() for the emitter the picker has selected: the absolute world position that emitter is spawned from, the same call this frame's Draw() made. The trailing marker appears while the panel's source override is on, i.e. while this value comes from the three probe fields instead of the INI Position / FollowPlayer - so pressing a preset and seeing this line change is the confirmation that the emission source moved, not just the probe input.");
-	ImGui::Text("Camera pos:   (%.2f, %.2f, %.2f)   dEye = %.2f", lastCameraPos.x, lastCameraPos.y, lastCameraPos.z, sourceToCamera.Length());
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("The camera position this frame's Draw() uploaded (PerFrameData::cameraPosAdjust), i.e. what RenderVS.hlsl subtracts. dEye is the distance from that camera to the emission source: a source that is meant to sit next to the player and reads thousands of units away is a source problem, not a projection one.");
-
-	// The CPU twin of the vertex shader, run on the matrices that vertex shader actually projects
-	// with - this feature's own per frame upload, not the engine's copy (section 39.9). This is the
-	// number to compare against where the cloud is seen on screen: agreement clears the vertex
-	// stage, a mismatch is its own bug.
-	float2 sourceNdc{};
-	const bool haveSourceNdc = lastPerFrameValid && ProjectToNdcUploaded(lastPerFrame, sourceToCamera, sourceNdc);
-	if (haveSourceNdc)
-		ImGui::Text("Source screen UV: (%.3f, %.3f)", sourceNdc.x * 0.5f + 0.5f, 0.5f - sourceNdc.y * 0.5f);
-	else
-		ImGui::TextUnformatted("Source screen UV: n/a");
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Where the CPU predicts the emission source lands, in screen UV with (0, 0) at the top left - the same convention as the measured peak cell the pixel diff probe logs. \"n/a\" means the matrices could not be read back or the source is behind the camera.");
-
-	// Per emitter particle position: the other half of the comparison (docs/particle-emission-pool.md
-	// section 17). "n/a" is printed rather than a stale number, because a readout that shows a
-	// position while the emitter has nothing alive is worse than one that shows nothing.
-	for (size_t emitterIndex = 0; emitterIndex < emitters.size(); ++emitterIndex) {
-		const auto& emitter = emitters[emitterIndex];
-		if (!emitter.probeParticleValid) {
-			ImGui::Text("  [%u] %s: particle n/a (%u/%u alive in window)", static_cast<uint32_t>(emitterIndex), emitter.fileName.c_str(),
-				emitter.probeAliveInWindow, std::min(emitter.quota, kProbeSlots));
-			continue;
+		ImGui::Checkbox(T(TKEY("show_debug_overlay"), "Show Debug Overlay"), &showDebugOverlay);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("show_debug_overlay_tooltip"), "Draws node/GPU projection crosshairs and top-left coordinate telemetry on screen when an emitter is attached."));
 		}
-		const float3 particleToCamera = emitter.probeParticlePosition - lastCameraPos;
-		float2 particleNdc{};
-		const bool haveParticleNdc = lastPerFrameValid && ProjectToNdcUploaded(lastPerFrame, particleToCamera, particleNdc);
-		if (haveParticleNdc)
-			ImGui::Text("  [%u] %s: particle (%.2f, %.2f, %.2f) dEye = %.2f  UV (%.3f, %.3f)", static_cast<uint32_t>(emitterIndex), emitter.fileName.c_str(),
-				emitter.probeParticlePosition.x, emitter.probeParticlePosition.y, emitter.probeParticlePosition.z,
-				particleToCamera.Length(), particleNdc.x * 0.5f + 0.5f, 0.5f - particleNdc.y * 0.5f);
-		else
-			ImGui::Text("  [%u] %s: particle (%.2f, %.2f, %.2f) dEye = %.2f  UV n/a", static_cast<uint32_t>(emitterIndex), emitter.fileName.c_str(),
-				emitter.probeParticlePosition.x, emitter.probeParticlePosition.y, emitter.probeParticlePosition.z,
-				particleToCamera.Length());
+		{
+			auto bounceDebugGuard = Util::DisableGuard(!settings.EnableScreenSpaceBounce);
+			ImGui::Checkbox(T(TKEY("debug_visualize_bounce"), "Debug: Isolate Bounce Light"), &settings.DebugVisualizeBounce);
+		}
+		ImGui::Checkbox(T(TKEY("debug_visualize_motion_vectors"), "Debug: Visualize Motion Vectors"), &settings.DebugVisualizeMotionVectors);
+
+		ImGui::Combo("Depth Function", &settings.DepthFuncMode, "Less Equal (derived)\0Greater Equal (probe)\0");
+		settings.DepthFuncMode = std::clamp(settings.DepthFuncMode, 0, 1);
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("A live particle's absolute world position, read back out of the GPU buffer, plus where the CPU predicts it lands. The probe fields below never overwrite it, so this is the simulation's own output and can be compared against both the emission source above and the drawn cloud. While Override Emission Source is on the simulation spawns at those fields, so the two agreeing is no longer evidence of anything.");
-	}
+			ImGui::SetTooltip("TEMPORARY probe: the comparison the occlusion depth state uses.");
 
-	ImGui::SeparatorText("Projection Probe / Emission Source Override");
-	ImGui::Combo("Mode", &settings.ProjectionProbe, "Off (shipping)\0Absolute world position\0Camera relative offset\0No camera subtract\0Camera minus world\0No View rotation\0View twice\0Inverse view first\0No billboard (dots)\0World axis billboard\0Emitter centre\0Transpose lateral rows (probe)\0");
-	settings.ProjectionProbe = std::clamp(settings.ProjectionProbe, 0, static_cast<int>(DebugProjectionMode::TransposeLateral));
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("TEMPORARY probe: which expression RenderVS.hlsl projects with. Off is the shipping path, and the last six entries each remove, repeat or replace exactly one term of it - the CameraView rotation (No View / View twice / Inverse view first), the sprite extent (No billboard / World axis billboard) and the particle's own position (Emitter centre) - so a term can be cleared or convicted from one frame instead of an argument. The injected position below replaces the particle's own and travels in the per frame block, so the ParticlePos readout above keeps showing what the simulation produced while the cloud is drawn somewhere else, which is what separates \"the data is wrong\" from \"the projection is wrong\" in one glance.");
+		ImGui::Combo("Soft Particle UV", &settings.SoftParticleUVPath, "positionCS (derived)\0viewToUV (probe)\0");
+		settings.SoftParticleUVPath = std::clamp(settings.SoftParticleUVPath, 0, 1);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("TEMPORARY probe: which screen position the soft particle fade samples scene depth with.");
 
-	// Which of the three camera positions this draw subtracts. The shader never sees this
-	// choice: Draw() picks the value and uploads it in the per frame block, so the mode above
-	// and the origin here are two independent axes of the same test - and the second axis is
-	// the one the report points at, since a cloud that is displaced relative to the terrain is
-	// displaced by exactly the difference between two per frame camera positions.
-	ImGui::Combo("Camera Origin", &settings.CameraOriginProbe, "Eye (shadow state, shipping)\0FrameBuffer::CameraPosAdjust (cached)\0WorldRootCamera translation\0");
-	settings.CameraOriginProbe = std::clamp(settings.CameraOriginProbe, 0, static_cast<int>(CameraOriginSource::CameraObject));
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("TEMPORARY probe: which camera position RenderVS.hlsl subtracts from a particle's absolute world position this frame. Eye is the shipping source; the other two are the sources that were tried before it. Switching this on a still frame shows whether the cloud's displacement is the difference between two entries here - and since the terrain is transformed by the engine's register(b12) camera, the entry the terrain agrees with is the one that leaves the cloud in place relative to it. The value each resolves to is printed in the Debug readout above, next to the engine's own CameraPosAdjust, so a stale cached snapshot is visible as a disagreement rather than as an unexplained shift.");
+		const uint32_t lastUpdateFrame = frameLifecycle.Frame();
+		const uint32_t updateAge = globals::state ? globals::state->frameCount - lastUpdateFrame : 0;
+		const bool lastUpdateValid = frameLifecycle.IsReady(lastUpdateFrame, false);
+		const char* updateSource = frameLifecycle.Source() == GPUParticlesFrame::Phase::Early ?
+		                              T(TKEY("frame_update_early"), "Early") : T(TKEY("frame_update_late"), "Late fallback");
+		const char* updateResult = !lastUpdateValid ? T(TKEY("frame_update_invalidated"), "Invalidated / unavailable") :
+		                          frameLifecycle.Advanced() ? T(TKEY("frame_update_advanced"), "Advanced") : T(TKEY("frame_update_frozen"), "Frozen");
+		ImGui::Text(T(TKEY("frame_update_status"), "Last CPU update: frame=%u; age=%u; generation=%llu (current=%llu); source=%s; %s"),
+			lastUpdateFrame, updateAge, static_cast<unsigned long long>(frameLifecycle.PublishedGeneration()),
+			static_cast<unsigned long long>(frameLifecycle.Generation()), updateSource, updateResult);
+		ImGui::TextWrapped(T(TKEY("frame_update_boundary"), "Last CPU submission of particle pool/timing only; not current consumer readiness, GPU completion or material/atlas readiness."));
 
-	// Which view / projection pair this draw uploads into our own per frame block. The shader
-	// never sees this switch either: Draw() resolves it on the CPU, so the whole draw - and the
-	// CPU side prediction built from the same block - follows it in the same frame. It exists
-	// because the reported angular offset of the cloud relative to the terrain survives every
-	// camera-position check and every matrix check, which leaves the shared register(b12)
-	// binding as the suspect (the terrain depth pass is bound a different layout there).
-	ImGui::Combo("Matrix Source", &settings.MatrixSourceProbe, "Engine pair (cameraView * cameraProj)\0Engine view-projection (one matrix, what the terrain uses)\0");
-	settings.MatrixSourceProbe = std::clamp(settings.MatrixSourceProbe, 0, static_cast<int>(MatrixSource::TerrainViewProj));
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("TEMPORARY probe: which expression RenderVS.hlsl projects a particle with. The draw reads no register(b12) any more - GPUParticles::Draw() copies the matrices out of the engine's per frame buffer at draw time into our own block - so what is left to choose is only how they are combined. Engine pair multiplies cameraView and cameraProj separately, the way every other shader in the tree does. Engine view-projection uses the engine's own pre-multiplied matrix, which is what the terrain geometry draw projects through. Both are printed in the DIAGM line next to each other, together with pairDiff - the largest element difference between the engine's product and the product of the two matrices - so 'the two matrices are wrong' and 'multiplying them is wrong' stop looking the same.");
+		if (ImGui::TreeNode(T(TKEY("lighting_consumption"), "Last consumed lighting inputs"))) {
+			const auto show = [](const char* name, const ParticleLighting::TermState& term) {
+				ImGui::Text(T(TKEY("lighting_term_state"), "%s: available=%u; frame=%u; epoch=%llu; reason=%s"),
+					name, static_cast<unsigned>(term.available), term.frame, static_cast<unsigned long long>(term.epoch), term.reason);
+			};
+			show(T(TKEY("lighting_core"), "Shared context"), lastLightingFrame.core);
+			show(T(TKEY("lighting_ambient"), "SH ambient"), lastLightingFrame.ambient);
+			show(T(TKEY("lighting_ibl"), "Diffuse IBL"), lastLightingFrame.ibl);
+			show(T(TKEY("lighting_sky"), "Sky visibility"), lastLightingFrame.skyVisibility);
+			show(T(TKEY("lighting_directional"), "Directional light"), lastLightingFrame.directional);
+			show(T(TKEY("lighting_directional_shadow"), "Directional shadow"), lastLightingFrame.directionalShadow);
+			show(T(TKEY("lighting_point"), "Point lighting"), lastLightingFrame.point);
+			show(T(TKEY("lighting_local_shadow"), "Local shadows"), lastLightingFrame.localShadow);
+			ImGui::TreePop();
+		}
 
-	// The triplet below has two consumers, and the checkbox decides whether the second one is
-	// live: RenderVS.hlsl reads it as the projection probe's input (always), and
-	// ResolveWorldOrigin() returns it as the emission source while the override is on. Before
-	// that switch existed the presets wrote the fields only, so the emission source stayed where
-	// the INI or the player had put it - which is why "= Player" looked like a no-op and why the
-	// World source readout above never moved (docs/particle-emission-pool.md section 17.9).
-	ImGui::Checkbox("Override Emission Source", &sourceOverride);
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("While this is on, ResolveWorldOrigin() returns the three fields below as an absolute world position and ignores the INI Position, FollowPlayer and the Follow offset: EmitCS.hlsl then spawns there and SimulateCS.hlsl interpolates towards it, so the cloud really is emitted from that point. Watch the \"World source\" readout above move with it. A node attachment wins over this switch as well, so detach first if a preset press seems to do nothing. Session only - never written to the settings file, so it cannot leak into a normal install.");
+		const auto& pointSnapshot = globals::features::lightLimitFix.particleSnapshot;
+		ImGui::Text(T(TKEY("point_lighting_statistics"), "Point lights: %u; shadow records: %u; room boxes: %u; unsupported rooms: %u"),
+			pointSnapshot.publication.count, pointLighting.shadowCount,
+			static_cast<uint32_t>(pointSnapshot.rooms.size()), pointSnapshot.unsupportedRooms);
 
-	ImGui::DragFloat("Inject X", &settings.InjectX, 1.0f, -1.0e7f, 1.0e7f, "%.1f");
-	ImGui::DragFloat("Inject Y", &settings.InjectY, 1.0f, -1.0e7f, 1.0e7f, "%.1f");
-	ImGui::DragFloat("Inject Z", &settings.InjectZ, 1.0f, -1.0e7f, 1.0e7f, "%.1f");
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("World position the two injection modes project, and - while Override Emission Source is on - the position the emitters are spawned and simulated from. Ctrl+click a field to type an exact value; the presets below are the three values worth comparing.");
+		auto& writeTrace = ParticleShadowDiagnostics::writeTrace;
+		ImGui::BeginDisabled(writeTrace.status == ParticleShadowDiagnostics::WriteStatus::Armed || writeTrace.status == ParticleShadowDiagnostics::WriteStatus::Collecting);
+		if (ImGui::Button(T(TKEY("point_shadow_write_capture"), "Capture next local-shadow write frame"))) writeTrace.Arm();
+		ImGui::EndDisabled();
+		ImGui::Text(T(TKEY("point_shadow_write_summary"), "Write trace: status=%u (0 idle / 1 armed / 2 collecting / 3 complete); frame=%u; events=%u/64; truncated=%u"),
+			static_cast<unsigned>(writeTrace.status), writeTrace.frame, writeTrace.count, static_cast<unsigned>(writeTrace.truncated));
+		ImGui::TextWrapped(T(TKEY("point_shadow_write_help"), "One full main-shadow frame, CPU metadata only. Automatically completes at the next main-shadow entry."));
+		if (ImGui::TreeNode(T(TKEY("point_shadow_write_events"), "Local-shadow write events"))) {
+			static constexpr const char* kindNames[] = { "RenderEntry", "Draw", "RenderExit", "EarlyPrepass", "Consume" };
+			for (uint32_t index = 0; index < writeTrace.count; ++index) {
+				const auto& event = writeTrace.events[index];
+				ImGui::Separator();
+				ImGui::Text(T(TKEY("point_shadow_write_event"), "[%u] %s light=%p draws=%u descriptors=%u flags=%u maps=%u"),
+					index, kindNames[static_cast<unsigned>(event.kind)], reinterpret_cast<void*>(event.light.identity), event.draws,
+					event.light.descriptorCount, event.light.lightTypeFlags, event.light.shadowMapCount);
+				for (uint32_t part = 0; part < 2 && part < event.light.descriptorCount; ++part) {
+					const auto& descriptor = event.light.descriptors[part];
+					ImGui::Text(T(TKEY("point_shadow_descriptor"), "Descriptor[%u]: target=%u index=%u enabled=%u port=(%d,%d,%d,%d)"),
+						part, descriptor.target, descriptor.slice, descriptor.enabled, descriptor.port[0], descriptor.port[1], descriptor.port[2], descriptor.port[3]);
+				}
+				if (event.kind != ParticleShadowDiagnostics::WriteKind::Draw) continue;
+				const auto& depth = event.depth; const auto& texture = event.texture;
+				ImGui::Text(T(TKEY("point_shadow_write_depth"), "DSV=%p resource=%p dimension=%u format=%u array=%u first=%u count=%u mip=%u"),
+					reinterpret_cast<void*>(event.depthView), reinterpret_cast<void*>(event.resource), depth.dimension, depth.format,
+					static_cast<unsigned>(depth.arrayView), depth.firstSlice, depth.sliceCount, depth.mip);
+				ImGui::Text(T(TKEY("point_shadow_write_texture"), "Texture2D=%u size=%ux%u slices=%u format=%u mips=%u samples=%u; viewports=%u"),
+					static_cast<unsigned>(texture.texturePresent), texture.width, texture.height, texture.textureSlices,
+					texture.textureFormat, texture.textureMipLevels, texture.sampleCount, event.viewportCount);
+				for (uint32_t port = 0; port < event.viewportCount && port < event.viewports.size(); ++port) {
+					const auto& viewport = event.viewports[port];
+					ImGui::Text(T(TKEY("point_shadow_write_viewport"), "Viewport[%u]: xy=(%g,%g) size=(%g,%g) depth=(%g,%g)"),
+						port, viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height, viewport.MinDepth, viewport.MaxDepth);
+				}
+			}
+			ImGui::TreePop();
+		}
 
-	// Presets, in the order they answer questions: the camera (does the cloud sit on the eye?),
-	// the player (does it sit on the body?) and the live particle (does re-emitting the value the
-	// simulation produced draw the same cloud?). None of them is guessed - each copies a number
-	// the readout above is already showing - and each of the three also switches the source
-	// override on, so the press is visible in "World source" in the same frame. Writing the
-	// fields alone only ever moved the projection probe, never the emission source.
-	if (ImGui::Button("= Camera")) {
-		settings.InjectX = lastCameraPos.x;
-		settings.InjectY = lastCameraPos.y;
-		settings.InjectZ = lastCameraPos.z;
-		sourceOverride = true;
-	}
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Copy the camera position this frame's Draw() uploaded into the fields and switch the emission source over to it: the cloud is then spawned at the eye. Add Mode = Camera relative offset if you want it drawn in front of the camera instead of on top of it.");
-	ImGui::SameLine();
-	if (ImGui::Button("= Player")) {
-		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
-			const auto position = player->GetPosition();
-			settings.InjectX = position.x;
-			settings.InjectY = position.y;
-			settings.InjectZ = position.z;
+		ImGui::Text(T(TKEY("point_shadow_private_snapshot"), "Private shadow snapshot: epoch=%llu; frozen records=%u; storage=%.1f MiB"),
+			static_cast<unsigned long long>(ParticleShadowRuntime::Epoch()), ParticleShadowRuntime::FrozenCount(),
+			static_cast<double>(ParticleShadowRuntime::SnapshotBytes()) / (1024.0 * 1024.0));
+		const auto snapshotDiagnostic = ParticleShadowRuntime::GetDiagnostics();
+		const auto& completedProduction = snapshotDiagnostic.production;
+		const auto& completedConsume = snapshotDiagnostic.consume;
+		ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_summary"), "Snapshot pipeline: begin=%s; freeze=%s; consume=%s; hooks=0x%04X/0x1FFF"),
+			snapshotDiagnostic.begin.reason, completedProduction.reason, completedConsume.reason, snapshotDiagnostic.hookMask);
+		if (ImGui::TreeNode(T(TKEY("point_shadow_pipeline_details"), "Snapshot pipeline diagnostics"))) {
+			ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_frames"), "Latest Begin: frame=%u epoch=%llu result=%s; completed production: frame=%u epoch=%llu begin=%s freeze=%s"),
+				snapshotDiagnostic.begin.frame, static_cast<unsigned long long>(snapshotDiagnostic.begin.epoch), snapshotDiagnostic.begin.reason,
+				completedProduction.frame, static_cast<unsigned long long>(completedProduction.epoch), completedProduction.beginReason, completedProduction.reason);
+			ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_invalidation"), "First production invalidation=%s; foreign observations=%u; nested producers=%u"),
+				completedProduction.invalidation, completedProduction.foreign, completedProduction.nesting);
+			ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_observations"), "Candidates=%u; observed draws=%u; target draws=%u; depth clears=%u; target clears=%u; source writes=%u; unknown command lists=%u"),
+				completedProduction.candidates, completedProduction.draws, completedProduction.targetDraws,
+				completedProduction.clears, completedProduction.targetClears, completedProduction.writes, completedProduction.unknownCommands);
+			ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_proofs"), "Missing proofs=%u; invalid proofs=%u; final frozen records=%u; atlas result=%s HRESULT=0x%08X"),
+				completedProduction.proofMissing, completedProduction.proofInvalid, completedProduction.frozen,
+				completedProduction.atlasReason, static_cast<unsigned>(completedProduction.atlasResult));
+			const auto& texture = completedProduction.texture;
+			const auto& view = completedProduction.view;
+			ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_texture"), "Source texture: size=%ux%u slices=%u format=%u mips=%u samples=%u quality=%u usage=%u bind=0x%X cpu=0x%X misc=0x%X"),
+				texture.Width, texture.Height, texture.ArraySize, static_cast<unsigned>(texture.Format), texture.MipLevels,
+				texture.SampleDesc.Count, texture.SampleDesc.Quality, static_cast<unsigned>(texture.Usage),
+				texture.BindFlags, texture.CPUAccessFlags, texture.MiscFlags);
+			ImGui::Text(T(TKEY("point_shadow_pipeline_view"), "Source SRV: dimension=%u format=%u"),
+				static_cast<unsigned>(view.ViewDimension), static_cast<unsigned>(view.Format));
+			if (view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY) {
+				ImGui::Text(T(TKEY("point_shadow_pipeline_view_range"), "Source SRV array: first=%u count=%u mip=%u mip levels=%u"),
+					view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize, view.Texture2DArray.MostDetailedMip, view.Texture2DArray.MipLevels);
+			}
+			const auto& makeShadow = completedProduction.makeShadow;
+			for (size_t index = 1; index < makeShadow.reasons.size(); ++index) {
+				if (makeShadow.reasons[index]) {
+					ImGui::Text(T(TKEY("point_shadow_pipeline_make_reason"), "Frozen MakeShadow %s: rejected=%u"),
+						ParticleShadowDiagnostics::Name(static_cast<ParticleShadowDiagnostics::Reason>(index)), makeShadow.reasons[index]);
+				}
+			}
+			if (makeShadow.first.present) {
+				const auto& sample = makeShadow.first;
+				ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_make_first"), "First frozen rejection: reason=%s light=%p descriptors=%u maps=%u failed part=%u radius=%g bias=%g"),
+					ParticleShadowDiagnostics::Name(sample.reason), reinterpret_cast<void*>(sample.identity),
+					sample.descriptorCount, sample.shadowMapCount, sample.failedPart, sample.radius, sample.bias);
+				for (uint32_t part = 0; part < sample.descriptorCount && part < sample.descriptors.size(); ++part) {
+					const auto& descriptor = sample.descriptors[part];
+					ImGui::Text(T(TKEY("point_shadow_descriptor"), "Descriptor[%u]: target=%u index=%u enabled=%u port=(%d,%d,%d,%d)"),
+						part, descriptor.target, descriptor.slice, descriptor.enabled, descriptor.port[0], descriptor.port[1], descriptor.port[2], descriptor.port[3]);
+				}
+			}
+			ImGui::TextWrapped(T(TKEY("point_shadow_pipeline_consume"), "Completed consume: frame=%u epoch=%llu publication epoch=%llu result=%s candidates=%u accepted=%u"),
+				completedConsume.frame, static_cast<unsigned long long>(completedConsume.epoch),
+				static_cast<unsigned long long>(completedConsume.publicationEpoch), completedConsume.reason, completedConsume.candidates, completedConsume.accepted);
+			ImGui::TreePop();
+		}
+
+		const auto& shadowDiagnostic = globals::features::lightLimitFix.particleShadowDiagnostics;
+		const auto& shadowCapture = shadowDiagnostic.capture;
+		const auto& shadowConsume = shadowDiagnostic.consume;
+		const char* runtime = REL::Module::IsVR() ? "VR" : (REL::Module::IsAE() ? "AE" : "SE");
+		ImGui::Text(T(TKEY("point_shadow_summary"), "Local shadow diagnostics (%s): capture frame=%u called=%u; consume frame=%u called=%u; current=%u"),
+			runtime, shadowCapture.frame, static_cast<unsigned>(shadowCapture.called), shadowConsume.frame,
+			static_cast<unsigned>(shadowConsume.called), globals::state->frameCount);
+		ImGui::Text(T(TKEY("point_shadow_counts"), "Active shadow entries=%u; legacy descriptor captures=%u; duplicate-invalidated=%u; consumer shadow lights=%u; accepted frozen=%u"),
+			shadowCapture.candidates, shadowCapture.captured, shadowCapture.duplicateInvalidations, shadowConsume.candidates, shadowConsume.accepted);
+		if (ImGui::TreeNode(T(TKEY("point_shadow_details"), "Local shadow diagnostic details"))) {
+			ImGui::Text(T(TKEY("point_shadow_calls"), "Calls (total capture/consume)=%llu/%llu; latest-frame capture/consume calls=%u/%u"),
+				static_cast<unsigned long long>(shadowDiagnostic.earlyCalls), static_cast<unsigned long long>(shadowDiagnostic.consumeCalls),
+				shadowCapture.callsInFrame, shadowConsume.callsInFrame);
+			for (size_t index = 1; index < shadowCapture.reasons.size(); ++index) {
+				if (shadowCapture.reasons[index] || shadowConsume.reasons[index])
+					ImGui::Text(T(TKEY("point_shadow_reason"), "%s: capture=%u consume=%u"),
+						ParticleShadowDiagnostics::Name(static_cast<ParticleShadowDiagnostics::Reason>(index)), shadowCapture.reasons[index], shadowConsume.reasons[index]);
+			}
+			auto drawSample = [&](const ParticleShadowDiagnostics::Sample& sample) {
+				if (!sample.present) return;
+				const auto& view = sample.view;
+				ImGui::Text(T(TKEY("point_shadow_view"), "View: present=%u dimension=%u format=%u mip=%u levels=%u; array=%u first=%u count=%u"),
+					static_cast<unsigned>(view.present), view.dimension, view.format, view.mip, view.viewMipLevels,
+					static_cast<unsigned>(view.arrayView), view.firstSlice, view.sliceCount);
+				if (!view.arrayView)
+					ImGui::TextUnformatted(T(TKEY("point_shadow_nonarray"), "Array fields unavailable: SRV is not Texture2DArray."));
+				ImGui::Text(T(TKEY("point_shadow_texture"), "Texture: resource=%u Texture2D=%u width=%u height=%u arraySize=%u format=%u mips=%u samples=%u"),
+					static_cast<unsigned>(view.resourcePresent), static_cast<unsigned>(view.texturePresent), view.width, view.height,
+					view.textureSlices, view.textureFormat, view.textureMipLevels, view.sampleCount);
+				if (!sample.lightPresent) {
+					ImGui::TextUnformatted(T(TKEY("point_shadow_no_light"), "No light descriptor in this failure sample."));
+					return;
+				}
+				ImGui::Text(T(TKEY("point_shadow_light"), "Light=%p; flags D/P/F=%u/%u/%u; mapCount=%u; descriptors=%u; failedPart=%u; radius=%g; bias=%g"),
+					reinterpret_cast<void*>(sample.identity), sample.lightTypeFlags & 1u, (sample.lightTypeFlags >> 1) & 1u, (sample.lightTypeFlags >> 2) & 1u,
+					sample.shadowMapCount, sample.descriptorCount, sample.failedPart, sample.radius, sample.bias);
+				for (size_t index = 0; index < sample.descriptors.size() && index < sample.descriptorCount; ++index) {
+					const auto& descriptor = sample.descriptors[index];
+					ImGui::Text(T(TKEY("point_shadow_descriptor"), "Descriptor[%u]: target=%u index=%u enabled=%u port=(%d,%d,%d,%d)"),
+						static_cast<unsigned>(index), descriptor.target, descriptor.slice, descriptor.enabled,
+						descriptor.port[0], descriptor.port[1], descriptor.port[2], descriptor.port[3]);
+				}
+			};
+			const char* noFailure = T(TKEY("point_shadow_no_failure"), "none (this invocation)");
+			ImGui::Text(T(TKEY("point_shadow_capture_sample"), "Capture first failure: %s"), shadowCapture.first.present ? ParticleShadowDiagnostics::Name(shadowCapture.first.reason) : noFailure);
+			drawSample(shadowCapture.first);
+			ImGui::Text(T(TKEY("point_shadow_consume_sample"), "Consume first failure: %s"), shadowConsume.first.present ? ParticleShadowDiagnostics::Name(shadowConsume.first.reason) : noFailure);
+			drawSample(shadowConsume.first);
+			ImGui::TreePop();
+		}
+
+		DrawTransmittanceDiagnostics();
+
+		ImGui::SeparatorText("Debug Readouts & Probes");
+
+		if (!settings.Enabled)
+			ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f), "Disabled: the readout below is from the last frame that drew.");
+		const int readoutIndex = emitters.empty() ? -1 : std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
+		const float3 worldSource = readoutIndex < 0 ? float3(0.0f, 0.0f, 0.0f) : ResolveWorldOrigin(emitters[readoutIndex]);
+		const float3 sourceToCamera = worldSource - lastCameraPos;
+		const bool readoutAttached = readoutIndex >= 0 && emitters[readoutIndex].attachNode != nullptr;
+		const std::string readoutLabel = readoutIndex < 0 ? std::string() :
+													  emitters[readoutIndex].name + " [" + emitters[readoutIndex].fileName + "]";
+		ImGui::Text("World source%s: (%.2f, %.2f, %.2f)%s%s",
+			readoutLabel.empty() ? "" : (" (" + readoutLabel + ")").c_str(),
+			worldSource.x, worldSource.y, worldSource.z,
+			readoutAttached ? "   [attached: engine node]" : "",
+			(!readoutAttached && sourceOverride) ? "   [override: the probe position below]" : "");
+		ImGui::Text("Camera pos:   (%.2f, %.2f, %.2f)   dEye = %.2f", lastCameraPos.x, lastCameraPos.y, lastCameraPos.z, sourceToCamera.Length());
+
+		float2 sourceNdc{};
+		const bool haveSourceNdc = lastPerFrameValid && ProjectToNdcUploaded(lastPerFrame, sourceToCamera, sourceNdc);
+		if (haveSourceNdc)
+			ImGui::Text("Source screen UV: (%.3f, %.3f)", sourceNdc.x * 0.5f + 0.5f, 0.5f - sourceNdc.y * 0.5f);
+		else
+			ImGui::TextUnformatted("Source screen UV: n/a");
+
+		for (size_t emitterIndex = 0; emitterIndex < emitters.size(); ++emitterIndex) {
+			const auto& emitter = emitters[emitterIndex];
+			if (!emitter.probeParticleValid) {
+				ImGui::Text("  [%u] %s: particle n/a (%u/%u alive in window)", static_cast<uint32_t>(emitterIndex), emitter.fileName.c_str(),
+					emitter.probeAliveInWindow, std::min(emitter.quota, kProbeSlots));
+				continue;
+			}
+			const float3 particleToCamera = emitter.probeParticlePosition - lastCameraPos;
+			float2 particleNdc{};
+			const bool haveParticleNdc = lastPerFrameValid && ProjectToNdcUploaded(lastPerFrame, particleToCamera, particleNdc);
+			if (haveParticleNdc)
+				ImGui::Text("  [%u] %s: particle (%.2f, %.2f, %.2f) dEye = %.2f  UV (%.3f, %.3f)", static_cast<uint32_t>(emitterIndex), emitter.fileName.c_str(),
+					emitter.probeParticlePosition.x, emitter.probeParticlePosition.y, emitter.probeParticlePosition.z,
+					particleToCamera.Length(), particleNdc.x * 0.5f + 0.5f, 0.5f - particleNdc.y * 0.5f);
+			else
+				ImGui::Text("  [%u] %s: particle (%.2f, %.2f, %.2f) dEye = %.2f  UV n/a", static_cast<uint32_t>(emitterIndex), emitter.fileName.c_str(),
+					emitter.probeParticlePosition.x, emitter.probeParticlePosition.y, emitter.probeParticlePosition.z,
+					particleToCamera.Length());
+		}
+
+		ImGui::SeparatorText("Projection Probe / Emission Source Override");
+		ImGui::Combo("Mode", &settings.ProjectionProbe, "Off (shipping)\0Absolute world position\0Camera relative offset\0No camera subtract\0Camera minus world\0No View rotation\0View twice\0Inverse view first\0No billboard (dots)\0World axis billboard\0Emitter centre\0Transpose lateral rows (probe)\0");
+		settings.ProjectionProbe = std::clamp(settings.ProjectionProbe, 0, static_cast<int>(DebugProjectionMode::TransposeLateral));
+
+		ImGui::Combo("Camera Origin", &settings.CameraOriginProbe, "Eye (shadow state, shipping)\0FrameBuffer::CameraPosAdjust (cached)\0WorldRootCamera translation\0");
+		settings.CameraOriginProbe = std::clamp(settings.CameraOriginProbe, 0, static_cast<int>(CameraOriginSource::CameraObject));
+
+		ImGui::Combo("Matrix Source", &settings.MatrixSourceProbe, "Engine pair (cameraView * cameraProj)\0Engine view-projection (one matrix, what the terrain uses)\0");
+		settings.MatrixSourceProbe = std::clamp(settings.MatrixSourceProbe, 0, static_cast<int>(MatrixSource::TerrainViewProj));
+
+		const bool hadSourceOverride = sourceOverride;
+		ImGui::Checkbox("Override Emission Source", &sourceOverride);
+
+		ImGui::DragFloat("Inject X", &settings.InjectX, 1.0f, -1.0e7f, 1.0e7f, "%.1f");
+		ImGui::DragFloat("Inject Y", &settings.InjectY, 1.0f, -1.0e7f, 1.0e7f, "%.1f");
+		ImGui::DragFloat("Inject Z", &settings.InjectZ, 1.0f, -1.0e7f, 1.0e7f, "%.1f");
+
+		if (ImGui::Button("= Camera")) {
+			settings.InjectX = lastCameraPos.x;
+			settings.InjectY = lastCameraPos.y;
+			settings.InjectZ = lastCameraPos.z;
 			sourceOverride = true;
 		}
-	}
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("The player's own reference position - the FollowPlayer emission reference - and switches the emission source over to it. With FollowPlayer already on this changes nothing for the source, which is the correct reading: this button answers \"is the source on the body?\", it does not move it there.");
-	ImGui::SameLine();
-	// The probe position of the emitter the picker has selected, not of the first one:
-	// the button sets a global injection point, and reading another emitter's particle
-	// would move every emitter to a place that has nothing to do with it.
-	const int probeIndex = emitters.empty() ? -1 : std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
-	ImGui::BeginDisabled(probeIndex < 0 || !emitters[probeIndex].probeParticleValid);
-	if (ImGui::Button("= Particle")) {
-		settings.InjectX = emitters[probeIndex].probeParticlePosition.x;
-		settings.InjectY = emitters[probeIndex].probeParticlePosition.y;
-		settings.InjectZ = emitters[probeIndex].probeParticlePosition.z;
-		sourceOverride = true;
-	}
-	ImGui::EndDisabled();
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Copy the last readback particle position into the fields and switch the emission source over to it, so the emitters spawn where the simulation last was. Disabled until a readback has actually produced a live slot: the window readback runs on the diagnostic frames, and a stale position would silently point the source at wherever the cloud used to be.");
-	ImGui::SameLine();
-	if (ImGui::Button("= INI (clear)"))
-		sourceOverride = false;
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Drop back to the INI Position / FollowPlayer source. The three fields keep their values and still drive the projection probe, so the two halves of this block can be compared without retyping anything.");
+		ImGui::SameLine();
+		if (ImGui::Button("= Player")) {
+			if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+				const auto position = player->GetPosition();
+				settings.InjectX = position.x;
+				settings.InjectY = position.y;
+				settings.InjectZ = position.z;
+				sourceOverride = true;
+			}
+		}
+		ImGui::SameLine();
+		const int probeIndex = emitters.empty() ? -1 : std::clamp(attachTargetEmitter, 0, static_cast<int>(emitters.size()) - 1);
+		ImGui::BeginDisabled(probeIndex < 0 || !emitters[probeIndex].probeParticleValid);
+		if (ImGui::Button("= Particle")) {
+			settings.InjectX = emitters[probeIndex].probeParticlePosition.x;
+			settings.InjectY = emitters[probeIndex].probeParticlePosition.y;
+			settings.InjectZ = emitters[probeIndex].probeParticlePosition.z;
+			sourceOverride = true;
+		}
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		if (ImGui::Button("= INI (clear)"))
+			sourceOverride = false;
+		if (hadSourceOverride != sourceOverride)
+			GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 
-	ImGui::Checkbox("Debug: tint particles magenta", &settings.DebugTintMagenta);
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("TEMPORARY probe: RenderPS returns solid magenta for every particle. Whatever turns magenta on screen is what this draw actually produced; anything that stays its own colour is a different draw.");
-
-	ImGui::Checkbox("Clip Probe (GPU position readout)", &clipProbeRequested);
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Publishes where the GPU actually put a particle, so the overlay's second crosshair can be compared with the CPU prediction. It runs on the same 1-in-30 frames as the diagnostic log lines, and it needs a pixel shader variant that writes to a UAV - which costs the particle pass its early-Z rejection - so it is off by default. Session only: it is not saved with the settings.");
-
-	ImGui::Checkbox("Measure On Screen (1 frame in 30)", &screenMeasureRequested);
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Log where the particles actually rasterise, by diffing the main render target before and after the draw on every 30th frame. It costs a full screen resolve and copy each time, so it is off by default; while it is on, the peak cell it logs is the measured position the predicted UV above can be compared against.");
+		ImGui::Checkbox("Debug: tint particles magenta", &settings.DebugTintMagenta);
+		ImGui::Checkbox("Clip Probe (GPU position readout)", &clipProbeRequested);
+		ImGui::Checkbox("Measure On Screen (1 frame in 30)", &screenMeasureRequested);
 
 	if (ImGui::CollapsingHeader(T(TKEY("volume_visibility_tests"), "Volume visibility tests"))) {
 		bool changed = ImGui::Checkbox(T(TKEY("volume_test_sprite_depth"), "Bypass sprite depth compatibility gate"), &volumeVisibilityTests.bypassSpriteDepth);
@@ -4227,10 +4499,7 @@ void GPUParticles::DrawSettings()
 		}
 	}
 
-	if (ImGui::Button(T(TKEY("reload_emitters"), "Reload Emitters")))
-		LoadEmitters(true);
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("%s", T(TKEY("reload_emitters_tooltip"), "Re-read Data\\SKSE\\Plugins\\GPUParticles\\Emitters and reload their textures and point clouds. Clears all existing particles and restarts emission timelines on the next enabled draw, without restarting the game."));
+	}
 }
 
 bool GPUParticles::IsOverlayVisible() const
@@ -4833,7 +5102,7 @@ void GPUParticles::DrawOverlay()
 	//
 	// The earlier engine-function cross has been removed: NiCamera::WorldPtToScreenPt3 was drawn
 	// with the wrong y convention, which only produced a misleading red cross on the floor.
-	if (!settings.Enabled) {
+	if (!settings.Enabled || (!showDebugOverlay && !shadowAnchorDiagnostics.captured)) {
 		return;
 	}
 
@@ -5019,7 +5288,47 @@ void GPUParticles::DrawOverlay()
 void GPUParticles::LoadSettings(json& o_json)
 {
 	InvalidateTransmittance();
-	settings = o_json;
+	// Validate unsigned Mesh fields before nlohmann conversion (negative integers must not wrap).
+	auto effective = o_json;
+	const auto limit = [&](const char* name, uint64_t fallback, uint64_t maximum) {
+		const auto found = effective.find(name);
+		if (found == effective.end()) return;
+		bool valid = found->is_number_unsigned() || (found->is_number_integer() && found->get<int64_t>() > 0);
+		uint64_t value = valid ? found->get<uint64_t>() : 0;
+		if (!valid || !value || value > maximum) { effective[name] = fallback; logger::warn("[GPU Particles] Mesh setting {} invalid; effective={}",name,fallback); }
+	};
+	const Settings defaults;
+	limit("MeshGpuPeakBytes",defaults.MeshGpuPeakBytes,16ull<<30); limit("MeshCpuPeakBytes",defaults.MeshCpuPeakBytes,64ull<<30);
+	limit("MeshFileBytes",defaults.MeshFileBytes,UINT32_MAX); limit("MeshTrianglesPerGroup",defaults.MeshTrianglesPerGroup,1ull<<27);
+	limit("MeshVertices",defaults.MeshVertices,1ull<<27); limit("MeshTriangles",defaults.MeshTriangles,UINT32_MAX/3);
+	limit("MeshMaterials",defaults.MeshMaterials,1024); limit("MeshSubmeshes",defaults.MeshSubmeshes,1024);
+	limit("MeshHierarchyDepth",defaults.MeshHierarchyDepth,64); limit("MeshLineBytes",defaults.MeshLineBytes,16ull<<20);
+	limit("MeshPolygonWork",defaults.MeshPolygonWork,1000000000000ull);
+	if (auto found = effective.find("EnableParticleSceneLighting"); found != effective.end() && !found->is_boolean()) {
+		*found = true;
+		logger::warn("[GPU Particles] EnableParticleSceneLighting must be a boolean; using true");
+	}
+	if (auto found = effective.find("MaxParticleSceneLights"); found != effective.end()) {
+		if (!found->is_number_unsigned() && !found->is_number_integer()) {
+			*found = 64u;
+			logger::warn("[GPU Particles] MaxParticleSceneLights must be an integer; using 64");
+		} else {
+			const int64_t val = found->get<int64_t>();
+			*found = static_cast<uint32_t>(std::clamp<int64_t>(val, 0, 256));
+		}
+	}
+	if (auto found = effective.find("EnableScreenSpaceBounce"); found != effective.end() && !found->is_boolean()) {
+		*found = false;
+		logger::warn("[GPU Particles] EnableScreenSpaceBounce must be a boolean; keeping baseline lighting");
+	}
+	if (auto found = effective.find("TransparentMotionVectors"); found != effective.end() && !found->is_boolean()) {
+		*found = false;
+		logger::warn("[GPU Particles] TransparentMotionVectors must be a boolean; using false");
+	}
+	const bool previousMotionVectors = settings.TransparentMotionVectors;
+	settings = effective;
+	if (previousMotionVectors != settings.TransparentMotionVectors) ClearShaderCache();
+	if (meshRuntime) { meshRuntime->committed = false; particlePoolRebuildPending = true; }
 	// Attachments live in the settings file, so a settings reload (a profile apply, the remote
 	// control, a hand edited file) can change them under definitions that were built earlier.
 	// Re-resolving here keeps the two in step; it is a no-op before the emitters exist.
@@ -5034,7 +5343,10 @@ void GPUParticles::SaveSettings(json& o_json)
 void GPUParticles::RestoreDefaultSettings()
 {
 	InvalidateTransmittance();
+	const bool hadMotionVectors = settings.TransparentMotionVectors;
 	settings = {};
+	if (hadMotionVectors) ClearShaderCache();
+	if (meshRuntime) { meshRuntime->committed = false; particlePoolRebuildPending = true; }
 	ApplyAttachments();
 }
 
@@ -5089,12 +5401,17 @@ void GPUParticles::EnsureDepthStates()
 
 void GPUParticles::SetupResources()
 {
+	nativeBirthVelocityBuffer.reset();
+	nativeBirthVelocityAttempted = false;
+	sceneMotionBlends = {};
 	ResetTransmittance();
 	physicalInputs = {}; physicalMaterialBuffer = nullptr; physicalMaterialCapacity = 0;
 	physicalMaterialScratch.clear();
 	volumeRenderer = {};
-	ClearShaderCache();
+	shaderCacheClearRequested.exchange(false, std::memory_order_acq_rel);
+	ApplyShaderCacheClear();
 	pointLighting = {};
+	sceneLightInject = {};
 	logger::info("[GPU Particles] SetupResources begin");
 	CreateParticleBuffer();
 	// The sort buffers follow the particle buffer: they are sized by the biggest
@@ -5200,12 +5517,8 @@ void GPUParticles::SetupResources()
 	// blend terms stay as they are above, because this pass has no business perturbing
 	// the alpha the rest of the frame accumulates.
 	//
-	// BOTH alpha modes use this one. For a straight alpha sprite it is the same composite
-	// as SRC_ALPHA / INV_SRC_ALPHA: the shader multiplies the colour with the sprite's own
-	// alpha, and the blend adds that product while fading the background by the same alpha.
-	// It is also the only pairing in which the shader can know how a fade has to be applied:
-	// the premultiplied variant and this blend state are bound together, so the two can never
-	// disagree about it (docs/issues/blending-modes.md).
+	// All Alpha spellings use this state with the same premultiplied material output
+	// as Additive. Only the destination factor distinguishes these two operations.
 	blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
 	DX::ThrowIfFailed(globals::d3d::device->CreateBlendState(&blendDesc, premultipliedBlendState.put()));
 
@@ -5251,24 +5564,46 @@ void GPUParticles::SetupResources()
 
 void GPUParticles::Reset()
 {
+	// Present observes pause/suspension even when neither particle update entry ran.
+	const bool paused = globals::game::ui && globals::game::ui->GameIsPaused();
+	if (paused || !settings.Enabled || (globals::state && globals::state->IsMainOrLoadingMenuOpen()))
+		GPUParticlesNativeInputs::Inputs::Get().Invalidate();
+	if (nativeContact) ObserveNativeContactPause(paused);
 	transmittanceConsumer.Invalidate(globals::d3d::context);
-	// Called every frame by State::Reset(), which the IDXGISwapChain::Present hook
-	// (Hooks.cpp) drives for every loaded feature. This feature owns no transient or
-	// resolution dependent resources: the particle buffer and its freelist, the draw list,
-	// the indirect draw arguments, both constant buffers, both blend states,
-	// the emitter texture and the shaders are all fixed size and are (re)created by
-	// SetupResources(), plus by Draw() when the committed capacity changes. CS calls
-	// SetupResources() once during device init and again whenever the render targets
-	// are recreated
-	// (BSShaderRenderTargets::Create -> State::Setup -> ForEachLoadedFeature
-	// "SetupResources"), so rebuilding them here is both unnecessary and harmful:
-	// destroying and recreating the particle buffer plus recompiling the six HLSL
-	// shaders every single frame dropped the frame rate from ~57 to ~13 fps.
+	// Present releases only CPU publications/borrowed producer references. Persistent
+	// buffers/stages are prepared transactionally; resolution-dependent native depth
+	// is matched before geometry and retired by EVENT, never rebuilt on every Reset.
+	if (meshRuntime && meshRuntime->surface) meshRuntime->surface->EndFrame();
+	RetireMeshSunShadowDiagnostics();
 }
 
 void GPUParticles::ClearShaderCache()
 {
+	// The file watcher can ask from another thread while a row upload is in progress.
+	shaderCacheClearRequested.store(true, std::memory_order_release);
+}
+
+void GPUParticles::ApplyShaderCacheClear()
+{
+	meshSunShadow.reset();
+	if (nativeContact) {
+		InvalidateNativeContact(true);
+		nativeContact->attempted = false;
+		nativeContact->publishShaders = {};
+	}
+	if (meshRuntime) {
+		meshRuntime->committed = false;
+		if (meshRuntime->states) meshRuntime->states->Invalidate("shader invalidation requires matched main pool");
+		particlePoolRebuildPending = true;
+	}
+	// Shader identity alone does not change the particle/auxiliary resources or frozen pose.
+	const bool preserveCrossSnapshot = !particlePoolRebuildPending && CrossReady();
 	frameLifecycle.Invalidate();
+	InvalidateRibbon(true);
+	if (preserveCrossSnapshot)
+		crossSnapshotGeneration = frameLifecycle.Generation();
+	else
+		crossSnapshotValid = false;
 	InvalidateTransmittance();
 	volumeRenderer.ClearShaders();
 	ClearTransmittanceShaders();
@@ -5276,19 +5611,65 @@ void GPUParticles::ClearShaderCache()
 	updateShaderCompilationAttempted = false;
 	pointLighting.compilationAttempted = false;
 	pointLighting.shader = nullptr;
+	screenSpaceBounce = {};
+	sceneLightInject.shader = nullptr;
+	sceneLightInject.compilationAttempted = false;
 	// Only drop the compiled shaders here. Draw() recompiles them lazily on the next
 	// frame that actually needs them, which matches how the other features treat
 	// their shader cache and keeps the caller (disk cache clearing, file watcher)
 	// from paying for five HLSL compiles inline.
+	crossEmitCS = nullptr;
+	crossSimulateCS = nullptr;
+	crossRenderVS = nullptr;
+	crossRenderVSSorted = nullptr;
+	crossShaderCompilationAttempted = false;
+	if (!crossAvailable && std::any_of(emitters.begin(), emitters.end(), [](const auto& definition) {
+		return definition.renderMode == RenderMode::CrossBillboard && definition.quota != 0;
+	})) {
+		particlePoolRebuildPending = true;
+		logger::info("[GPU Particles] Cross recovery requests matching main/aux pool rebuild; existing particles will reset");
+	}
 	renderVS = nullptr;
 	renderVSCulled = nullptr;
 	renderVSSorted = nullptr;
 	renderPS = nullptr;
-	renderPSPremultiplied = nullptr;
 	renderPSProbe = nullptr;
-	renderPSPremultipliedProbe = nullptr;
 	simulateCS = nullptr;
 	emitCS = nullptr;
+	meshEmission.Reset();
+	meshSceneCapture.Reset();
+}
+
+void GPUParticles::SyncSceneMeshEmissionTargets()
+{
+	if (!loaded || !settings.Enabled)
+		return;
+	meshSceneCapture.SyncTargets(emitters, settings.FollowPlayer && !sourceOverride);
+}
+
+void GPUParticles::BeginSceneMeshCaptureWindow(bool a_firstPerson)
+{
+	meshSceneCapture.BeginWindow(a_firstPerson);
+}
+
+void GPUParticles::EndSceneMeshCaptureWindow()
+{
+	meshSceneCapture.EndWindow();
+}
+
+void GPUParticles::OnSceneMeshSetupGeometry(const RE::BSShader* a_shader, RE::BSRenderPass* a_pass)
+{
+	meshSceneCapture.OnSetupGeometry(a_shader, a_pass);
+}
+
+void GPUParticles::ClearPendingSceneMeshCapture()
+{
+	meshSceneCapture.ClearPending();
+}
+
+void GPUParticles::OnSceneMeshDrawIndexed(ID3D11DeviceContext* a_context, void (*a_origDraw)(ID3D11DeviceContext*, UINT, UINT, INT), UINT a_count, UINT a_start, INT a_base)
+{
+	meshSceneCapture.OnDrawIndexed(a_context, meshEmission, a_origDraw, a_count, a_start, a_base);
 	cullCS = nullptr;
 	sortBuildCS = nullptr;
 	sortHistogramCS = nullptr;
@@ -5300,11 +5681,31 @@ void GPUParticles::ClearShaderCache()
 
 void GPUParticles::DataLoaded()
 {
+	(void)GPUParticlesNativeInputs::Inputs::Get().Install();
+	meshDataLoaded = true;
 	LoadEmitters(true);
 }
 
+#include "GPUParticlesCrossRuntime.h"
+#include "GPUParticlesReloadTrace.h"
+#include "GPUParticlesRibbonRuntime.h"
+#include "GPUParticlesRibbonRender.h"
+#include "GPUParticlesMeshIntegration.h"
+#include "GPUParticlesMeshSurfaceRuntime.h"
+#include "GPUParticlesSunShadowRuntime.h"
+#include "GPUParticlesContactRuntime.h"
+#include "GPUParticlesScreenSpaceBounce.h"
+
 void GPUParticles::CreateParticleBuffer()
 {
+	if (meshMainGeneration == UINT64_MAX) throw std::overflow_error("Mesh main generation exhausted");
+	++meshMainGeneration;
+	if (meshRuntime && meshRuntime->states) { meshRuntime->states->Invalidate("main pool rebuilt"); meshRuntime->committed = false; }
+	InvalidateRibbon(true);
+	crossAvailable = false;
+	crossSnapshotValid = false;
+	crossStateBuffer = nullptr;
+	crossEmitterBuffer = nullptr;
 	frameLifecycle.Invalidate();
 	InvalidateTransmittance();
 	// Creation replaces members incrementally. A failure must never admit a partial
@@ -5318,6 +5719,7 @@ void GPUParticles::CreateParticleBuffer()
 	// so a settings or emitter change cannot leave them out of step part way through
 	// the function.
 	const uint32_t totalSlots = ComputeTotalSlots();
+	if (nativeContactSlots == 0) RetireNativeContact();
 	// One freelist head per emitter, see docs/particle-emission-pool.md section 3.4.
 	const uint32_t emitterCount = std::max<uint32_t>(1u, static_cast<uint32_t>(emitters.size()));
 
@@ -5333,6 +5735,7 @@ void GPUParticles::CreateParticleBuffer()
 		particleProbeStaging = nullptr;
 		bufferCapacity = 0;
 		bufferEmitterCount = static_cast<uint32_t>(emitters.size());
+		CreateCrossResources(); // Also releases all optional Cross objects when C=0.
 		particlePoolRebuildPending = false;
 		return;
 	}
@@ -5511,6 +5914,13 @@ void GPUParticles::CreateParticleBuffer()
 	// separately from the slot count: an emitter added without the total changing still
 	// needs a head of its own.
 	bufferEmitterCount = emitterCount;
+	CreateCrossResources();
+	if (meshRuntime && meshRuntime->mainAdditionalBytes) {
+		meshRuntime->matchedMain[0].copy_from(particleBuffer->resource.get());
+		meshRuntime->matchedMain[1].copy_from(deadListBuffer->resource.get());
+		meshRuntime->matchedMain[2].copy_from(deadCountBuffer->resource.get());
+		meshRuntime->matchedMain[3].copy_from(deadCountStaging->resource.get());
+	}
 	particlePoolRebuildPending = false;
 }
 
@@ -5518,11 +5928,8 @@ void GPUParticles::CreateSortResources()
 {
 	// The sort runs on one render group at a time, so its buffers have to be as
 	// large as the biggest group - not as large as the pool. A group holds the
-	// particles of the emitters that share its draw, and with the cross emitter
-	// shared list that is the sum of their quotas.
-	// That size can be much larger than the biggest single emitter's quota:
-	// every emitter that shares a blend mode and a depth state ends up in the
-	// same group, so the lists grow with the number of emitters in it.
+	// particles and Ribbon segments of all Alpha emitters with the same effective
+	// depth state, so an individual emitter's quota is not a safe capacity bound.
 	uint32_t maxEntries = 0;
 	for (const auto& group : renderGroups)
 		maxEntries = std::max(maxEntries, group.totalEntries);
@@ -5591,8 +5998,9 @@ void GPUParticles::CreateSortResources()
 	binDesc.StructureByteStride = sizeof(uint32_t);
 	binDesc.ByteWidth = static_cast<UINT>(sizeof(uint32_t) * kSortBinCount);
 
-	auto bins = eastl::make_unique<Buffer>(binDesc, nullptr, "GPUParticles::SortBins");
-	auto ranks = eastl::make_unique<Buffer>(binDesc, nullptr, "GPUParticles::SortRank");
+	eastl::unique_ptr<Buffer> bins, ranks;
+	const bool keepBins = GPUParticlesMesh::Integration::FixedSortBuffersReusable(globals::d3d::device,sortBinBuffer.get(),sortRankBuffer.get(),kSortBinCount);
+	if(!keepBins){bins=eastl::make_unique<Buffer>(binDesc,nullptr,"GPUParticles::SortBins");ranks=eastl::make_unique<Buffer>(binDesc,nullptr,"GPUParticles::SortRank");}
 
 	D3D11_SHADER_RESOURCE_VIEW_DESC binSrvDesc{};
 	binSrvDesc.Format = DXGI_FORMAT_UNKNOWN;
@@ -5607,16 +6015,13 @@ void GPUParticles::CreateSortResources()
 	binUavDesc.Buffer.NumElements = kSortBinCount;
 	binUavDesc.Buffer.Flags = 0;
 
-	bins->CreateSRV(binSrvDesc);
-	bins->CreateUAV(binUavDesc);
-	ranks->CreateUAV(binUavDesc);
+	if(!keepBins){bins->CreateSRV(binSrvDesc);bins->CreateUAV(binUavDesc);ranks->CreateUAV(binUavDesc);}
 
 	// Everything is there: the members change now.
 	sortSlotBuffer = std::move(slots);
 	sortKeyBuffer = std::move(keys);
 	sortSortedSlotBuffer = std::move(sorted);
-	sortBinBuffer = std::move(bins);
-	sortRankBuffer = std::move(ranks);
+	if(!keepBins){sortBinBuffer=std::move(bins);sortRankBuffer=std::move(ranks);}
 	sortCapacity = maxEntries;
 }
 
@@ -5684,6 +6089,9 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 	auto context = globals::d3d::context;
 	if (!context || a_group.totalEntries == 0)
 		return;
+	if(a_group.hasMesh)for(auto index:a_group.emitters)if(!MeshSortEmitterCB(index) || (emitters[index].renderMode==RenderMode::Ribbon && !MeshSortRibbonOutputCB(index)))throw std::runtime_error("Mesh sort publication unavailable before submission");
+	std::optional<GPUParticlesRibbon::ProducerBindings> ribbonSortBindings;
+	if(ribbonConsumer.ready)ribbonSortBindings.emplace(context,std::array<ID3D11Resource*,5>{sortSlotBuffer->resource.get(),sortKeyBuffer->resource.get(),sortSortedSlotBuffer->resource.get(),sortBinBuffer->resource.get(),sortRankBuffer->resource.get()});
 
 	// The compute stage's bindings are not covered by the post FX backup, and D3D11
 	// refuses to have one buffer bound as an unordered access view while another pass
@@ -5718,9 +6126,11 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 	// already published.
 	for (uint32_t emitterIndex : a_group.emitters) {
 		const auto& definition = emitters[emitterIndex];
-		emitterCB->Update(BuildEmitterData(definition, definition.previousWorldPosition, emitterIndex, definition.slotBase, 0));
-
-		const uint32_t groups = (definition.quota + kSortThreadGroupSize - 1) / kSortThreadGroupSize;
+		if (!a_group.hasMesh && !ribbonConsumer.ready) emitterCB->Update(BuildEmitterData(definition, definition.previousWorldPosition, emitterIndex, definition.slotBase, 0));
+		ID3D11Buffer* preparedEmitter = a_group.hasMesh ? MeshSortEmitterCB(emitterIndex) : ribbonConsumer.ready ? ribbonConsumer.emitters[emitterIndex]->CB() : emitterCB->CB();
+		const bool ribbon = definition.renderMode == RenderMode::Ribbon;
+		const uint32_t entries = ribbon ? ribbonRuntime.flows[definition.ribbonDense].data.ranges.y * definition.ribbon.subdivisions : definition.quota;
+		const uint32_t groups = (entries + kSortThreadGroupSize - 1) / kSortThreadGroupSize;
 
 		// Pass 1: the slot list and the distance key of every entry. The entries go
 		// into the group's list at this emitter's own offset inside it.
@@ -5728,12 +6138,16 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 			clearComputeState();
 			ID3D11UnorderedAccessView* views[] = { sortSlotBuffer->uav.get(), sortKeyBuffer->uav.get() };
 			context->CSSetUnorderedAccessViews(0, 2, views, nullptr);
-			ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get() };
-			context->CSSetShaderResources(0, 1, particleViews);
-			ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+			ID3D11Buffer* constantBuffers[] = { preparedEmitter, perFrameCB->CB() };
 			context->CSSetConstantBuffers(0, 2, constantBuffers);
-			context->CSSetShader(sortBuildCS.get(), nullptr, 0);
-			context->Dispatch(groups, 1, 1);
+			if(ribbon){
+				ID3D11ShaderResourceView* inputs[]{ribbonRuntime.endpoints->srv.get(),ribbonRuntime.segments->srv.get()};context->CSSetShaderResources(0,2,inputs);
+				ID3D11Buffer* ribbonConstants[]{ribbonConsumer.configurations[definition.ribbonDense]->CB(),a_group.hasMesh?MeshSortRibbonOutputCB(emitterIndex):ribbonConsumer.outputs[definition.ribbonDense]->CB()};context->CSSetConstantBuffers(3,2,ribbonConstants);
+				context->CSSetShader(ribbonConsumer.sort.get(),nullptr,0);context->Dispatch(std::min(groups,1024u),(groups+1023u)/1024u,1);
+			}else{
+				ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get() };context->CSSetShaderResources(0, 1, particleViews);
+				context->CSSetShader(sortBuildCS.get(), nullptr, 0);context->Dispatch(groups,1,1);
+			}
 		}
 
 		// Pass 2: how many entries fall into each distance bin.
@@ -5743,7 +6157,7 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 			context->CSSetUnorderedAccessViews(0, 1, views, nullptr);
 			ID3D11ShaderResourceView* keyViews[] = { sortKeyBuffer->srv.get() };
 			context->CSSetShaderResources(0, 1, keyViews);
-			ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+			ID3D11Buffer* constantBuffers[] = { preparedEmitter, perFrameCB->CB() };
 			context->CSSetConstantBuffers(0, 2, constantBuffers);
 			context->CSSetShader(sortHistogramCS.get(), nullptr, 0);
 			context->Dispatch(groups, 1, 1);
@@ -5764,16 +6178,18 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 	// were cleared above, before the group's first emitter ran.
 	for (uint32_t emitterIndex : a_group.emitters) {
 		const auto& definition = emitters[emitterIndex];
-		emitterCB->Update(BuildEmitterData(definition, definition.previousWorldPosition, emitterIndex, definition.slotBase, 0));
-
-		const uint32_t groups = (definition.quota + kSortThreadGroupSize - 1) / kSortThreadGroupSize;
+		if (!a_group.hasMesh && !ribbonConsumer.ready) emitterCB->Update(BuildEmitterData(definition, definition.previousWorldPosition, emitterIndex, definition.slotBase, 0));
+		ID3D11Buffer* preparedEmitter = a_group.hasMesh ? MeshSortEmitterCB(emitterIndex) : ribbonConsumer.ready ? ribbonConsumer.emitters[emitterIndex]->CB() : emitterCB->CB();
+		const bool ribbon = definition.renderMode == RenderMode::Ribbon;
+		const uint32_t entries = ribbon ? ribbonRuntime.flows[definition.ribbonDense].data.ranges.y * definition.ribbon.subdivisions : definition.quota;
+		const uint32_t groups = (entries + kSortThreadGroupSize - 1) / kSortThreadGroupSize;
 
 		clearComputeState();
 		ID3D11UnorderedAccessView* views[] = { sortRankBuffer->uav.get(), sortSortedSlotBuffer->uav.get() };
 		context->CSSetUnorderedAccessViews(0, 2, views, nullptr);
 		ID3D11ShaderResourceView* readViews[] = { sortKeyBuffer->srv.get(), sortSlotBuffer->srv.get(), sortBinBuffer->srv.get() };
 		context->CSSetShaderResources(0, 3, readViews);
-		ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+		ID3D11Buffer* constantBuffers[] = { preparedEmitter, perFrameCB->CB() };
 		context->CSSetConstantBuffers(0, 2, constantBuffers);
 		context->CSSetShader(sortScatterCS.get(), nullptr, 0);
 		context->Dispatch(groups, 1, 1);
@@ -5913,7 +6329,7 @@ void GPUParticles::CreateShaders()
 	//
 	// The features are loaded before the resources are set up, so their state is final
 	// by the time the shaders are compiled.
-	std::vector<std::pair<const char*, const char*>> lightingDefines;
+	std::vector<std::pair<const char*, const char*>> lightingDefines{ { "GPUPARTICLES_SCENE_VOLUMETRIC_FOG", "1" } };
 	if (globals::features::ibl.loaded)
 		lightingDefines.push_back({ "IBL", nullptr });
 	if (globals::features::screenSpaceGI.loaded)
@@ -5923,24 +6339,13 @@ void GPUParticles::CreateShaders()
 	if (globals::features::skylighting.loaded && globals::features::skylighting.texProbeArray)
 		lightingDefines.push_back({ "SKYLIGHTING", nullptr });
 
+	// The clip probe owns u1/u2 and must not request SV_Target1.
+	auto probeDefines = lightingDefines;
+	probeDefines.emplace_back("GPUPARTICLES_CLIP_PROBE", "1");
+	if (settings.TransparentMotionVectors)
+		lightingDefines.emplace_back("GPUPARTICLES_TRANSPARENT_MOTION", "1");
 	renderPS.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderPS.hlsl", lightingDefines, "ps_5_0")));
-	// The same file compiled with the premultiplied sprite output enabled. One file for
-	// both, like the two RenderVS variants above, so the sprite maths cannot drift apart
-	// (docs/particle-emission-pool.md section 14).
-	std::vector<std::pair<const char*, const char*>> premultipliedDefines = lightingDefines;
-	premultipliedDefines.push_back({ "GPUPARTICLES_PREMULTIPLIED", "1" });
-	renderPSPremultiplied.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderPS.hlsl", premultipliedDefines, "ps_5_0")));
-	// The clip probe variants: the same file with the probe's UAV writes compiled in. A pixel
-	// shader that writes to a UAV costs the whole pass its early-Z rejection, so the probe
-	// lives in a variant of its own and is only bound on the frames somebody asked for it
-	// (docs/issues/performance.md).
-	std::vector<std::pair<const char*, const char*>> probeDefines = lightingDefines;
-	probeDefines.push_back({ "GPUPARTICLES_CLIP_PROBE", "1" });
 	renderPSProbe.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderPS.hlsl", probeDefines, "ps_5_0")));
-	std::vector<std::pair<const char*, const char*>> premultipliedProbeDefines = lightingDefines;
-	premultipliedProbeDefines.push_back({ "GPUPARTICLES_PREMULTIPLIED", "1" });
-	premultipliedProbeDefines.push_back({ "GPUPARTICLES_CLIP_PROBE", "1" });
-	renderPSPremultipliedProbe.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderPS.hlsl", premultipliedProbeDefines, "ps_5_0")));
 //	cullCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\CullCS.hlsl", {}, "cs_5_0")));
 	// The four sort passes (docs/design/depth-sorting.md): build the list and the keys,
 	// count the bins, turn the counts into offsets, scatter the list into order.
@@ -5963,14 +6368,9 @@ void GPUParticles::CreateShaders()
 
 	if (!renderVS || !renderPS || !simulateCS || !emitCS)
 		logger::error("[GPU Particles] One or more shaders failed to compile, the feature will not draw");
-	// Optional variant: losing only this one costs the premultiplied emitters their blend
-	// mode (Draw() falls back to additive for them), so it is a warning, not a failure.
-	if (!renderPSPremultiplied)
-		logger::warn("[GPU Particles] RenderPS premultiplied variant failed to compile; emitters asking for BlendMode = Alpha or Premultiplied will draw additively");
-	// The clip probe is a diagnostic: losing it costs the GPU position readout and nothing
-	// else, so it is a warning rather than a failure.
-	if (!renderPSProbe || !renderPSPremultipliedProbe)
-		logger::warn("[GPU Particles] RenderPS clip probe variants failed to compile; the GPU position readout is unavailable");
+	// The clip probe is a diagnostic: losing it costs the GPU position readout and nothing else.
+	if (!renderPSProbe)
+		logger::warn("[GPU Particles] RenderPS clip probe failed to compile; the GPU position readout is unavailable");
 	// The sort is optional in the same way: without it the alpha and premultiplied
 	// emitters draw additively, which is wrong but stable. The additive ones are
 	// unaffected either way, so a missing sort never costs the whole feature.
@@ -5986,9 +6386,7 @@ void GPUParticles::CreateShaders()
 		renderVSCulled = nullptr;
 		renderVSSorted = nullptr;
 		renderPS = nullptr;
-		renderPSPremultiplied = nullptr;
 		renderPSProbe = nullptr;
-		renderPSPremultipliedProbe = nullptr;
 		cullCS = nullptr;
 		sortBuildCS = nullptr;
 		sortHistogramCS = nullptr;
@@ -6176,6 +6574,7 @@ void GPUParticles::DrawForPostProcess(RE::RENDER_TARGET a_target)
 	} catch (...) {
 		logger::error("[GPU Particles] The post processing draw failed with an unknown error; the frame continues without the particles");
 	}
+	FinishMeshSunShadowCapture();
 	// Separate consumer: sprite/Volume/camera/point-light failures must not hide a valid L4 field.
 	DrawTransmittanceDiagnostic(main.RTV);
 }
@@ -6216,7 +6615,8 @@ bool GPUParticles::PrepareParticleUpdate()
 	// Reloading the emitters re-clamps every INI slot count against the new capacity,
 	// which is what lets raising it also un-truncate an emitter that asks for more
 	// particles.
-	if (particlePoolRebuildPending || bufferCapacity != ComputeTotalSlots() || bufferEmitterCount != static_cast<uint32_t>(emitters.size())) {
+	if (particlePoolRebuildPending || quotaCapacity != GetParticleCapacity() || bufferCapacity != ComputeTotalSlots() ||
+		bufferEmitterCount != static_cast<uint32_t>(emitters.size())) {
 		particlePoolRebuildPending = true;
 		// Re-run the FCFS allocation first: it re-reads ParticleCapacity and hands every
 		// emitter a fresh quota, so the slot ranges the buffers are rebuilt from match the
@@ -6249,14 +6649,21 @@ bool GPUParticles::PrepareParticleUpdate()
 //		}
 	}
 
-	if (emitters.empty() || !particleBuffer || !deadListBuffer || !deadCountBuffer || !emitterCB || !perFrameCB)
+	PrepareRibbonResources();
+	PrepareMeshResources();
+	if (emitters.empty() || !emitterCB || !perFrameCB)
 		return false;
 
 	BuildRenderGroups();
+	updatedSlotCount = std::min(ComputeTotalSlots(), bufferCapacity);
+	if (updatedSlotCount == 0)
+		return ribbonRuntime.available;
+	if (!particleBuffer || !deadListBuffer || !deadCountBuffer)
+		return false;
 	if (!simulateCS || !emitCS)
 		CreateUpdateShaders();
-	updatedSlotCount = std::min(ComputeTotalSlots(), bufferCapacity);
-	return updatedSlotCount != 0 && simulateCS && emitCS;
+	CreateCrossShaders();
+	return simulateCS && emitCS;
 }
 
 void GPUParticles::SynchronizePausedSources()
@@ -6267,32 +6674,133 @@ void GPUParticles::SynchronizePausedSources()
 	}
 }
 
+RE::ObjectRefHandle GPUParticles::NativeEmitterSource(const EmitterDefinition& definition) const
+{
+	if (definition.attachNode) {
+		auto owner = definition.attachOwner.get();
+		return owner && owner->Get3D() == definition.attachRootIdentity ? definition.attachOwner : RE::ObjectRefHandle{};
+	}
+	if (settings.FollowPlayer && !sourceOverride) {
+		if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->IsHandleValid())
+			return player->GetHandle();
+	}
+	return {};
+}
+
 void GPUParticles::AdvanceParticles(float deltaTime)
 {
+	const bool nativeEvents = std::any_of(emitters.begin(), emitters.end(), [](const auto& emitter) {
+		return emitter.quota && emitter.burstCount && emitter.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None;
+	});
+	const bool nativeVelocity = std::any_of(emitters.begin(), emitters.end(), [](const auto& emitter) {
+		return emitter.quota && emitter.sourceVelocityScale != 0.0f;
+	});
+	const auto scene = nativeEvents || nativeVelocity ? GPUParticlesContact::CurrentScene() : GPUParticlesContact::Scene{};
+	auto& nativeInputs = GPUParticlesNativeInputs::Inputs::Get();
+	if (scene) {
+		const auto updateThread = REX::W32::GetCurrentThreadId();
+		static uint32_t reportedThread = 0;
+		if (std::exchange(reportedThread, updateThread) != updateThread) {
+			const auto mainThread = nativeInputs.GameThreadID();
+			logger::info("[GPU Particles] Native emitter inputs: installed={} main_thread={} update_thread={} actor_read_allowed={}",
+				mainThread != 0, mainThread, updateThread, mainThread == updateThread);
+		}
+	}
+	const auto native = nativeInputs.BeginUpdate(
+		{ frameLifecycle.Generation(), scene.epoch, scene.cell, scene.worldspace }, deltaTime > 0.0f, nativeEvents);
+	if ((nativeContactSlots != 0 || nativeContact) && !PrepareNativeContactFrame(deltaTime, false))
+		throw std::runtime_error("native collision publication revoked before pool recovery");
 	auto context = globals::d3d::context;
 	auto* profiler = globals::profiler;
+	if (meshSceneCapture.HasActiveTargets())
+		meshSceneCapture.FinalizeForEmit(globals::d3d::device, context, meshEmission);
 	const bool diagnosticFrame = updatePanelVisible && (updateTiming.frameIndex % 30) == 0;
 	for (size_t emitterIndex = 0; emitterIndex < emitters.size(); ++emitterIndex) {
 		auto& definition = emitters[emitterIndex];
 		const uint32_t quota = definition.quota;
+		const bool isRibbon = definition.renderMode == RenderMode::Ribbon;
+		if (isRibbon && (definition.ribbon.source == GPUParticlesRibbon::SourceKind::SourceHistory ||
+			!ribbonRuntime.available || definition.ribbonDense >= ribbonRuntime.flows.size() ||
+			ribbonRuntime.flows[definition.ribbonDense].data.publication.x != globals::state->frameCount))
+			continue;
+		const bool isMesh = definition.renderMode == RenderMode::Mesh;
+		const bool opaqueMesh = isMesh && definition.blendMode == BlendMode::Opaque;
+		const GPUParticlesMesh::Motion::Identity motionIdentity{meshMainGeneration,
+			meshRuntime ? meshRuntime->generation : 0, globals::state->frameCount, updateTiming.frameIndex};
+		const bool updateMesh = isMesh && MeshReady(static_cast<uint32_t>(emitterIndex)) &&
+			(!opaqueMesh || (meshRuntime->motion && meshRuntime->motion->Ready(motionIdentity)));
+		if (isMesh && !updateMesh) { definition.pendingManualBursts = 0; definition.lastSpawnCount = 0; continue; }
+		std::optional<GPUParticlesRibbon::ProducerBindings> meshBindings;
+		if (updateMesh) meshBindings.emplace(context, std::array<ID3D11Resource*, 5>{particleBuffer->resource.get(), deadListBuffer->resource.get(), deadCountBuffer->resource.get(), meshRuntime->states->WritableResources()[0],
+			opaqueMesh ? meshRuntime->motion->WritableResources()[0] : nullptr});
+		const bool isCross = definition.renderMode == RenderMode::CrossBillboard;
+		bool updateCross = isCross && quota != 0 && CrossReady();
+		if (updateCross) {
+			try {
+				crossEmitterCB->Update(crossSnapshot[emitterIndex]);
+				ID3D11Buffer* crossConstant = crossEmitterCB->CB();
+				context->CSSetConstantBuffers(2, 1, &crossConstant);
+				ID3D11UnorderedAccessView* crossOutput = crossStateBuffer->uav.get();
+				context->CSSetUnorderedAccessViews(3, 1, &crossOutput, nullptr);
+			} catch (const std::exception& error) {
+				crossAvailable = false;
+				updateCross = false;
+				logger::error("[GPU Particles] Cross emitter upload failed: {}; Cross disabled until matching pool rebuild", error.what());
+			}
+		}
 
 		// Manual bursts are taken before the starvation check below, so a trigger aimed at
 		// an emitter the pool starved is dropped instead of piling up until the pool frees
 		// up. That is the same "truncated, never queued" rule every other over budget spawn
 		// follows here (section 5.4). Taking it as a count rather than a flag is what lets
 		// three triggers in one frame still produce three bursts.
-		const uint32_t manualBursts = definition.pendingManualBursts;
-		definition.pendingManualBursts = 0;
+		const auto source = quota && (definition.sourceVelocityScale != 0.0f ||
+			(definition.burstCount && definition.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None)) ?
+			NativeEmitterSource(definition) : RE::ObjectRefHandle{};
+		// Notices collected before a Ribbon's automatic rebind cannot target that new node.
+		const uint32_t sceneEventBursts = definition.burstCount && !(isRibbon && definition.ribbonSourceRebound) ?
+			native.ManualBursts(definition.triggerEvent, source) : 0;
+		const auto manualBursts = static_cast<uint32_t>(std::min<uint64_t>(uint64_t(definition.pendingManualBursts) + sceneEventBursts, UINT32_MAX));
+		if (definition.contactBase == UINT32_MAX) definition.pendingManualBursts = 0;
 
 		if (quota == 0)
 			continue;
+
+		if (definition.contactBase != UINT32_MAX) {
+			const auto nativeSource = native.TicketFor(source);
+			definition.nativeContactBursts.Observe(nativeSource, sceneEventBursts);
+			const uint32_t index = static_cast<uint32_t>(emitterIndex);
+			if (updateMesh && nativeContact && nativeContact->ready) {
+				// BindEmitter validates the three *bound* main-pool identities, even
+				// though the CPU-owned contact shader never accesses the freelist output.
+				ID3D11UnorderedAccessView* main[]{ particleBuffer->uav.get(), deadListBuffer->uav.get(), deadCountBuffer->uav.get() };
+				context->CSSetUnorderedAccessViews(0, 3, main, nullptr);
+			}
+			const bool publish = nativeContact && nativeContact->ready &&
+				nativeContact->ready->HasInput(definition.contactInput, definition.contactBase, quota);
+			const bool matched = !publish || !updateMesh || (meshRuntime->states->BindEmitter(context, index, meshMainGeneration, updateTiming.frameIndex) &&
+				(!opaqueMesh || meshRuntime->motion->BindEmitter(context, index, motionIdentity)));
+			if ((!isCross || updateCross) && matched)
+				AdvanceNativeContactEmitter(definition, index, opaqueMesh ? 3u : updateMesh ? 2u : updateCross ? 1u : 0u, deltaTime,
+					native.InheritedVelocity(source, definition.sourceVelocityScale), nativeSource);
+			if (updateCross) {
+				ID3D11UnorderedAccessView* empty = nullptr;
+				ID3D11Buffer* emptyConstant = nullptr;
+				context->CSSetUnorderedAccessViews(3, 1, &empty, nullptr);
+				context->CSSetConstantBuffers(2, 1, &emptyConstant);
+			}
+			continue;
+		}
 
 		// CPU side emission state, all of it per emitter. The origin is resolved in
 		// world space because that is the space the shaders interpolate between
 		// (section 4.2), and the recorded previous origin is one frame behind on
 		// purpose: EmitterData carries that value, so the block has to be uploaded
 		// before it is replaced.
-		const float3 worldOrigin = ResolveWorldOrigin(definition);
+		const auto* ribbonData = isRibbon ? &ribbonRuntime.flows[definition.ribbonDense].data : nullptr;
+		const float3 worldOrigin = ribbonData ? float3(ribbonData->currentSource.x, ribbonData->currentSource.y, ribbonData->currentSource.z) : ResolveWorldOrigin(definition);
+		if (ribbonData)
+			definition.previousWorldPosition = float3(ribbonData->previousSource.x, ribbonData->previousSource.y, ribbonData->previousSource.z);
 		if (!definition.emitterInitialized) {
 			// First frame, or the first frame after the emitters were reloaded: prev == cur
 			// makes the interpolation degenerate to "spawn at the current origin", instead
@@ -6312,20 +6820,48 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 		// maxSpawnPerFrame, while a burst is a discrete event that only the quota may
 		// clip. Their sum is what EmitCS.hlsl dispatches over, and it must stay inside
 		// this emitter's own slot range, so the quota clamps the total.
-		const uint32_t rateCount = ComputeSpawnCount(definition, deltaTime, travelDistance, quota);
+		const float emissionArea = definition.spawnRateArea > 0.0f ? ResolveEmissionSurfaceArea(definition, emitterIndex) : 0.0f;
+		uint64_t ribbonLogicalRate = 0;
+		if (isRibbon) {
+			float accumulator = definition.emissionAccumulator;
+			if (deltaTime > 0.0f) accumulator += std::max(definition.spawnRate, 0.0f) * deltaTime;
+			if (deltaTime > 0.0f && emissionArea > 0.0f && definition.spawnRateArea > 0.0f) accumulator += definition.spawnRateArea * emissionArea * deltaTime;
+			if (travelDistance > 0.0f) accumulator += std::max(definition.spawnRateDistance, 0.0f) * travelDistance;
+			const double whole = std::floor(double(accumulator));
+			if (!std::isfinite(whole) || whole < 0 || whole >= double(UINT64_MAX)) {
+				InvalidateRibbon(false);
+				continue;
+			}
+			ribbonLogicalRate = static_cast<uint64_t>(whole);
+		}
+		const uint32_t rateCount = ComputeSpawnCount(definition, deltaTime, travelDistance, quota, emissionArea);
 		const uint32_t autoBurst = UpdateBurst(definition, deltaTime);
 		// Manual bursts ride on top of whatever the interval owed. burstCycles deliberately
 		// does not gate them: that counter paces the automatic schedule, and a swing that
 		// happens now must not be swallowed because the schedule ran out (section 7.4).
 		const uint64_t manualBurst = static_cast<uint64_t>(manualBursts) * static_cast<uint64_t>(definition.burstCount);
 		const uint64_t requested = static_cast<uint64_t>(rateCount) + static_cast<uint64_t>(autoBurst) + manualBurst;
-		const uint32_t spawnCount = static_cast<uint32_t>(std::min<uint64_t>(requested, quota));
+		uint32_t spawnCount = isCross && !updateCross ? 0u : static_cast<uint32_t>(std::min<uint64_t>(requested, quota));
+		if (isRibbon && (manualBurst > UINT64_MAX - autoBurst || ribbonLogicalRate > UINT64_MAX - manualBurst - autoBurst)) {
+			InvalidateRibbon(false);
+			continue;
+		}
+		const bool updateRibbon = isRibbon && BeginRibbonBirths(definition, ribbonLogicalRate + autoBurst + manualBurst, spawnCount);
 		// Panel readout: what this emitter actually got to spawn once the quota had its say,
 		// which is what makes "the pool capped me" visible next to the live count below.
 		definition.lastSpawnCount = spawnCount;
 
 		const EmitterData emitterData = BuildEmitterData(definition, worldOrigin, static_cast<uint32_t>(emitterIndex), definition.slotBase, spawnCount);
-		emitterCB->Update(emitterData);
+		if (isRibbon || isMesh) {
+			try { emitterCB->Update(emitterData); }
+			catch (...) {
+				if (isMesh) meshRuntime->states->Invalidate("Mesh main-emitter upload failed");
+				else { InvalidateRibbon(false); RibbonProduction::Unbind(context); }
+				continue;
+			}
+		} else {
+			emitterCB->Update(emitterData);
+		}
 		// What was actually uploaded for this emitter, next to the origin it was built from. The
 		// block deliberately carries the PREVIOUS origin (section 4.2), so printing both turns
 		// "the source moved" and "the emitter teleported" into one line each instead of two
@@ -6358,24 +6894,98 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 
 		// Pass 1a: hand this frame's spawns to the pool. Skipped when nothing is due, which
 		// is the common case for an emitter whose spawn rate is below one particle per frame.
+		bool boundMeshEmission = false;
 		if (spawnCount > 0) {
 			profiler->BeginPass("GPUParticles::Emit");
 
-			context->CSSetShader(emitCS.get(), nullptr, 0);
+			context->CSSetShader(opaqueMesh ? meshRuntime->motion->EmitShader() : updateMesh ? meshRuntime->states->EmitShader() : updateRibbon ? ribbonRuntime.emit.get() : updateCross ? crossEmitCS.get() : emitCS.get(), nullptr, 0);
 
 			// Slots 0-2 match the declarations in EmitCS.hlsl: the particles, then the
 			// freelist and its per emitter stack pointers.
 			ID3D11UnorderedAccessView* emitViews[] = { particleBuffer->uav.get(), deadListBuffer->uav.get(), deadCountBuffer->uav.get() };
 			context->CSSetUnorderedAccessViews(0, 3, emitViews, nullptr);
+			if (updateMesh && !meshRuntime->states->BindEmitter(context, static_cast<uint32_t>(emitterIndex), meshMainGeneration, updateTiming.frameIndex)) { profiler->EndPass(); continue; }
+			if (opaqueMesh && !meshRuntime->motion->BindEmitter(context, static_cast<uint32_t>(emitterIndex), motionIdentity)) { profiler->EndPass(); continue; }
 
 			ID3D11Buffer* emitConstantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
 			context->CSSetConstantBuffers(0, 2, emitConstantBuffers);
+			ID3D11Buffer* nativeVelocityConstants = nullptr;
+			const auto velocity = native.InheritedVelocity(source, definition.sourceVelocityScale);
+			if (velocity != GPUParticlesNativeInputs::Velocity{}) {
+				try {
+					if (!nativeBirthVelocityAttempted) {
+						nativeBirthVelocityAttempted = true;
+						nativeBirthVelocityBuffer = std::make_unique<ConstantBuffer>(ConstantBufferDesc<float4>(), "GPUParticles::NativeBirthVelocity");
+					}
+					if (nativeBirthVelocityBuffer) {
+						nativeBirthVelocityBuffer->Update(float4(velocity.x, velocity.y, velocity.z, 1.0f));
+						nativeVelocityConstants = nativeBirthVelocityBuffer->CB();
+					}
+				} catch (const std::exception& error) {
+					nativeBirthVelocityBuffer.reset();
+					logger::warn("[GPU Particles] Native birth velocity disabled until device setup ({})", error.what());
+				}
+			}
+			context->CSSetConstantBuffers(7, 1, &nativeVelocityConstants);
 
 			// Point cloud shape input: EmitCS.hlsl reads the selected emitter's cloud at
 			// t0. Every emitter binds its own buffer (null for the analytic shapes), so
 			// there is no shared cloud index and no "first emitter" fallback anywhere.
 			ID3D11ShaderResourceView* cloudViews[] = { definition.shape.pointCloud ? definition.shape.pointCloud->srv.get() : nullptr };
 			context->CSSetShaderResources(0, 1, cloudViews);
+
+			if (definition.shape.type == ShapeType::Mesh) {
+				if (definition.shape.meshSource == MeshShapeSource::Scene) {
+					std::shared_ptr<GPUParticlesMeshEmission::Surface> sceneSurface;
+					DirectX::XMFLOAT4X4 sceneTransform{};
+					bool sceneApplyTransform = false;
+					if (meshSceneCapture.ResolveForEmit(static_cast<uint32_t>(emitterIndex), sceneSurface, sceneTransform, sceneApplyTransform) && sceneSurface) {
+						if (definition.shape.meshNormalSmooth > 0.0f &&
+							(!sceneSurface->hasSmoothField || std::abs(sceneSurface->builtSmoothRadius - definition.shape.meshNormalSmoothRadius) > 1e-3f)) {
+							meshEmission.ComputeSmoothNormals(globals::d3d::device, context, *sceneSurface, definition.shape.meshNormalSmoothRadius);
+						}
+						boundMeshEmission = meshEmission.BindForEmit(
+							globals::d3d::device, context, *sceneSurface, sceneTransform, definition.shape.meshUseSurfaceNormal, sceneApplyTransform, definition.shape.meshNormalSmooth, definition.shape.meshNormalSmoothRadius);
+					}
+				} else if (emitterIndex < meshEmissionSurfaces.size()) {
+					const auto& meshSurface = meshEmissionSurfaces[emitterIndex];
+					if (meshSurface && meshRuntime && meshSurface->generation == meshRuntime->generation) {
+						if (definition.shape.meshNormalSmooth > 0.0f &&
+							(!meshSurface->hasSmoothField || std::abs(meshSurface->builtSmoothRadius - definition.shape.meshNormalSmoothRadius) > 1e-3f)) {
+							meshEmission.ComputeSmoothNormals(globals::d3d::device, context, *meshSurface, definition.shape.meshNormalSmoothRadius);
+						}
+						float3 axis = definition.direction;
+						const float axisLenSq = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z;
+						if (axisLenSq > 1e-12f) {
+							const float inv = 1.0f / std::sqrt(axisLenSq);
+							axis = float3(axis.x * inv, axis.y * inv, axis.z * inv);
+						} else {
+							axis = float3(0.0f, 0.0f, 1.0f);
+						}
+						float3 tangent(1.0f, 0.0f, 0.0f), bitangent(0.0f, 1.0f, 0.0f);
+						if (std::abs(axis.z) > 0.999f) {
+							bitangent = axis.z > 0.0f ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, -1.0f, 0.0f);
+						} else {
+							const float3 rawT(-axis.y, axis.x, 0.0f);
+							const float tInv = 1.0f / std::sqrt(rawT.x * rawT.x + rawT.y * rawT.y);
+							tangent = float3(rawT.x * tInv, rawT.y * tInv, 0.0f);
+							bitangent = float3(
+								axis.y * tangent.z - axis.z * tangent.y,
+								axis.z * tangent.x - axis.x * tangent.z,
+								axis.x * tangent.y - axis.y * tangent.x);
+						}
+						const float3 sc = definition.shape.scale;
+						DirectX::XMFLOAT4X4 meshTransform{
+							tangent.x * sc.x, bitangent.x * sc.y, axis.x * sc.z, worldOrigin.x,
+							tangent.y * sc.x, bitangent.y * sc.y, axis.y * sc.z, worldOrigin.y,
+							tangent.z * sc.x, bitangent.z * sc.y, axis.z * sc.z, worldOrigin.z,
+							0.0f,             0.0f,               0.0f,          1.0f
+						};
+						boundMeshEmission = meshEmission.BindForEmit(
+							globals::d3d::device, context, *meshSurface, meshTransform, definition.shape.meshUseSurfaceNormal, true, definition.shape.meshNormalSmooth, definition.shape.meshNormalSmoothRadius);
+					}
+				}
+			}
 
 			// EmitCS.hlsl keeps the spawn position in absolute world space and reads no
 			// FrameBuffer state, so it needs no register(b12) binding here. The camera
@@ -6386,8 +6996,17 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 			// count the CPU published in EmitterData.
 			context->Dispatch((spawnCount + kThreadGroupSize - 1) / kThreadGroupSize, 1, 1);
 
+			if (boundMeshEmission)
+				meshEmission.UnbindForEmit(context);
+
 			ID3D11UnorderedAccessView* nullEmitViews[] = { nullptr, nullptr, nullptr };
 			context->CSSetUnorderedAccessViews(0, 3, nullEmitViews, nullptr);
+			if (opaqueMesh) {
+				ID3D11UnorderedAccessView* history = nullptr;
+				ID3D11Buffer* publication = nullptr;
+				context->CSSetUnorderedAccessViews(4, 1, &history, nullptr);
+				context->CSSetConstantBuffers(4, 1, &publication);
+			}
 			ID3D11ShaderResourceView* nullCloudViews[] = { nullptr };
 			context->CSSetShaderResources(0, 1, nullCloudViews);
 			ID3D11Buffer* nullEmitConstantBuffers[] = { nullptr };
@@ -6403,12 +7022,13 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 		{
 			profiler->BeginPass("GPUParticles::Simulate");
 
-			context->CSSetShader(simulateCS.get(), nullptr, 0);
+			context->CSSetShader(updateMesh ? meshRuntime->states->SimShader() : updateCross ? crossSimulateCS.get() : simulateCS.get(), nullptr, 0);
 
 			// The same three slots as the emission pass: the simulation pushes retired slots
 			// back onto the freelist and never pops from it.
 			ID3D11UnorderedAccessView* unorderedAccessViews[] = { particleBuffer->uav.get(), deadListBuffer->uav.get(), deadCountBuffer->uav.get() };
 			context->CSSetUnorderedAccessViews(0, 3, unorderedAccessViews, nullptr);
+			if (updateMesh && !meshRuntime->states->BindEmitter(context, static_cast<uint32_t>(emitterIndex), meshMainGeneration, updateTiming.frameIndex)) { profiler->EndPass(); continue; }
 
 			ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
 			context->CSSetConstantBuffers(0, 2, constantBuffers);
@@ -6425,8 +7045,16 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 
 			profiler->EndPass();
 		}
+		if (updateRibbon)
+			FinishRibbonChain(definition);
+		if (updateCross) {
+			ID3D11UnorderedAccessView* emptyOutput = nullptr;
+			ID3D11Buffer* emptyConstant = nullptr;
+			context->CSSetUnorderedAccessViews(3, 1, &emptyOutput, nullptr);
+			context->CSSetConstantBuffers(2, 1, &emptyConstant);
+		}
 	}
-
+	if (nativeContactSlots != 0) FinishNativeContactFrame();
 }
 
 void GPUParticles::InvalidateTransmittance()
@@ -6473,7 +7101,7 @@ bool GPUParticles::BuildTransmittanceInput(GPUParticlesTransmittance::Input& res
 	FrameState particles;
 	PhysicalInputs physical;
 	Deferred::ShadowMatrixSnapshot shadow;
-	if (!QueryFrameState(frame, true, particles) || !QueryPhysicalInputs(frame, physical) ||
+	if (!QueryPhysicalFrame(frame, particles) || !QueryPhysicalInputs(frame, physical) ||
 		!Deferred::GetSingleton()->QueryShadowMatrices(frame, shadow) || !globals::game::smState) return false;
 	auto* node = globals::game::smState->shadowSceneNode[0];
 	if (!node || !node->GetRuntimeData().sunLight) return false;
@@ -6494,15 +7122,96 @@ bool GPUParticles::BuildTransmittanceInput(GPUParticlesTransmittance::Input& res
 	std::memcpy(light.inverse, shadow.data.InvShadowProj, sizeof(light.inverse));
 	light.frame = shadow.frame; light.generation = shadow.generation; light.sun = shadow.sun;
 	light.directional = directional; light.travel = { travel.x, travel.y, travel.z };
-	if (!includeMetadata) return true;
+	if (!includeMetadata || !identity.metadataCount) return true;
 	std::vector<GPUParticlesVolume::Assets::Request> requests;
 	for (uint32_t index = 0; index < emitters.size(); ++index) {
 		const auto& definition = emitters[index];
-		if (definition.volume && definition.quota > 0)
+		if (definition.volume && definition.quota > 0) {
 			requests.push_back({ definition.volumeAsset, index, definition.slotBase, definition.quota, EmitterOccluded(definition) });
+			if (!definition.castShadows) result.disabledVolumeEmitters.push_back(index);
+		}
 	}
 	result.metadata = volumeRenderer.assets.Describe(requests);
 	return result.metadata.size() == identity.metadataCount;
+}
+
+void GPUParticles::BuildTransmittanceSurfaceDraws(GPUParticlesTransmittance::Input& input)
+{
+	using namespace GPUParticlesTransmittance;
+	static_assert(sizeof(EmitterData) == sizeof(SurfaceDraw::emitter));
+	RibbonFrameState ribbon;
+	const bool ribbonReady = QueryRibbonFrameState(input.identity.frame, ribbon);
+	std::optional<bool> crossUploaded;
+	for (uint32_t index = 0; index < emitters.size(); ++index) {
+		const auto& emitter = emitters[index];
+		if (emitter.volume || GPUParticlesShadows::Classify(emitter.castShadows, emitter.volume,
+			emitter.renderMode == RenderMode::Mesh, emitter.blendMode == BlendMode::Opaque) != GPUParticlesShadows::Route::Transmittance ||
+			(emitter.material.opticalDepth <= 0 && emitter.materialTextureIndices[2] == kNoTexture))
+			continue;
+		SurfaceDraw draw{};
+		draw.views[0] = input.identity.views[0];
+		uint64_t instances = emitter.quota;
+		uint32_t flags = 0;
+		switch (emitter.renderMode) {
+		case RenderMode::Volume:
+			continue;
+		case RenderMode::Billboard:
+			draw.kind = SurfaceKind::Billboard;
+			break;
+		case RenderMode::CrossBillboard:
+			if (!emitter.quota || !emitter.cross.planeCount || !CrossReady()) continue;
+			if (!crossUploaded) crossUploaded = UploadCrossSnapshot(false);
+			if (!*crossUploaded) continue;
+			draw.kind = SurfaceKind::Cross;
+			draw.geometry = { emitter.cross.planeCount, emitter.quota, crossResourceGeneration, 0 };
+			draw.views[4] = crossEmitterBuffer->SRV();
+			draw.views[5] = crossStateBuffer->srv.get();
+			instances *= emitter.cross.planeCount;
+			break;
+		case RenderMode::Ribbon: {
+			if (!ribbonReady || emitter.ribbonDense >= ribbonRuntime.flows.size()) continue;
+			const auto& data = ribbonRuntime.flows[emitter.ribbonDense].data;
+			if ((data.publication.w & 1u) == 0 || data.render.w != index) continue;
+			instances = uint64_t(data.ranges.y) * data.render.z;
+			if (!instances || instances > UINT32_MAX) continue;
+			draw.kind = SurfaceKind::Ribbon;
+			draw.geometry = { static_cast<uint32_t>(instances), 1u,
+				static_cast<uint32_t>(ribbon.resourceGeneration), static_cast<uint32_t>(ribbon.resourceGeneration >> 32) };
+			draw.ribbonPublication = { data.publication.x, data.publication.y, data.publication.z, data.publication.w & ~2u };
+			draw.views[6] = ribbon.endpoints.get();
+			draw.views[7] = ribbon.segments.get();
+			draw.views[8] = ribbon.emitters.get();
+			if (data.uvMode == 1u) flags |= 2u;
+			break;
+		}
+		case RenderMode::Mesh: {
+			if (!MeshReady(index)) continue;
+			const auto& mesh = *meshRuntime;
+			if (index >= mesh.drawRows.size() || index >= mesh.frameMetadata.size() ||
+				!mesh.vertices || !mesh.triangles || !mesh.draws) continue;
+			const auto& row = mesh.drawRows[index];
+			const auto& publication = mesh.frameMetadata[index].publication;
+			if (row.w != 1 || !row.y) continue;
+			instances *= row.y;
+			if (instances > mesh.limits.trianglesPerGroup || instances > GPUParticlesMesh::Geometry::MaximumBufferElements) continue;
+			draw.kind = SurfaceKind::Mesh;
+			draw.constants.meshPublication = { publication.x, publication.y, publication.z, publication.w };
+			draw.views[11] = mesh.vertices->srv.get();
+			draw.views[12] = mesh.triangles->srv.get();
+			draw.views[13] = mesh.states->MetaSRV();
+			draw.views[14] = mesh.states->StateSRV();
+			draw.views[15] = mesh.draws->srv.get();
+			if (meshShadowOpticalDepthArray)
+				draw.opticalDepthOverride = meshShadowOpticalDepthArray->srv.get();
+			break;
+		}
+		}
+		if (!instances || instances > UINT32_MAX) continue;
+		const auto data = BuildEmitterData(emitter, emitter.previousWorldPosition, index, emitter.slotBase, 0);
+		std::memcpy(draw.emitter.data(), &data, sizeof(data));
+		draw.constants.control = { index, flags, static_cast<uint32_t>(instances), 0 };
+		input.surfaces.push_back(std::move(draw));
+	}
 }
 
 GPUParticlesTransmittance::Field GPUParticles::QueryTransmittance(uint32_t frame) const
@@ -6525,6 +7234,23 @@ void GPUParticles::BindTransmittanceForScene()
 	transmittanceConsumer.Bind(globals::d3d::device, globals::d3d::context, enabled, field);
 }
 
+bool GPUParticles::HasConfiguredTransmittanceCasters() const noexcept
+{
+	if (!loaded || !settings.Enabled) return false;
+	for (const auto& emitter : emitters) {
+		if (GPUParticlesShadows::Classify(emitter.castShadows, emitter.volume, emitter.renderMode == RenderMode::Mesh,
+			emitter.blendMode == BlendMode::Opaque) != GPUParticlesShadows::Route::Transmittance)
+			continue;
+		if (emitter.volume) {
+			if (emitter.quota > 0) return true;
+		} else if ((emitter.quota > 0 || emitter.renderMode == RenderMode::Ribbon) &&
+			(emitter.material.opticalDepth > 0 || emitter.materialTextureIndices[2] != kNoTexture)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void GPUParticles::ProduceTransmittance()
 {
 	using namespace GPUParticlesTransmittance;
@@ -6538,10 +7264,21 @@ void GPUParticles::ProduceTransmittance()
 	attempt.exists = true;
 	attempt.frame = globals::state ? globals::state->frameCount : 0;
 	attempt.configuration = transmittanceConfiguration;
+	if (!HasConfiguredTransmittanceCasters()) {
+		transmittanceHistory.status = attempt.status = SubmissionStatus::NoEligibleCasters;
+		return;
+	}
 	transmittanceHistory.status = attempt.status = SubmissionStatus::InputsUnavailable;
 	try {
 		Input input;
 		if (!BuildTransmittanceInput(input)) return;
+		BuildTransmittanceSurfaceDraws(input);
+		if (input.surfaces.empty() && std::none_of(input.metadata.begin(), input.metadata.end(), [&](const auto& data) {
+			return !std::binary_search(input.disabledVolumeEmitters.begin(), input.disabledVolumeEmitters.end(), data.slots.z);
+		})) {
+			transmittanceHistory.status = attempt.status = SubmissionStatus::NoEligibleCasters;
+			return;
+		}
 		attempt.particle = input.identity.particle; attempt.material = input.identity.material; attempt.assets = input.identity.assets;
 		attempt.light = input.light.generation;
 		transmittanceHistory.status = attempt.status = SubmissionStatus::Failed;
@@ -6564,8 +7301,34 @@ void GPUParticles::ProduceTransmittance()
 void GPUParticles::DrawTransmittanceSettings()
 {
 	using namespace GPUParticlesTransmittance;
-	if (ImGui::Checkbox(T(TKEY("directional_transmittance"), "Directional transmittance shadows (L4)"), &settings.DirectionalTransmittance)) InvalidateTransmittance();
-	if (!ImGui::TreeNode(T(TKEY("transmittance_heading"), "Experimental L4 production diagnostics"))) return;
+	if (ImGui::Checkbox(T(TKEY("directional_transmittance"), "Directional Transmittance Shadows"), &settings.DirectionalTransmittance)) InvalidateTransmittance();
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("directional_transmittance_tooltip"), "Projects directional transmittance shadows from eligible emitters and volumes onto scene surfaces and particles."));
+	}
+}
+
+void GPUParticles::DrawTransmittanceDiagnostics()
+{
+	using namespace GPUParticlesTransmittance;
+	if (meshSunShadow) {
+		const auto& sun = meshSunShadow->receipt;
+		ImGui::TextWrapped(T(TKEY("mesh_sun_shadow_receipt"), "Mesh sun depth (last CPU frame %u): cascade calls %u, matching/fresh/submitted masks 0x%x/0x%x/0x%x, draws %u; last target %ux%u, mip %u, slice %u."),
+			sun.frame, sun.cascades, sun.matched, sun.cleared, sun.submitted, sun.draws, sun.width, sun.height, sun.mip, sun.slice);
+		if (sun.maskObserved) ImGui::TextWrapped(T(TKEY("mesh_sun_shadow_source"), "Native mask bindings: directly matched cascades 0x%x (copies are not counted)."), sun.directlyBound);
+	}
+	if (ImGui::Button(T(TKEY("mesh_sun_probe_sample"), "Sample Mesh sun shadow once"))) {
+		if (!meshSunShadow) meshSunShadow = std::make_shared<GPUParticlesSunShadow::Runtime>();
+		meshSunShadow->capture.Request(globals::state ? globals::state->frameCount : 0);
+	}
+	ImGui::SameLine();
+	if (ImGui::Button(T(TKEY("mesh_sun_probe_copy"), "Copy Mesh sun shadow report"))) {
+		const std::string report = meshSunShadow ? meshSunShadow->capture.Report() :
+			"GPUParticles 1-25-2 MESH-SUN-PROBE\nstatus=Idle\n";
+		ImGui::SetClipboardText(report.c_str());
+	}
+	ImGui::Text(T(TKEY("mesh_sun_probe_status"), "Mesh sun shadow probe: %s"),
+		meshSunShadow ? GPUParticlesSunShadow::Capture::StatusName(meshSunShadow->capture.GetStatus()) : "Idle");
+	if (!ImGui::TreeNode(T(TKEY("transmittance_heading"), "Transmittance Production Diagnostics"))) return;
 	static_assert(sizeof(Capture::Particle) == sizeof(ParticleData) && offsetof(Capture::Particle, emitter) == offsetof(ParticleData, emitterIndex));
 	static_assert(sizeof(Capture::Material) == sizeof(EmitterRenderData) && offsetof(Capture::Material, parameters) == offsetof(EmitterRenderData, materialParams));
 	if (ImGui::Button(T(TKEY("transmittance_capture_once"), "Sample once (temporary L4 capture)")))
@@ -6582,6 +7345,17 @@ void GPUParticles::DrawTransmittanceSettings()
 		T(TKEY("transmittance_prefix"), "Cumulative tau"), T(TKEY("transmittance_t"), "Transmittance T") };
 	int mode = int(transmittanceMode);
 	if (ImGui::Combo(T(TKEY("transmittance_mode"), "Session diagnostic mode"), &mode, modes, 4)) RequestTransmittance(Mode(mode));
+	if (transmittanceMode != Mode::Off) {
+		const bool activeField = globals::state && static_cast<bool>(QueryTransmittance(globals::state->frameCount));
+		const char* viewState = activeField ?
+			T(TKEY("transmittance_diag_active"), "Active (L4 field available and drawn)") :
+			(transmittanceHistory.status == SubmissionStatus::NoEligibleCasters || !HasConfiguredTransmittanceCasters()) ?
+			T(TKEY("transmittance_diag_no_casters"), "Not replacing view: no eligible L4 casters this frame") :
+			transmittanceHistory.status == SubmissionStatus::InputsUnavailable ?
+			T(TKEY("transmittance_diag_inputs_missing"), "Not replacing view: eligible L4 casters waiting for Early/sunlight inputs") :
+			T(TKEY("transmittance_diag_unavailable"), "Not replacing view: no current-frame L4 field published");
+		ImGui::TextWrapped(T(TKEY("transmittance_diag_view_state"), "Diagnostic view: %s"), viewState);
+	}
 	const int lastLayer = transmittanceConfiguration.Bytes() ? int(transmittanceConfiguration.layers) - 1 : 0;
 	ImGui::SliderInt(T(TKEY("transmittance_cascade"), "Light cascade"), &transmittanceCascade, 0, 1);
 	ImGui::SliderInt(T(TKEY("transmittance_layer"), "Tau layer endpoint"), &transmittanceLayer, 0, lastLayer);
@@ -6592,9 +7366,10 @@ void GPUParticles::DrawTransmittanceSettings()
 	const auto statusName = [](SubmissionStatus status) {
 		switch (status) {
 		case SubmissionStatus::Off: return T(TKEY("transmittance_off"), "Off");
+		case SubmissionStatus::NoEligibleCasters: return T(TKEY("transmittance_no_casters"), "No eligible L4 casters this frame (Opaque Mesh uses native sun depth)");
 		case SubmissionStatus::Submitted: return T(TKEY("transmittance_submitted"), "Last CPU submission succeeded (not current GPU readiness)");
 		case SubmissionStatus::Invalidated: return T(TKEY("transmittance_invalidated"), "Historical submission invalidated by reload/reset/cache clear");
-		case SubmissionStatus::InputsUnavailable: return T(TKEY("transmittance_inputs_missing"), "Current Early physical/light inputs unavailable");
+		case SubmissionStatus::InputsUnavailable: return T(TKEY("transmittance_inputs_missing"), "Eligible L4 casters present, Early physical/sunlight inputs unavailable");
 		case SubmissionStatus::Failed: return T(TKEY("transmittance_failed"), "Production failed; check inputs or explicitly clear cache/rebuild resources");
 		case SubmissionStatus::Waiting: break;
 		}
@@ -6637,9 +7412,223 @@ void GPUParticles::DrawTransmittanceDiagnostic(ID3D11RenderTargetView* target)
 		uint32_t(transmittanceCascade), uint32_t(transmittanceLayer), transmittanceTravelDepth, viewport, &transmittance.capture);
 }
 
+void GPUParticles::Prepass()
+{
+	if (settings.EnableScreenSpaceBounce && settings.Enabled && (LegacyWantsPointLighting() || MeshWantsPointLighting()))
+		globals::features::screenSpaceGI.RequestDiffuseGatherInputs(globals::state->frameCount);
+}
+
+void GPUParticles::InjectClusteredLights(
+	ID3D11UnorderedAccessView* a_lightsUAV,
+	ID3D11UnorderedAccessView* a_totalCountUAV,
+	uint32_t a_cpuLightCount,
+	uint32_t a_maxLights,
+	const RE::NiPoint3& a_eyePosition,
+	uint32_t a_frame,
+	uint32_t& a_outMaxClusteredLights) noexcept
+{
+	a_outMaxClusteredLights = a_cpuLightCount;
+	if (!loaded || !settings.Enabled || !settings.EnableParticleSceneLighting || settings.MaxParticleSceneLights == 0)
+		return;
+	if (!a_lightsUAV || !a_totalCountUAV || a_cpuLightCount >= a_maxLights)
+		return;
+	if (!globals::d3d::device || !globals::d3d::context)
+		return;
+
+	FrameState frameState{};
+	if (!QueryFrameState(a_frame, true, frameState) || !frameState.particles || frameState.slotCount == 0)
+		return;
+
+	try {
+		std::vector<SceneLightEmitterEntry> entries;
+		uint32_t totalWorkItems = 0;
+		const uint32_t gpuBudget = std::min(settings.MaxParticleSceneLights, a_maxLights - a_cpuLightCount);
+		if (gpuBudget == 0)
+			return;
+
+		const auto& effects11 = globals::features::effects11;
+		for (const auto& emitter : emitters) {
+			if (!emitter.sceneLight.emitLight || emitter.quota == 0 || emitter.slotBase >= frameState.slotCount)
+				continue;
+			const uint32_t poolCount = std::min(emitter.quota, frameState.slotCount - emitter.slotBase);
+			if (poolCount == 0)
+				continue;
+
+			const uint32_t maxCount = std::clamp(emitter.sceneLight.maxCount, 1u, 256u);
+			const uint32_t stride = emitter.sceneLight.stride > 0 ?
+			                            emitter.sceneLight.stride :
+			                            std::max(1u, (poolCount + maxCount - 1u) / maxCount);
+			const uint32_t availableSteps = (poolCount + stride - 1u) / stride;
+			const uint32_t workCount = std::min(maxCount, availableSteps);
+			if (workCount == 0)
+				continue;
+
+			SceneLightEmitterEntry entry{};
+			entry.range = uint4(emitter.slotBase, poolCount, stride, totalWorkItems);
+			const uint32_t flags = (emitter.sceneLight.useInverseSquare ? 1u : 0u) |
+			                       (emitter.sceneLight.fadeInOut ? 2u : 0u) |
+			                       (emitter.sceneLight.useColorCurve ? 4u : 0u);
+			entry.countsAndFlags = uint4(workCount, flags, 0u, 0u);
+
+			const float emissiveScale = emitter.material.emissionStrength > 0.0f ? emitter.material.emissionStrength : 1.0f;
+			const bool hasEmissiveColor = emitter.material.emissionColor[0] > 0.0f || emitter.material.emissionColor[1] > 0.0f || emitter.material.emissionColor[2] > 0.0f;
+			float3 lightRgb{
+				(hasEmissiveColor ? emitter.material.emissionColor[0] : 1.0f) * emissiveScale * emitter.sceneLight.colorTint.x,
+				(hasEmissiveColor ? emitter.material.emissionColor[1] : 1.0f) * emissiveScale * emitter.sceneLight.colorTint.y,
+				(hasEmissiveColor ? emitter.material.emissionColor[2] : 1.0f) * emissiveScale * emitter.sceneLight.colorTint.z
+			};
+			if (effects11.enableEffect)
+				globals::features::effects11.OverridePointLightColor(lightRgb);
+			entry.colorAndIntensity = float4(lightRgb.x, lightRgb.y, lightRgb.z, emitter.sceneLight.intensity);
+
+			const float maxDistSq = emitter.sceneLight.maxDistance > 0.0f ?
+			                            (emitter.sceneLight.maxDistance * emitter.sceneLight.maxDistance) :
+			                            0.0f;
+			constexpr float kIslScaledUnitsSq = 0.8f * 70.0f * 70.0f;
+			const float sizeBias = emitter.sceneLight.sizeBiasOverride > 0.0f ?
+			                           emitter.sceneLight.sizeBiasOverride :
+			                           (kIslScaledUnitsSq * emitter.sceneLight.lightSize * emitter.sceneLight.lightSize * 0.5f);
+			entry.radiusParams = float4(emitter.sceneLight.radius, emitter.sceneLight.radiusScale, maxDistSq, sizeBias);
+			entry.falloffParams = float4(emitter.sceneLight.fadeZoneOverride, 100.0f, 0.0f, 0.0f);
+			for (int k = 0; k < 4; ++k)
+				entry.colorKeys[k] = emitter.colorKeys[k];
+			entry.sizeKeys = float4(emitter.sizeKeys[0], emitter.sizeKeys[1], emitter.sizeKeys[2], emitter.sizeKeys[3]);
+
+			entries.push_back(entry);
+			totalWorkItems += workCount;
+		}
+
+		if (entries.empty() || totalWorkItems == 0)
+			return;
+
+		if (!sceneLightInject.shader) {
+			if (sceneLightInject.compilationAttempted)
+				return;
+			sceneLightInject.compilationAttempted = true;
+			sceneLightInject.shader.attach(static_cast<ID3D11ComputeShader*>(
+				Util::CompileShader(L"Data\\Shaders\\GPUParticles\\LightInjectCS.hlsl", {}, "cs_5_0")));
+			if (!sceneLightInject.shader)
+				return;
+		}
+
+		if (!sceneLightInject.constants) {
+			sceneLightInject.constants = std::make_unique<ConstantBuffer>(
+				ConstantBufferDesc<SceneLightInjectCB>(), "GPUParticles::SceneLightInjectCB");
+		}
+
+		const uint32_t neededEntries = static_cast<uint32_t>(entries.size());
+		if (!sceneLightInject.entries || sceneLightInject.entryCapacity < neededEntries) {
+			const uint32_t newCap = std::max(neededEntries, 16u);
+			D3D11_BUFFER_DESC desc{};
+			desc.Usage = D3D11_USAGE_DYNAMIC;
+			desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+			desc.StructureByteStride = sizeof(SceneLightEmitterEntry);
+			desc.ByteWidth = sizeof(SceneLightEmitterEntry) * newCap;
+			auto buf = eastl::make_unique<Buffer>(desc, nullptr, "GPUParticles::SceneLightEntries");
+			D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+			srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+			srvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+			srvDesc.Buffer.FirstElement = 0;
+			srvDesc.Buffer.NumElements = newCap;
+			buf->CreateSRV(srvDesc);
+			sceneLightInject.entries = std::move(buf);
+			sceneLightInject.entryCapacity = newCap;
+		}
+
+		auto context = globals::d3d::context;
+		{
+			D3D11_MAPPED_SUBRESOURCE mapped{};
+			DX::ThrowIfFailed(context->Map(sceneLightInject.entries->resource.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
+			std::memcpy(mapped.pData, entries.data(), sizeof(SceneLightEmitterEntry) * neededEntries);
+			context->Unmap(sceneLightInject.entries->resource.get(), 0);
+		}
+
+		static float& lightFadeStart = *reinterpret_cast<float*>(REL::RelocationID(527668, 414582).address());
+		static float& lightFadeEnd = *reinterpret_cast<float*>(REL::RelocationID(527669, 414583).address());
+
+		const uint32_t maxTotalLights = std::min(a_maxLights, a_cpuLightCount + gpuBudget);
+		SceneLightInjectCB cb{};
+		cb.eyePositionAndFadeStartSq = float4(a_eyePosition.x, a_eyePosition.y, a_eyePosition.z, lightFadeStart);
+		cb.limits = uint4(a_cpuLightCount, maxTotalLights, neededEntries, totalWorkItems);
+
+		bool hasFrustum = false;
+		{
+			const auto vp = globals::game::frameBufferCached.GetCameraViewProj();
+			const float4 row0(vp._11, vp._12, vp._13, vp._14);
+			const float4 row1(vp._21, vp._22, vp._23, vp._24);
+			const float4 row2(vp._31, vp._32, vp._33, vp._34);
+			const float4 row3(vp._41, vp._42, vp._43, vp._44);
+			const float4 rawPlanes[6] = {
+				float4(row3.x + row0.x, row3.y + row0.y, row3.z + row0.z, row3.w + row0.w),
+				float4(row3.x - row0.x, row3.y - row0.y, row3.z - row0.z, row3.w - row0.w),
+				float4(row3.x + row1.x, row3.y + row1.y, row3.z + row1.z, row3.w + row1.w),
+				float4(row3.x - row1.x, row3.y - row1.y, row3.z - row1.z, row3.w - row1.w),
+				row2,
+				float4(row3.x - row2.x, row3.y - row2.y, row3.z - row2.z, row3.w - row2.w)
+			};
+			bool allValid = true;
+			for (int p = 0; p < 6; ++p) {
+				const float len = std::sqrt(rawPlanes[p].x * rawPlanes[p].x + rawPlanes[p].y * rawPlanes[p].y + rawPlanes[p].z * rawPlanes[p].z);
+				if (!std::isfinite(len) || len <= 1e-6f || !std::isfinite(rawPlanes[p].w)) {
+					allValid = false;
+					break;
+				}
+				const float invLen = 1.0f / len;
+				cb.frustumPlanes[p] = float4(rawPlanes[p].x * invLen, rawPlanes[p].y * invLen, rawPlanes[p].z * invLen, rawPlanes[p].w * invLen);
+			}
+			hasFrustum = allValid;
+		}
+		cb.fadeEndAndFlags = float4(lightFadeEnd, globals::features::inverseSquareLighting.loaded ? 1.0f : 0.0f, hasFrustum ? 1.0f : 0.0f, 0.0f);
+		sceneLightInject.constants->Update(cb);
+
+		ID3D11Buffer* cbs[] = { sceneLightInject.constants->CB() };
+		ID3D11ShaderResourceView* srvs[] = { frameState.particles.get(), sceneLightInject.entries->srv.get() };
+		ID3D11UnorderedAccessView* uavs[] = { a_lightsUAV, a_totalCountUAV };
+
+		context->CSSetShader(sceneLightInject.shader.get(), nullptr, 0);
+		context->CSSetConstantBuffers(0, 1, cbs);
+		context->CSSetShaderResources(0, 2, srvs);
+		context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+
+		const uint32_t groups = (totalWorkItems + 63u) / 64u;
+		if (globals::profiler)
+			globals::profiler->BeginPass("GPUParticles::LightInject");
+		context->Dispatch(groups, 1, 1);
+		if (globals::profiler)
+			globals::profiler->EndPass();
+
+		context->CSSetShader(nullptr, nullptr, 0);
+		ID3D11Buffer* nullCB = nullptr;
+		context->CSSetConstantBuffers(0, 1, &nullCB);
+		ID3D11ShaderResourceView* nullSRVs[2]{};
+		context->CSSetShaderResources(0, 2, nullSRVs);
+		ID3D11UnorderedAccessView* nullUAVs[2]{};
+		context->CSSetUnorderedAccessViews(0, 2, nullUAVs, nullptr);
+
+		a_outMaxClusteredLights = maxTotalLights;
+	} catch (const std::exception& e) {
+		logger::error("[GPU Particles] InjectClusteredLights failed ({}); continuing with CPU lights only", e.what());
+		a_outMaxClusteredLights = a_cpuLightCount;
+	} catch (...) {
+		logger::error("[GPU Particles] InjectClusteredLights failed with unknown exception; continuing with CPU lights only");
+		a_outMaxClusteredLights = a_cpuLightCount;
+	}
+}
+
 void GPUParticles::EarlyPrepass()
 {
 	EnsureUpdatedForFrame(GPUParticlesFrame::Phase::Early);
+	if (!globals::state) return;
+	const uint32_t frame = globals::state->frameCount;
+	if (earlyConsumersFrame == frame || !frameLifecycle.IsReady(frame, true)) return;
+	earlyConsumersFrame = frame;
+	// These inputs still belong to the original post-shadow boundary, even if
+	// the native caster already stepped the core before Main_RenderShadowMaps.
+	PreparePhysicalInputs();
+	ProduceTransmittance();
+	RunMeshSunShadowProducerAudit();
 }
 
 void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
@@ -6648,45 +7637,79 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 	if (!state)
 		return;
 	transmittance.capture.Poll(globals::d3d::context, state->frameCount);
+	if (meshSunShadow) meshSunShadow->capture.Poll(globals::d3d::context, state->frameCount);
 	if (!frameLifecycle.TryBegin(state->frameCount, a_phase))
 		return;
 	// Consume the GUI pulse once even if the late display entry rejects this frame.
 	updatePanelVisible = globals::menu && globals::menu->IsEnabled && diagnosticsPanelVisible;
 	diagnosticsPanelVisible = false;
 	try {
+		if (shaderCacheClearRequested.exchange(false, std::memory_order_acq_rel)) ApplyShaderCacheClear();
+		if (nativeContactSlots == 0 && nativeContact) RetireNativeContact();
 		if (!loaded || !settings.Enabled || !globals::d3d::context || state->IsMainOrLoadingMenuOpen() || !RE::Main::WorldRootCamera()) {
+			if (nativeContact && !nativeContactSuspended) InvalidateNativeContact(true);
+			nativeContactSuspended = true;
+			GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 			frameLifecycle.Fail();
 			return;
 		}
+		nativeContactSuspended = false;
 		if (!PrepareParticleUpdate()) {
+			GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 			frameLifecycle.Fail();
 			return;
 		}
 		const bool paused = globals::game::ui && globals::game::ui->GameIsPaused();
+		if (paused) GPUParticlesNativeInputs::Inputs::Get().Invalidate();
+		if (nativeContact) ObserveNativeContactPause(paused);
 		updateTiming = {};
 		updateTiming.deltaTimeAndTime = float2(paused ? 0.0f : (globals::game::deltaTime ? *globals::game::deltaTime : 0.0f), 0.0f);
 		updateTiming.frameIndex = frameIndex++;
 		perFrameCB->Update(updateTiming);
+		PrepareMeshFrame();
 		if (paused || sourcesWerePaused)
 			SynchronizePausedSources();
 		sourcesWerePaused = paused;
-		if (!paused) {
-			GPUParticlesFrame::UpdateBindings bindings(globals::d3d::context,
-				{ particleBuffer->resource.get(), deadListBuffer->resource.get(), deadCountBuffer->resource.get() });
-			AdvanceParticles(updateTiming.deltaTimeAndTime.x);
+		{
+			std::optional<GPUParticlesRibbon::ProducerBindings> ribbonBindings;
+			if (ribbonRuntime.available) {
+				ribbonBindings.emplace(globals::d3d::context, std::array<ID3D11Resource*, 9>{
+					particleBuffer ? particleBuffer->resource.get() : nullptr,
+					deadListBuffer ? deadListBuffer->resource.get() : nullptr,
+					deadCountBuffer ? deadCountBuffer->resource.get() : nullptr,
+					RibbonProduction::Resource(ribbonRuntime.slots), RibbonProduction::Resource(ribbonRuntime.streams),
+					RibbonProduction::Resource(ribbonRuntime.receipts), RibbonProduction::Resource(ribbonRuntime.endpoints),
+					RibbonProduction::Resource(ribbonRuntime.segments), RibbonProduction::Resource(ribbonRuntime.counters) });
+				if (a_phase == GPUParticlesFrame::Phase::Early)
+					AdvanceRibbonSources(updateTiming.deltaTimeAndTime.x, paused);
+			}
+			const bool revokePausedContact = paused && nativeContact && nativeContactSlots != 0 &&
+				(nativeContact->resetRanges || nativeContact->scene != GPUParticlesContact::CurrentScene() ||
+					nativeContact->pool != frameLifecycle.Generation());
+			if ((!paused || revokePausedContact) && particleBuffer && deadListBuffer && deadCountBuffer) {
+				GPUParticlesFrame::UpdateBindings bindings(globals::d3d::context,
+					{ particleBuffer->resource.get(), deadListBuffer->resource.get(), deadCountBuffer->resource.get(), crossStateBuffer ? crossStateBuffer->resource.get() : nullptr });
+				if (paused) {
+					if (!PrepareNativeContactFrame(0.0f, true)) throw std::runtime_error("paused native collision range cannot be revoked");
+				} else {
+					BuildCrossSnapshot();
+					AdvanceParticles(updateTiming.deltaTimeAndTime.x);
+				}
+			}
+			if (a_phase == GPUParticlesFrame::Phase::Early)
+				PublishRibbonFrame(!paused);
 		}
 		// The output guard is gone before publishing the new generation.
 		frameLifecycle.Publish(state->frameCount, !paused);
 	} catch (const std::exception& e) {
+		GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 		frameLifecycle.Fail();
+		InvalidateRibbon(false);
 		logger::error("[GPU Particles] Core update failed ({}); skipping consumers this frame", e.what());
 	} catch (...) {
+		GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 		frameLifecycle.Fail();
-	}
-	// Consumer preparation is deliberately outside the simulation transaction.
-	if (a_phase == GPUParticlesFrame::Phase::Early && frameLifecycle.IsReady(state->frameCount, true)) {
-		PreparePhysicalInputs();
-		ProduceTransmittance();
+		InvalidateRibbon(false);
 	}
 }
 
@@ -6722,8 +7745,10 @@ void GPUParticles::Draw()
 	// render target already holds the shaded scene and the additive particles can be
 	// layered straight on top of it.
 	FrameState published;
-	if (!globals::state || !QueryFrameState(globals::state->frameCount, false, published))
+	RibbonFrameState ribbonPublished;
+	if (!globals::state || (!QueryFrameState(globals::state->frameCount, false, published) && !QueryRibbonFrameState(globals::state->frameCount, ribbonPublished)))
 		return;
+	ribbonConsumer.ready=false;
 	auto context = globals::d3d::context;
 	auto renderer = globals::game::renderer;
 	if (!context || !renderer)
@@ -6744,12 +7769,13 @@ void GPUParticles::Draw()
 		uint32_t maxEntries = 0;
 		for (const auto& group : renderGroups)
 			maxEntries = std::max(maxEntries, group.totalEntries);
-		if (sortCapacity != maxEntries) {
+		// A live Ribbon consumer may have enlarged the shared lists on the prior frame.
+		// The native-only provisional plan must not shrink them before Ribbon prepares again.
+		if (sortCapacity != maxEntries && (!ribbonRuntime.available || sortCapacity < maxEntries)) {
 			try {
 				CreateSortResources();
 			} catch (const std::exception& e) {
-				logger::error("[GPU Particles] Sort buffer rebuild failed ({}); alpha and premultiplied emitters draw additively", e.what());
-				sortCapacity = 0;
+				logger::error("[GPU Particles] Sort buffer rebuild failed ({}); previous transaction retained", e.what());
 			}
 		}
 	}
@@ -6787,7 +7813,7 @@ void GPUParticles::Draw()
 	// ComputeTotalSlots). Clamping to bufferCapacity repeats what the buffers already
 	// hold, and keeps a failed rebuild from dispatching outside the UAV.
 	const uint32_t totalSlots = std::min(ComputeTotalSlots(), bufferCapacity);
-	if (totalSlots == 0)
+	if (totalSlots == 0 && !QueryRibbonFrameState(globals::state->frameCount, ribbonPublished))
 		return;
 
 	// Publishes the slot count the settings UI shows, and consumes the readback request
@@ -6818,7 +7844,7 @@ void GPUParticles::Draw()
 	// that overlaps the same address serialises on it. That cost belongs to a diagnostic,
 	// not to the shipping draw, so the probe is a shader variant of its own and is bound
 	// on these frames only (docs/issues/performance.md).
-	const bool clipProbeActive = clipProbeRequested && diagnosticFrame && renderPSProbe && renderPSPremultipliedProbe;
+	const bool clipProbeActive = clipProbeRequested && diagnosticFrame && renderPSProbe;
 
 	// With the probe switched off there is no GPU position to show, so the overlay's
 	// second crosshair is withdrawn rather than left pointing at an old frame. While it
@@ -7082,6 +8108,9 @@ void GPUParticles::Draw()
 	if (settings.UseTextureColor) {
 		perFrame.padding0 |= kPerFrameFlagUseTextureColor;
 	}
+	if (settings.EnableScreenSpaceBounce && settings.DebugVisualizeBounce) {
+		perFrame.padding0 |= kPerFrameFlagDebugIsolateBounce;
+	}
 	// The material diagnostics, in the bits above the probes (see kPerFrameFlagDiag*). They
 	// are session only - they are not part of the settings file - and they change what the
 	// pixel shader does with the sprite, nothing else: the blend state, the sort and the
@@ -7110,6 +8139,8 @@ void GPUParticles::Draw()
 	// from the scene, not out of the material).
 	const uint32_t shadowDiagnosticMode = static_cast<uint32_t>(std::clamp(
 		shadowDiagnostics.mode, 0, static_cast<int>(ShadowDiagnosticMode::Fade)));
+	const uint32_t diagnosticView = static_cast<uint32_t>(std::clamp(diagnostics.view, 0, static_cast<int>(MaterialView::SampledAlpha)));
+	const uint32_t diagnosticAlphaCount = static_cast<uint32_t>(std::clamp(diagnostics.alphaCount, 0, 2));
 	if (shadowDiagnosticMode != static_cast<uint32_t>(ShadowDiagnosticMode::Off)) {
 		perFrame.padding0 |= (shadowDiagnosticMode << kPerFrameFlagShadowDiagModeShift) & (kPerFrameFlagShadowDiagModeMask << kPerFrameFlagShadowDiagModeShift);
 	} else if (stageDiagnosticMode != static_cast<uint32_t>(MaterialStageDiagnosticMode::Off)) {
@@ -7139,10 +8170,36 @@ void GPUParticles::Draw()
 			perFrame.padding0 |= kPerFrameFlagDiagBypassFog;
 		if (diagnostics.straightOutput)
 			perFrame.padding0 |= kPerFrameFlagDiagStraightOutput;
-		const uint32_t diagnosticView = static_cast<uint32_t>(std::clamp(diagnostics.view, 0, static_cast<int>(MaterialView::SampledAlpha)));
 		perFrame.padding0 |= (diagnosticView << kPerFrameFlagDiagViewShift) & (kPerFrameFlagDiagViewMask << kPerFrameFlagDiagViewShift);
-		const uint32_t diagnosticAlphaCount = static_cast<uint32_t>(std::clamp(diagnostics.alphaCount, 0, 2));
 		perFrame.padding0 |= (diagnosticAlphaCount << kPerFrameFlagDiagAlphaShift) & (kPerFrameFlagDiagAlphaMask << kPerFrameFlagDiagAlphaShift);
+	}
+	// One alpha application is the shipping premultiplied path, not a diagnostic.
+	constexpr auto hasLegacyOverride = [](const MaterialDiagnostics& material, uint32_t view, uint32_t alphaCount) {
+		return view != 0u || alphaCount != 1u || material.whiteRGB || material.ignoreAlpha ||
+			material.bypassColorKey || material.bypassFade || material.bypassFog || material.straightOutput;
+	};
+	constexpr MaterialDiagnostics defaultMaterial{};
+	static_assert(!hasLegacyOverride(defaultMaterial, defaultMaterial.view, defaultMaterial.alphaCount));
+	static_assert(hasLegacyOverride(defaultMaterial, 0, 0) && hasLegacyOverride(defaultMaterial, 0, 2));
+	const bool shadingDiagnostic = shadowDiagnosticMode || stageDiagnosticMode ||
+		hasLegacyOverride(diagnostics, diagnosticView, diagnosticAlphaCount);
+	const auto& engineMotion = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
+	ID3D11RenderTargetView* motionTarget = nullptr;
+	auto* additiveDrawBlend = additiveBlendState.get();
+	auto* transparentDrawBlend = premultipliedBlendState.get();
+	const bool sameMainEye = (uploadedCameraPos - engineCameraPos).LengthSquared() <= 0.01f;
+	if (settings.TransparentMotionVectors && !REL::Module::IsVR() && cameraResolvedThisFrame && volumeCameraMirrorValid &&
+		sameMainEye && !clipProbeActive && projectionMode == 0 && cameraOriginProbe == 0 &&
+		!settings.DebugTintMagenta && !shadingDiagnostic &&
+		GPUParticlesSceneMotion::CompatibleTargets(globals::d3d::device, main.RTV, main.texture, engineMotion.RTV, engineMotion.texture)) {
+		auto* add = sceneMotionBlends.Get(globals::d3d::device, additiveDrawBlend, 0);
+		auto* alpha = sceneMotionBlends.Get(globals::d3d::device, transparentDrawBlend, 1);
+		if (add && alpha) {
+			motionTarget = engineMotion.RTV;
+			additiveDrawBlend = add;
+			transparentDrawBlend = alpha;
+			perFrame.padding0 |= GPUParticlesSceneMotion::DrawFlag;
+		}
 	}
 	perFrameCB->Update(perFrame);
 	// What the panel's predictions run through: the exact block this draw uploaded. DrawSettings()
@@ -7377,7 +8434,15 @@ void GPUParticles::Draw()
 	// The guard owns the whole exit sequence, the shared backup included, so the
 	// engine's bindings are put back whether the pass ends normally or not.
 	GPUParticlesUtil::ScopedParticleStateBackup particleSlots(context, stateBackup);
+	std::optional<GPUParticlesSceneMotion::ReadAliasScope> motionReadAliases;
+	if (motionTarget) motionReadAliases.emplace(context, engineMotion.texture);
+	GPUParticlesCross::DrawBindings crossSlots(context);
 	ParticlePointDetail::VertexResultSlot pointResultSlot(context);
+	std::optional<GPUParticlesRibbon::RenderBindings> ribbonSlots;
+	ribbonSlots.emplace(context);
+	PrepareRibbonConsumerResources();
+	std::optional<GPUParticlesRibbon::ProducerBindings> ribbonDrawAliases;
+	if(ribbonConsumer.available)ribbonDrawAliases.emplace(context,std::array<ID3D11Resource*,9>{RibbonProduction::Resource(ribbonRuntime.endpoints),RibbonProduction::Resource(ribbonRuntime.segments),RibbonProduction::Resource(ribbonRuntime.emitters),RibbonProduction::Resource(ribbonConsumer.points),sortSlotBuffer?sortSlotBuffer->resource.get():nullptr,sortKeyBuffer?sortKeyBuffer->resource.get():nullptr,sortSortedSlotBuffer?sortSortedSlotBuffer->resource.get():nullptr,sortBinBuffer?sortBinBuffer->resource.get():nullptr,sortRankBuffer?sortRankBuffer->resource.get():nullptr});
 
 	auto* profiler = globals::profiler;
 
@@ -7451,6 +8516,7 @@ void GPUParticles::Draw()
 				++definition.probeAliveInWindow;
 			}
 
+			DiagnoseCrossState(definition, slots, firstSlot, window);
 			context->Unmap(particleProbeStaging->resource.get(), 0);
 		}
 	}
@@ -7828,10 +8894,10 @@ void GPUParticles::Draw()
 		// [Emitter] DepthTest = Off emitter behind geometry anyway - and write particle depths
 		// into the scene buffer for the passes after this one. Only when no view was bound at
 		// all is the null state the same thing.
-		ID3D11DepthStencilState* const noDepthState = mainDSV ? noDepthTestState.get() : nullptr;
+		ID3D11DepthStencilState* noDepthState = mainDSV ? noDepthTestState.get() : nullptr;
 
-		ID3D11RenderTargetView* renderTargets[] = { main.RTV };
-		context->OMSetRenderTargets(1, renderTargets, mainDSV);
+		ID3D11RenderTargetView* renderTargets[] = { main.RTV, motionTarget };
+		context->OMSetRenderTargets(motionTarget ? 2u : 1u, renderTargets, mainDSV);
 
 		// Clip probe (see kClipProbeWords). Cleared before the draw and bound as output merger UAVs at
 		// slots 1 and 2, which is where RenderPS.hlsl publishes one fragment's view space position. The
@@ -7854,7 +8920,7 @@ void GPUParticles::Draw()
 
 		// Defaults for the loop below: each emitter overrides the blend state, and the
 		// sprite shader that goes with it, from its own BlendMode.
-		context->OMSetBlendState(additiveBlendState.get(), nullptr, 0xFFFFFFFF);
+		context->OMSetBlendState(additiveDrawBlend, nullptr, 0xFFFFFFFF);
 		// Both supported modes are order independent, so no particle sort and no depth write is
 		// needed for them to composite correctly. Occlusion is the one thing here that does read
 		// depth, and it is per emitter: the loop below swaps this state per emitter (see
@@ -7878,12 +8944,19 @@ void GPUParticles::Draw()
 		// The vertex stage reads no engine per frame data at all any more: RenderVS.hlsl projects
 		// with the matrices in our own per frame block (b1) and the position in the same block,
 		// so the draw is independent of whatever the engine left in register(b12). The pixel
-		// stage still gets the engine's buffer because ExponentialHeightFog.hlsli compiles
-		// references to FrameBuffer::CameraViewProj; the NoVolumetric path this pass takes never
-		// evaluates them, and the buffer belongs to the engine, so leaving it bound is harmless.
+		// stage uses the engine b12 for verified scene fog and the native motion helper.
+		// The bindings below supply that buffer explicitly rather than reading a previous pass's slot.
 		// Capture only now: point compute precedes the published pixel consumption window.
 		const auto lightingInputs = ParticleLighting::CapturePixelInputs(context, lightingFrame);
 		ParticleLighting::PixelBindings lightingBindings(context, lightingInputs);
+		struct FogViewScope {
+			ID3D11DeviceContext* context;
+			winrt::com_ptr<ID3D11ShaderResourceView> saved;
+			explicit FogViewScope(ID3D11DeviceContext* c) : context(c) { context->PSGetShaderResources(19, 1, saved.put()); }
+			~FogViewScope() { auto* view = saved.get(); context->PSSetShaderResources(19, 1, &view); }
+		} fogViewScope(context);
+		globals::features::exponentialHeightFog.BindIntegratedLightScatteringForMainView(context,
+			cameraResolvedThisFrame && volumeCameraMirrorValid ? lightingInputs.constants[2].Get() : nullptr, uploadedCameraPos);
 		lastLightingFrame = lightingFrame; // CPU verdicts only; COM references end with this scope.
 
 		// The per emitter data the draws read: the curves, the sprite's slice and the
@@ -7900,6 +8973,26 @@ void GPUParticles::Draw()
 		// it needs is missing.
 		lastFrameShadowAvailability = ShadowAvailabilityOf(lightingFrame.directionalShadow);
 		UploadEmitterRenderData(lightingFrame);
+		// Keep the existing RGB transport to the sprite/Cross VS, Volume PS and
+		// Ribbon endpoint interpolation. Never write to L3b's own output buffers.
+		std::optional<GPUParticlesScreenSpaceBounce::ScopedRibbonIrradiance> ribbonBounce;
+		if (settings.EnableScreenSpaceBounce && haveViewport && viewport.TopLeftX == 0 && viewport.TopLeftY == 0) {
+			const auto bounce = EvaluateScreenSpaceBounce(main.texture, pointResult);
+			if (bounce.centers) {
+				pointResult = bounce.centers;
+				context->VSSetShaderResources(3, 1, &pointResult);
+			}
+			if (bounce.endpoints)
+				ribbonBounce.emplace(ribbonConsumer.points, screenSpaceBounce.endpoints, ribbonConsumer.pointReady);
+		}
+		// Legacy optional consumers prepare their original population; Mesh owns only the post-sort bridge.
+		if (meshRuntime) meshRuntime->groupAdmission = false;
+		const bool crossDrawReady = PrepareCrossDraws();
+		// Commit the healthy native plan first. Ribbon keeps it until its optional transaction succeeds.
+		// A failed Cross preparation is excluded here, before any group is marked consumed.
+		BuildRenderGroups();
+		const bool ribbonDrawReady = PrepareRibbonDraws();
+		if (meshRuntime) PrepareMeshGroups();
 
 		// The anchor probe measures the SAME input, so the frame's answer
 		// applies to it too: with no shadow input there is nothing to measure,
@@ -7923,7 +9016,7 @@ void GPUParticles::Draw()
 		for (const auto& group : renderGroups)
 			maxGroupEntries = std::max(maxGroupEntries, group.totalEntries);
 
-		const bool sortReady = settings.DepthSort && renderVSSorted && renderPS &&
+		const bool sortReady = settings.DepthSort && renderVSSorted && renderPS && premultipliedBlendState &&
 			sortBuildCS && sortHistogramCS && sortScanCS && sortScatterCS &&
 			emitterRenderDataBuffer && emitterTextureArray &&
 			SortResourcesUsable(maxGroupEntries);
@@ -7931,25 +9024,15 @@ void GPUParticles::Draw()
 		if (!sortReady && !sortFallbackReported) {
 			sortFallbackReported = true;
 			logger::warn("[GPU Particles] The depth sort is unavailable ({}); the alpha and premultiplied emitters are drawn additively instead",
-				!settings.DepthSort ? "the panel's Depth Sort switch is off" : "the sort shaders or buffers are missing");
+				!settings.DepthSort ? "the panel's Depth Sort switch is off" : "the sort shaders, buffers or blend state are missing");
 		}
 
-		// Which group each emitter belongs to, and which of those groups can be drawn
-		// the way they ask for. A group whose blend mode needs a shader variant that
-		// failed to compile falls back to additive as well.
-		constexpr uint32_t kNoGroup = 0xFFFFFFFFu;
-		std::vector<uint32_t> groupOfEmitter(emitters.size(), kNoGroup);
-		std::vector<bool> groupUsable(renderGroups.size(), false);
-		for (size_t groupIndex = 0; groupIndex < renderGroups.size(); ++groupIndex) {
-			const auto& group = renderGroups[groupIndex];
-			// Both alpha modes need the same two things: the premultiplied shader variant
-			// (it is what applies the coverage fade) and the blend state that goes with it.
-			// Without them the group is drawn additively instead, which is wrong but stable.
-			const bool usable = sortReady && renderPSPremultiplied && premultipliedBlendState;
-			groupUsable[groupIndex] = usable;
-
-			for (uint32_t emitterIndex : group.emitters)
-				groupOfEmitter[emitterIndex] = static_cast<uint32_t>(groupIndex);
+		// Omit only emitters actually admitted to the sorted draw from the additive pass.
+		std::vector<bool> sortedEmitters(emitters.size(), false);
+		if (sortReady) {
+			for (const auto& group : renderGroups)
+				for (uint32_t emitterIndex : group.emitters)
+					sortedEmitters[emitterIndex] = true;
 		}
 
 		// The sprite and the per emitter table, bound once: both draws read them the
@@ -8006,6 +9089,9 @@ void GPUParticles::Draw()
 		// these bindings has to be undone by hand.
 		context->PSSetConstantBuffers(0, 2, renderConstantBuffers);
 
+		// Opaque surfaces have already joined native Lighting/GBuffer and main depth.
+		// This late window remains exclusively the original transparent consumers.
+
 		// The additive emitters first, one draw each, in the same load order the pool
 		// was partitioned in. They are order independent, so they need neither a sort
 		// nor a group.
@@ -8024,26 +9110,42 @@ void GPUParticles::Draw()
 		// full slot range and no survivor count is collected.
 		for (size_t emitterIndex = 0; emitterIndex < emitters.size(); ++emitterIndex) {
 			const auto& definition = emitters[emitterIndex];
-			// First exclusion also covers the unavailable-sort additive fallback.
-			if (definition.volume)
+			if (definition.renderMode == RenderMode::Mesh) {
+				if (definition.blendMode != BlendMode::Additive || !MeshReady(static_cast<uint32_t>(emitterIndex))) continue;
+				RenderGroup group; group.occlude = EmitterOccluded(definition);
+				group.emitters.push_back(static_cast<uint32_t>(emitterIndex)); group.totalEntries = definition.quota; group.hasMesh = true;
+				group.meshTriangles = uint64_t(definition.quota) * meshRuntime->drawRows[emitterIndex].y;
+				context->OMSetBlendState(additiveDrawBlend, nullptr, 0xFFFFFFFF);
+				context->OMSetDepthStencilState(group.occlude && mainDSV ? occludeDepthStates[depthFuncIndex].get() : noDepthState, 0);
+				if (spriteDepthDecision.drawSprites) DrawMeshGroup(group, false, lightingFrame);
+				continue;
+			}
+			if(definition.renderMode==RenderMode::Ribbon){
+				if(!ribbonDrawReady || definition.blendMode!=BlendMode::Additive || definition.ribbonDense>=ribbonRuntime.flows.size())continue;
+				const auto& data=ribbonRuntime.flows[definition.ribbonDense].data;uint32_t instances=0;
+				if(!BindRibbonDraw(data.ranges.y*data.render.z,1,definition.ribbonDense,instances))continue;
+				ID3D11ShaderResourceView* mainParticleView = particleBuffer ? particleBuffer->srv.get() : nullptr;
+				context->VSSetShaderResources(0, 1, &mainParticleView);
+				context->OMSetBlendState(additiveDrawBlend,nullptr,0xFFFFFFFF);
+				context->OMSetDepthStencilState(EmitterOccluded(definition)&&mainDSV?occludeDepthStates[depthFuncIndex].get():noDepthState,0);
+				context->VSSetShader(ribbonConsumer.vertex.get(),nullptr,0);context->PSSetShader(ribbonConsumer.pixel[clipProbeActive].get(),nullptr,0);
+				ID3D11Buffer* constants=ribbonConsumer.emitters[emitterIndex]->CB();context->VSSetConstantBuffers(0,1,&constants);context->PSSetConstantBuffers(0,1,&constants);
+				if(spriteDepthDecision.drawSprites)context->DrawInstanced(4,instances,0,0);
+				continue;
+			}
+			// Unavailable Ribbon transparency never enters the old additive fallback.
+			if (definition.renderMode == RenderMode::Volume || (definition.renderMode == RenderMode::CrossBillboard && !crossDrawReady))
 				continue;
 			const uint32_t quota = definition.quota;
 			if (quota == 0)
 				continue;
 
-			// The emitters of a group the group loop draws are drawn there, not here.
-			// The ones whose group fell back are drawn additively instead.
-			const uint32_t groupIndex = groupOfEmitter[emitterIndex];
-			const bool drawnAsGroup = groupIndex != kNoGroup && groupUsable[groupIndex];
-			if (definition.blendMode != BlendMode::Additive && drawnAsGroup)
+			if (sortedEmitters[emitterIndex])
 				continue;
 
-			// The additive mode uses the plain sprite shader - the one whose fade scales
-			// the brightness, because the additive blend has no alpha term - and needs no
-			// sort. The same shader is what an alpha emitter falls back to when its group
-			// cannot be drawn, and it is drawn with the additive blend state then too, so
-			// the two always agree.
-			context->OMSetBlendState(additiveBlendState.get(), nullptr, 0xFFFFFFFF);
+			// Both these emitters and the sorted path use the same premultiplied output.
+			// The additive blend adds it without attenuating the destination.
+			context->OMSetBlendState(additiveDrawBlend, nullptr, 0xFFFFFFFF);
 			context->PSSetShader(clipProbeActive ? renderPSProbe.get() : renderPS.get(), nullptr, 0);
 
 			// Occlusion follows the same per emitter rule as the blend state: swap
@@ -8057,7 +9159,8 @@ void GPUParticles::Draw()
 			// Rebuild the emitter block this draw reads. previousWorldPosition is this
 			// frame's origin by now (the Emit/Simulate loop wrote it back), and the draw
 			// reads nothing that depends on the spawn count, so 0 is fine here.
-			emitterCB->Update(BuildEmitterData(definition, definition.previousWorldPosition, static_cast<uint32_t>(emitterIndex), definition.slotBase, 0));
+			if(ribbonConsumer.ready){ID3D11Buffer* constants=ribbonConsumer.emitters[emitterIndex]->CB();context->VSSetConstantBuffers(0,1,&constants);context->PSSetConstantBuffers(0,1,&constants);}
+			else emitterCB->Update(BuildEmitterData(definition, definition.previousWorldPosition, static_cast<uint32_t>(emitterIndex), definition.slotBase, 0));
 
 			// Pass 1.5 for THIS emitter: compact the slots of [slotBase, slotBase + quota)
 			// that are alive and on screen. It has to run here rather than once over the
@@ -8151,7 +9254,9 @@ void GPUParticles::Draw()
 //				ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get() };
 //				context->VSSetShaderResources(0, 1, particleViews);
 //			}
-			context->VSSetShader(renderVS.get(), nullptr, 0);
+			ribbonSlots->RestoreRasterizer();
+			const bool crossGeometry = definition.renderMode == RenderMode::CrossBillboard;
+			context->VSSetShader(crossGeometry ? crossRenderVS.get() : renderVS.get(), nullptr, 0);
 			// Slot 0 is the particle buffer. The unsorted variant lifts SV_InstanceID
 			// into the pool with the emitter's slotBase instead, which it reads out of
 			// the emitter block.
@@ -8170,41 +9275,47 @@ void GPUParticles::Draw()
 //				context->DrawInstancedIndirect(indirectArgsBuffer->resource.get(), 0);
 //			else
 //				context->DrawInstanced(4, quota, 0, 0);
-			if (spriteDepthDecision.drawSprites) context->DrawInstanced(4, quota, 0, 0);
+			uint32_t instances = quota;
+			if (crossGeometry && !BindCrossDraw(quota, definition.cross.planeCount, instances)) continue;
+			if (spriteDepthDecision.drawSprites) context->DrawInstanced(4, instances, 0, 0);
 		}
 
-		// Then the alpha groups, one draw each. A group holds every emitter that
-		// shares its blend mode and its depth state, so the sprites of two
-		// overlapping emitters DO interleave by depth: they are one list, sorted
-		// back to front as a whole (docs/design/depth-sorting.md).
-		//
-		// The additive emitters go first: the two blend modes cannot be sorted against
-		// each other - they are different blend states, and a draw binds exactly one
-		// of them - so the order between them is a decision rather than a result. The
-		// alpha sprites being the last word on the frame reads as "the smoke sits in
-		// front of the glow".
-		for (size_t groupIndex = 0; groupIndex < renderGroups.size(); ++groupIndex) {
-			if (!groupUsable[groupIndex])
-				continue;
+		// Then the alpha groups, one sorted draw per effective depth state. Additive
+		// still goes first: it is a different OM blend operation, not part of the sort.
+		for (size_t groupIndex = 0; sortReady && groupIndex < renderGroups.size(); ++groupIndex) {
+			auto& group = renderGroups[groupIndex];
 
-			const auto& group = renderGroups[groupIndex];
-
-			// Both alpha modes draw with the SAME pair: the premultiplied sprite shader
-			// and the ONE / INV_SRC_ALPHA blend state. The variant is what tells the
-			// shader that a fade has to remove the sprite's coverage instead of its
-			// brightness, so the blend state and the shader always change together
-			// (docs/issues/blending-modes.md). The clip probe doubles the choice: the
-			// probe variant of the same sprite path.
-			context->OMSetBlendState(premultipliedBlendState.get(), nullptr, 0xFFFFFFFF);
-			context->PSSetShader(clipProbeActive ? renderPSPremultipliedProbe.get() : renderPSPremultiplied.get(), nullptr, 0);
+			// The same premultiplied material goes to this different OM blend state.
+			context->OMSetBlendState(transparentDrawBlend, nullptr, 0xFFFFFFFF);
+			context->PSSetShader(group.hasRibbon ? ribbonConsumer.pixel[clipProbeActive].get() : (clipProbeActive ? renderPSProbe.get() : renderPS.get()), nullptr, 0);
 
 			// Occlusion is the group's: every emitter of it agrees on it.
 			context->OMSetDepthStencilState(group.occlude && mainDSV ? occludeDepthStates[depthFuncIndex].get() : noDepthState, 0);
 
 			// Sort the group's particles back to front, as one list.
 			profiler->BeginPass("GPUParticles::Sort");
-			SortRenderGroup(group);
+			bool meshSortReady = true;
+			try { SortRenderGroup(group); }
+			catch (...) { if(!group.hasMesh){profiler->EndPass();throw;} meshSortReady=false; }
 			profiler->EndPass();
+			bool meshFallback = false;
+			if (group.hasMesh) {
+				if (!spriteDepthDecision.drawSprites || (meshSortReady && DrawMeshGroup(group, true, lightingFrame))) continue;
+				meshFallback = true;
+				// Optional Mesh preparation failed before drawing. Re-sort only the intact legacy population.
+				std::erase_if(group.emitters, [&](uint32_t index) { return emitters[index].renderMode == RenderMode::Mesh; });
+				group.totalEntries = 0; group.hasMesh = false; group.hasCross = false; group.hasRibbon = false; group.planeBudget = 1; group.effectivePlanes = 0;
+				for (auto index : group.emitters) {
+					auto& e = emitters[index]; const bool ribbon = e.renderMode == RenderMode::Ribbon;
+					const uint32_t entries = ribbon ? ribbonRuntime.flows[e.ribbonDense].data.ranges.y * e.ribbon.subdivisions : e.quota;
+					e.groupEntryBase = group.totalEntries; group.totalEntries += entries;
+					const uint32_t planes = e.renderMode == RenderMode::CrossBillboard ? e.cross.planeCount : 1;
+					group.hasCross |= e.renderMode == RenderMode::CrossBillboard; group.hasRibbon |= ribbon;
+					group.planeBudget = std::max(group.planeBudget, planes); group.effectivePlanes += uint64_t(entries) * planes;
+				}
+				if (!group.totalEntries) continue;
+				SortRenderGroup(group);
+			}
 
 			// The grouped draw. Slot 0 is the particle buffer, slot 1 the group's
 			// sorted list, slot 2 the per emitter render data. The list holds the
@@ -8223,11 +9334,22 @@ void GPUParticles::Draw()
 			// the render data buffer instead, so fxc strips the emitter block
 			// from that variant entirely. The block is still bound, so the draw
 			// does not depend on that stripping.
-			context->VSSetShader(renderVSSorted.get(), nullptr, 0);
-			ID3D11ShaderResourceView* sortedViews[] = { particleBuffer->srv.get(), sortSortedSlotBuffer->srv.get(), emitterRenderDataBuffer->SRV() };
+			context->VSSetShader(group.hasRibbon ? (group.hasCross?ribbonConsumer.crossVertex.get():ribbonConsumer.sortedVertex.get()) : (group.hasCross ? crossRenderVSSorted.get() : renderVSSorted.get()), nullptr, 0);
+			ID3D11ShaderResourceView* sortedViews[] = { particleBuffer ? particleBuffer->srv.get() : nullptr, sortSortedSlotBuffer->srv.get(), emitterRenderDataBuffer->SRV() };
 			context->VSSetShaderResources(0, 3, sortedViews);
 
-			if (spriteDepthDecision.drawSprites) context->DrawInstanced(4, group.totalEntries, 0, 0);
+			ribbonSlots->RestoreRasterizer();
+			uint32_t instances = group.totalEntries;
+			if (meshFallback && (group.hasCross || group.hasRibbon) && !BindMeshLegacyGeometry(group, instances)) continue;
+			if(!meshFallback && group.hasRibbon && !BindRibbonDraw(group.totalEntries,group.planeBudget,UINT32_MAX,instances))continue;
+			if (group.hasCross) {
+				if (!crossDrawReady || (!meshFallback && !group.hasRibbon && !BindCrossDraw(group.totalEntries, group.planeBudget, instances))) continue;
+				if ((updateTiming.frameIndex % 300u) == 0u)
+					logger::info("[GPU Particles] Cross group {}: entries={} actualPlaneBudget={} submittedPlanes={} effectivePlanes={} emptyPlanes={} vertexRequests={}",
+						groupIndex, group.totalEntries, group.planeBudget, instances, group.effectivePlanes,
+						uint64_t(instances) - group.effectivePlanes, uint64_t(instances) * 4u);
+			}
+			if (spriteDepthDecision.drawSprites) context->DrawInstanced(4, instances, 0, 0);
 		}
 
 		ID3D11RenderTargetView* nullRenderTargets[] = { nullptr };
@@ -8250,21 +9372,39 @@ void GPUParticles::Draw()
 			for (uint32_t index = 0; index < emitters.size(); ++index) {
 				const auto& definition = emitters[index];
 				if (definition.volume && definition.quota > 0)
-					volumeRequests.push_back({ definition.volumeAsset, index, definition.slotBase, definition.quota, GPUParticlesVolume::VolumeOcclusion(volumeVisibilityTests, EmitterOccluded(definition)) });
+					volumeRequests.push_back({
+						definition.volumeAsset, index, definition.slotBase, definition.quota,
+						GPUParticlesVolume::VolumeOcclusion(volumeVisibilityTests, EmitterOccluded(definition)),
+						definition.volumeShading.shadowStrength,
+						definition.volumeShading.scatteringG,
+						definition.volumeShading.ambientOcclusion,
+						definition.volumeShading.maxSteps,
+						definition.volumeShading.multiScatter
+					});
 			}
 			if (!volumeRequests.empty()) {
 				if (!volumeRenderer.compilationAttempted) {
 					volumeRenderer.compilationAttempted = true;
 					try {
-						std::vector<std::pair<const char*, const char*>> defines;
+						std::vector<std::pair<const char*, const char*>> defines{ { "GPUPARTICLES_SCENE_VOLUMETRIC_FOG", "1" } };
+						if (settings.TransparentMotionVectors) defines.emplace_back("GPUPARTICLES_TRANSPARENT_MOTION", "1");
 						if (globals::features::ibl.loaded) defines.push_back({ "IBL", nullptr });
 						if (globals::features::screenSpaceGI.loaded) defines.push_back({ "SSGI", nullptr });
 						if (globals::features::volumetricShadows.loaded) defines.push_back({ "VOLUMETRIC_SHADOWS", nullptr });
 						if (globals::features::skylighting.loaded && globals::features::skylighting.texProbeArray) defines.push_back({ "SKYLIGHTING", nullptr });
-						volumeRenderer.vertexShader.Attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\VolumeVS.hlsl", {}, "vs_5_0")));
+						if (globals::features::lightLimitFix.loaded) defines.push_back({ "LIGHT_LIMIT_FIX", "1" });
+						if (globals::features::inverseSquareLighting.loaded) defines.push_back({ "ISL", "1" });
+						volumeRenderer.vertexShader.Attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\VolumeBoxVS.hlsl", {}, "vs_5_0")));
 						volumeRenderer.pixelShader.Attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\VolumePS.hlsl", defines, "ps_5_0")));
+						volumeRenderer.froxelInjectCS.Attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\VolumeFroxelInjectCS.hlsl", defines, "cs_5_0")));
+						volumeRenderer.froxelLightCS.Attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\VolumeFroxelLightCS.hlsl", defines, "cs_5_0")));
+						volumeRenderer.froxelIntegrateCS.Attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\VolumeFroxelIntegrateCS.hlsl", defines, "cs_5_0")));
+						volumeRenderer.froxelApplyVS.Attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\VolumeVS.hlsl", {}, "vs_5_0")));
+						volumeRenderer.froxelApplyPS.Attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\VolumeFroxelApplyPS.hlsl", defines, "ps_5_0")));
 						if (!volumeRenderer.vertexShader || !volumeRenderer.pixelShader)
 							logger::warn("[GPU Particles] Volume shader compilation failed; only volume rendering disabled until shader cache clear");
+						else if (!volumeRenderer.froxelInjectCS || !volumeRenderer.froxelLightCS || !volumeRenderer.froxelIntegrateCS || !volumeRenderer.froxelApplyVS || !volumeRenderer.froxelApplyPS)
+							logger::warn("[GPU Particles] Volume Froxel shader compilation failed; falling back to OBB raymarch");
 					} catch (const std::exception& error) {
 						logger::warn("[GPU Particles] Volume shader compilation failed: {}; sprites unaffected", error.what());
 					}
@@ -8286,6 +9426,8 @@ void GPUParticles::Draw()
 				DirectX::XMVECTOR determinant;
 				const auto inverse = DirectX::XMMatrixTranspose(DirectX::XMMatrixInverse(&determinant, forward));
 				DirectX::XMStoreFloat4x4(&frame.inverseClip, inverse);
+				DirectX::XMFLOAT4X4 forwardMatrix{};
+				DirectX::XMStoreFloat4x4(&forwardMatrix, forward);
 				const float determinantValue = DirectX::XMVectorGetX(determinant);
 				bool finite = std::isfinite(determinantValue) && determinantValue != 0;
 				const float* values = &frame.inverseClip._11;
@@ -8297,11 +9439,47 @@ void GPUParticles::Draw()
 					frame.viewport = { viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height };
 					frame.depthRange = { viewport.MinDepth, viewport.MaxDepth, 0, 0 };
 					frame.control.z = settings.UseTextureColor ? 1u : 0u;
+					frame.control.w = globals::state ? globals::state->frameCount : 0u;
+					if (settings.TransparentMotionVectors) {
+						auto* volumeMotionFrame = perFrameCB->CB();
+						context->PSSetConstantBuffers(1, 1, &volumeMotionFrame);
+					}
+					GPUParticlesVolume::Renderer::PointLightInputs volumePointInputs{};
+					if (lightingFrame.point.available && globals::features::lightLimitFix.loaded) {
+						auto& llf = globals::features::lightLimitFix;
+						volumePointInputs.constants = pointLighting.constants ? pointLighting.constants->CB() : nullptr;
+						volumePointInputs.lights = pointLighting.lights ? pointLighting.lights->srv.get() : nullptr;
+						volumePointInputs.list = llf.lightIndexList ? llf.lightIndexList->srv.get() : nullptr;
+						volumePointInputs.grid = llf.lightGrid ? llf.lightGrid->srv.get() : nullptr;
+						volumePointInputs.shadows = pointLighting.shadows ? pointLighting.shadows->srv.get() : nullptr;
+						volumePointInputs.rooms = pointLighting.rooms ? pointLighting.rooms->srv.get() : nullptr;
+						volumePointInputs.shadowMap = pointLighting.activeShadowMap;
+					}
+					GPUParticlesVolume::Renderer::BounceInputs volumeBounceInputs{};
+					if (settings.EnableScreenSpaceBounce && haveViewport && viewport.TopLeftX == 0 && viewport.TopLeftY == 0 && globals::state) {
+						if (const auto* ssgiInputs = globals::features::screenSpaceGI.GetDiffuseGatherInputs(globals::state->frameCount)) {
+							const uint32_t bounceMode = std::min(ssgiInputs->resolutionMode, 2u);
+							if (!volumeRenderer.froxelBounceCS[bounceMode] && !volumeRenderer.froxelBounceAttempted[bounceMode]) {
+								volumeRenderer.froxelBounceAttempted[bounceMode] = true;
+								std::vector<std::pair<const char*, const char*>> bDefines{ { "GI", "1" }, { "GPUPARTICLES_BOUNCE_FROXEL", "1" } };
+								if (bounceMode == 1u) bDefines.emplace_back("HALF_RES", "1");
+								if (bounceMode == 2u) bDefines.emplace_back("QUARTER_RES", "1");
+								volumeRenderer.froxelBounceCS[bounceMode].Attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(
+									L"Data\\Shaders\\GPUParticles\\ParticleScreenSpaceBounceCS.hlsl", bDefines, "cs_5_0", "GatherParticleScreenSpaceBounce")));
+							}
+							volumeBounceInputs = {
+								ssgiInputs->constants, ssgiInputs->camera, ssgiInputs->workingDepth,
+								ssgiInputs->radiance, ssgiInputs->noise, ssgiInputs->normals,
+								ssgiInputs->pointClamp, ssgiInputs->linearClamp, ssgiInputs->frame, bounceMode,
+								settings.EnableScreenSpaceBounce && settings.DebugVisualizeBounce
+							};
+						}
+					}
 					profiler->BeginPass("GPUParticles::Volume");
-					volumeRenderer.Draw(globals::d3d::device, context, volumeRequests, frame, main.RTV,
+					volumeRenderer.Draw(globals::d3d::device, context, volumeRequests, frame, forwardMatrix, main.RTV,
 						Util::GetCurrentSceneDepthSRV(true), particleBuffer->srv.get(),
 						emitterRenderDataBuffer->SRV(), pointResult,
-						emitterTextureArray ? emitterTextureArray->srv.get() : nullptr, linearClampSampler.get());
+						emitterTextureArray ? emitterTextureArray->srv.get() : nullptr, linearClampSampler.get(), motionTarget, &sceneMotionBlends, volumePointInputs, volumeBounceInputs);
 					volumeVisibilityAttempt.result = volumeRenderer.lastDrawResult;
 					profiler->EndPass();
 				}
@@ -8436,11 +9614,79 @@ void GPUParticles::Draw()
 		// (docs/issues/deferred-state-backup.md).
 
 		profiler->EndPass();
+
+		if (settings.DebugVisualizeMotionVectors && main.RTV && engineMotion.SRV) {
+			if (motionTarget) {
+				ID3D11RenderTargetView* mainOnly[] = { main.RTV };
+				context->OMSetRenderTargets(1, mainOnly, nullptr);
+			}
+			motionReadAliases.reset();
+			if (!motionVectorDebugAttempted) {
+				motionVectorDebugAttempted = true;
+				try {
+					motionVectorDebugVS.attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\VolumeVS.hlsl", {}, "vs_5_0")));
+					motionVectorDebugPS.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\MotionVectorDebugPS.hlsl", {}, "ps_5_0")));
+				} catch (const std::exception& error) {
+					logger::warn("[GPU Particles] MotionVectorDebug shader compilation failed: {}", error.what());
+				}
+			}
+			if (motionVectorDebugVS && motionVectorDebugPS) {
+				if (!motionVectorDebugBlend) {
+					D3D11_BLEND_DESC bd{};
+					auto& rt = bd.RenderTarget[0];
+					rt.BlendEnable = TRUE;
+					rt.SrcBlend = D3D11_BLEND_SRC_ALPHA;
+					rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+					rt.BlendOp = D3D11_BLEND_OP_ADD;
+					rt.SrcBlendAlpha = D3D11_BLEND_ZERO;
+					rt.DestBlendAlpha = D3D11_BLEND_ONE;
+					rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+					rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+					globals::d3d::device->CreateBlendState(&bd, motionVectorDebugBlend.put());
+					Util::SetResourceName(motionVectorDebugBlend.get(), "GPUParticles::MotionDebugBlend");
+				}
+				if (!motionVectorDebugRaster) {
+					D3D11_RASTERIZER_DESC rd{};
+					rd.FillMode = D3D11_FILL_SOLID;
+					rd.CullMode = D3D11_CULL_NONE;
+					rd.DepthClipEnable = FALSE;
+					globals::d3d::device->CreateRasterizerState(&rd, motionVectorDebugRaster.put());
+					Util::SetResourceName(motionVectorDebugRaster.get(), "GPUParticles::MotionDebugRaster");
+				}
+				if (!motionVectorDebugDepth) {
+					D3D11_DEPTH_STENCIL_DESC dd{};
+					dd.DepthEnable = FALSE;
+					dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+					dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+					globals::d3d::device->CreateDepthStencilState(&dd, motionVectorDebugDepth.put());
+					Util::SetResourceName(motionVectorDebugDepth.get(), "GPUParticles::MotionDebugDepth");
+				}
+				GPUParticlesVolume::Bindings debugBackup(context);
+				ID3D11RenderTargetView* mainOnly[] = { main.RTV };
+				context->OMSetRenderTargets(1, mainOnly, nullptr);
+				ID3D11ShaderResourceView* mvSrv = engineMotion.SRV;
+				context->PSSetShaderResources(0, 1, &mvSrv);
+				context->OMSetBlendState(motionVectorDebugBlend.get(), nullptr, ~0u);
+				context->OMSetDepthStencilState(motionVectorDebugDepth.get(), 0);
+				context->RSSetState(motionVectorDebugRaster.get());
+				context->IASetInputLayout(nullptr);
+				context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				context->GSSetShader(nullptr, nullptr, 0);
+				context->HSSetShader(nullptr, nullptr, 0);
+				context->DSSetShader(nullptr, nullptr, 0);
+				context->VSSetShader(motionVectorDebugVS.get(), nullptr, 0);
+				context->PSSetShader(motionVectorDebugPS.get(), nullptr, 0);
+				context->Draw(3, 0);
+			}
+		}
 	}
 
 	// The whole exit sequence: the particle's own bindings go first, then the
 	// engine's bindings go back - the shared backup's render targets, the slots it
 	// covers and the ones it does not.
+	ribbonSlots.reset();
+	ribbonDrawAliases.reset();
+	crossSlots.Restore();
 	particleSlots.RestoreAll();
 }
 

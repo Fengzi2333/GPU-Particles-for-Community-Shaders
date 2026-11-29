@@ -764,4 +764,63 @@ CPU 侧三个发射器解析出的世界原点确实不同，`particleBuffer` �
 改完即 `TASK_BUILD_EXIT=0`。**教训**：给某个结构体加枚举时，先决定它挂在**类**还是**结构体**上，
 再决定限定名 —— 两者在成员函数里的写法不同。
 
+<a id="freelist-saturation-underflow"></a>
+
+## 16. 长寿命满池后的闪烁：freelist 并发下溢（2026-11-11）
+
+### 16.1 现象与触发条件
+
+用户提供的 Box 配置：`MaxParticles=256`、`SpawnRate=256`、`LifeMin=LifeMax=9999`，
+速度与重力均为 0。粒子团中既有长期固定的粒子，也有不断闪变的粒子。
+未被全局池截断时，约 1 秒即填满该发射器配额，随后仍每帧请求约 4–5 个粒子（60 fps）。
+零速度／零重力使位置固定是正常行为；9999 秒不是导致短命的数值溢出。
+
+### 16.2 根因
+
+旧 `GPUParticles_AcquireSlot()` 用 `InterlockedAdd(-1)` 抢槽，看到旧值 0 才回滚 `+1`。
+回滚不是和减法一起原子执行：A 把 0 减为 `UINT_MAX` 后，B 可先观察到这个下溢值，
+将其误当成合法正计数并读取错误的 freelist 项，覆盖仍存活的粒子。
+大多数原槽不变、少数槽被反复重新发射，于是看起来像同一发射器有两种寿命。
+Emit 与 Simulate 分属独立 dispatch，只排除了 pop/push 竞争，并未排除 Emit 内部的并发 pop。
+
+### 16.3 处置
+
+只修改 `EmitCS.hlsl` 的空闲槽领取：原子读取计数，非零时 CAS 扣减，成功才读取对应栈项；
+失败沿新观察值重试，0 时直接丢弃请求。保留寿命初始偏移、64B 粒子布局、形状、排序与回收时序。
+所有渲染模式共用这一领取函数；未改用户 INI、MO2 或其他发射器的寿命配置。
+
+### 16.4 离线证据与边界
+
+- 新回归 [runner](../../tools/gpuparticles-regression/run_emission_freelist_probe.ps1) 与
+  [WARP host](../../tools/gpuparticles-regression/emission_freelist_probe.cpp) 编译并运行真实生产 EmitCS／SimulateCS，
+  以反射填入 emitter 字段、读回计数及完整粒子数据；没有复制分配算法作为被测实现。
+- [修复前记录](../../tools/gpuparticles-regression/build/emission-freelist-baseline-lifecycle/results.log)：
+  空池 4 请求使 head 变成 `4294967293` 并覆盖 1 个存活槽；真实 Simulate 回收正常，
+  但再次分配后下溢，8 帧中 7 帧改写粒子。共 8 个场景组失败。
+- [修复后记录](../../tools/gpuparticles-regression/build/emission-freelist-fixed/results.log)：
+  **15 项 PASS**，`EMISSION_FREELIST_FAILURES=0`；包括空池、刚好填满、部分空闲、非零 slotBase、
+  4096 请求多组竞争、113 空槽／1024 请求、真实死亡回收及连续 8 帧满池；无存活槽覆盖或寿命错误。
+- 独立审查使用隔离的 `review` 目录重跑相同 15 项，全部通过；旧 HEAD shader 负对照失败。
+  Cylinder／PointCloud 的两条 FXC X4000 经 HEAD 对照确认为原有警告，本次未扩张修改。
+- Shader 门禁：原 wrapper 触及 1200 秒运行时限，并非 shader 编译报错。保留已完成的 47 项，
+  按原 profile／define／优化选项续跑剩余 12 项；[完整记录](../../_shader-check.log) 合计 **59 个 `*_EXIT=0`**，
+  无非零退出码。仍有既有 FXC 警告，不能称为零诊断。
+- AIO 刷新：`tools/cs-prepare-shaders.bat` 返回 `PREPARE_SHADERS_EXIT=0`；
+  `build/ALL/aio/Shaders/GPUParticles/EmitCS.hlsl` 与工作源码 SHA-256 完全一致：
+  `A8BA1053B650CFF8E1FC4D526078C83421E11C05679E1D69FEDF0EA680BC42D9`。
+  只刷新工作区产物，未部署到 MO2／游戏。
+- 回归已注册到 `run_all_regressions.ps1`；本次不声称整个总回归套件、游戏实机或物理 GPU 性能已验收。
+  生产 C++ 未改，不需要仅为此修复重编 DLL。
+
+### 16.5 用户实机验收（待执行）
+
+1. 由用户部署工作区 AIO 的 `Shaders/GPUParticles/EmitCS.hlsl`，确保实际加载新 shader；必要时清 shader cache 或重启游戏。
+2. 保持该 Box 配置，点击 `Reload Emitters` 重建池，丢弃旧版本已经破坏的 freelist；只换 shader 不会修复旧计数。
+3. 等待填满后观察：`alive` 应稳定在实得 quota（未截断时 256），已有粒子不再因持续请求而重置位置或闪变。
+   `spawned` 当前显示 CPU 发射请求数，满池仍可能显示 4–5，不能据此认定仍在实际重生。
+4. 保留左侧短寿命发射器作对照，确认其正常死亡／重生；回报 Box 是否仍闪烁及当时的 `quota/alive`。
+   其他深度、软粒子或光照造成的可见性变化需另行区分，单帧截图不能证明每颗粒子的身份与寿命。
+
+设计回链：[freelist 时序与并发契约](../design/emission-pool.md#63-freelist-时序一帧延迟回收天然规避同帧竞争)。
+
 <!-- APPEND -->

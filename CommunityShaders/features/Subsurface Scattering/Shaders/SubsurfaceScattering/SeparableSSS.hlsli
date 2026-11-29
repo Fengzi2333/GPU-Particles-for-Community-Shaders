@@ -91,6 +91,9 @@
 
 #include "Common/Math.hlsli"
 #include "Common/Random.hlsli"
+#if defined(DEFERRED_SURFACE_COMPOSITION)
+#	include "Common/SurfaceComposition.hlsli"
+#endif
 
 float4 SSSSBlurCS(
 	float2 texcoord,
@@ -148,6 +151,12 @@ float4 SSSSBlurCS(
 		sampleCoord = FrameBuffer::ClampDynamicResolutionAdjustedScreenPosition(sampleCoord, texcoordNonDR);
 
 		float3 color = ColorTexture.SampleLevel(PointSampler, sampleCoord, 0).rgb;
+#if defined(DEFERRED_SURFACE_COMPOSITION)
+		// Explicit surface sources are not skin samples, even at a matching depth.
+		// Keep the existing non-source neighbor behavior unchanged.
+		if (SurfaceComposition::IsSource(MaskTexture.SampleLevel(PointSampler, sampleCoord, 0).x))
+			color = colorM.rgb;
+#endif
 
 		float depth = DepthTexture.SampleLevel(PointSampler, sampleCoord, 0).r;
 		depth = SharedData::GetScreenDepth(depth);

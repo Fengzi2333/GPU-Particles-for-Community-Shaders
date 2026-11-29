@@ -12,6 +12,8 @@
 #include <stdexcept>
 #include <cstdio>
 #include <cstring>
+#include "legacy_regression_point_boundary.h"
+#include "point_legacy_plans_under_test.h"
 using Microsoft::WRL::ComPtr;
 struct float4 {float x{},y{},z{},w{};};
 struct float4x4 {float m[16]{};};
@@ -37,7 +39,7 @@ struct Buffer {
 template<class T> D3D11_BUFFER_DESC ConstantBufferDesc(){D3D11_BUFFER_DESC d{};d.ByteWidth=sizeof(T);d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;return d;}
 struct ConstantBuffer {
  ComPtr<ID3D11Buffer> buffer;
- explicit ConstantBuffer(D3D11_BUFFER_DESC desc){DX::ThrowIfFailed(globals::d3d::device->CreateBuffer(&desc,nullptr,&buffer));}
+ explicit ConstantBuffer(D3D11_BUFFER_DESC desc,const char* =nullptr){DX::ThrowIfFailed(globals::d3d::device->CreateBuffer(&desc,nullptr,&buffer));}
  ID3D11Buffer* CB(){return buffer.Get();}
  template<class T>void Update(const T& value){if(failUpload)throw std::runtime_error("upload");globals::d3d::context->UpdateSubresource(buffer.Get(),0,nullptr,&value,0,0);}
 };
@@ -64,11 +66,30 @@ namespace Util {
  }
 }
 struct GPUParticles {
- struct Emitter {float litAmount=1;};std::vector<Emitter>emitters{{}};
+ enum class RenderMode {Billboard,Volume,CrossBillboard,Ribbon,Mesh};
+ struct Emitter {float litAmount=1;RenderMode renderMode=RenderMode::Billboard;uint32_t slotBase=0,quota=64;};std::vector<Emitter>emitters{{}};
+ unsigned meshDemandVisits=0,meshRevokeVisits=0,meshZeroAdmissionVisits=0;
+ mutable unsigned meshReuseVisits=0;
+ void ObserveNoMesh()const{for(const auto& e:emitters)if(e.renderMode==RenderMode::Mesh)LegacyRegressionMesh::Reject();}
+ // No native Mesh owner/cache exists: observe the absent fast path, never reuse or publish.
+ bool TryReuseMeshPointInputs(ParticleLighting::Frame&,ID3D11ShaderResourceView*& result)const{++meshReuseVisits;ObserveNoMesh();result=nullptr;return false;}
+ bool MeshWantsPointLighting(){++meshDemandVisits;ObserveNoMesh();return false;}
+ bool LegacyWantsPointLighting()const;
+ uint32_t LegacyPointSlotCount()const;
+ void RevokeMeshPointInputs(){++meshRevokeVisits;ObserveNoMesh();}
+ bool AdmitMeshPointAllocation(uint64_t bytes,uint64_t cpuBytes=0){ObserveNoMesh();if(bytes||cpuBytes)LegacyRegressionMesh::Reject();++meshZeroAdmissionVisits;return true;}
+ void PublishMeshPointInputs(ID3D11Buffer*,ID3D11ShaderResourceView* const*,ID3D11SamplerState*,uint32_t){LegacyRegressionMesh::Reject();}
  std::unique_ptr<Buffer>particleBuffer;uint32_t bufferCapacity=64;
  struct Resources {Pointer<ID3D11ComputeShader>shader;bool inverseSquare{},compilationAttempted{};std::unique_ptr<ConstantBuffer>constants;
- std::unique_ptr<Buffer>lights,shadows,rooms,results;uint32_t capacity{},roomCapacity{},shadowCount{};}pointLighting;
+ std::unique_ptr<Buffer>lights,shadows,rooms,results;uint32_t capacity{},roomCapacity{},shadowCount{};std::shared_ptr<GPUParticlesMesh::Integration::PointLedger> meshLedger;}pointLighting;
  Pointer<ID3D11SamplerState>linearClampSampler;
+ // Non-Ribbon fixture: observe the optional boundary, never emulate endpoint lighting.
+ struct { bool available=false,pointReady=false;uint32_t pointCount=0; } ribbonConsumer;
+ unsigned ribbonPointBoundaryVisits=0;
+ void EvaluateRibbonPointLighting(ID3D11ShaderResourceView* const*,ID3D11Buffer*) {
+  ++ribbonPointBoundaryVisits;
+  if(ribbonConsumer.available||ribbonConsumer.pointReady||ribbonConsumer.pointCount)throw std::runtime_error("Ribbon endpoint execution outside legacy point fixture scope");
+ }
  ID3D11ShaderResourceView* UpdatePointLighting(ParticleLighting::Frame& frame);
 };
 #include "particle_lighting_point_execution_under_test.h"
@@ -108,5 +129,8 @@ int main()
  unsigned messages=0;const auto count=info->GetNumStoredMessagesAllowedByRetrievalFilter();
  for(UINT64 i=0;i<count;++i){SIZE_T bytes{};info->GetMessage(i,nullptr,&bytes);auto data=std::make_unique<unsigned char[]>(bytes);auto* msg=reinterpret_cast<D3D11_MESSAGE*>(data.get());DX::ThrowIfFailed(info->GetMessage(i,msg,&bytes));if(msg->Severity<=D3D11_MESSAGE_SEVERITY_WARNING){++messages;std::printf("D3D %s\n",msg->pDescription);}}
  check(messages==0,"debug layer clean");context->ClearState();
- std::printf("POINT_EXECUTION_CHECKS=%d POINT_EXECUTION_FAILED=%d DEBUG_WARNINGS_ERRORS=%u\n",checks,failed,messages);return failed;
+ check(particles.ribbonPointBoundaryVisits>0&&!particles.ribbonConsumer.available&&!particles.ribbonConsumer.pointReady&&!particles.ribbonConsumer.pointCount,"legacy point execution keeps Ribbon endpoint production absent");
+ check(!particles.pointLighting.meshLedger&&LegacyRegressionMesh::forbiddenOperations==0&&particles.meshDemandVisits>0&&particles.meshRevokeVisits>=particles.meshDemandVisits&&particles.meshZeroAdmissionVisits>0,"legacy point has zero Mesh allocation/publication/ledger side effects");
+ check(particles.meshReuseVisits==particles.meshDemandVisits&&particles.meshReuseVisits>0,"absent native Mesh point cache never skips legacy evaluation");
+ std::printf("POINT_EXECUTION_CHECKS=%d POINT_EXECUTION_FAILED=%d DEBUG_WARNINGS_ERRORS=%u MESH_REUSE_MISSES=%u\n",checks,failed,messages,particles.meshReuseVisits);return failed;
 }

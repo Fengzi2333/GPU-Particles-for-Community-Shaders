@@ -5,13 +5,19 @@
 #include "Common/GBuffer.hlsli"
 #include "Common/MotionBlur.hlsli"
 #include "Common/Shading.hlsli"
+#include "Common/SurfaceComposition.hlsli"
 #include "Common/SharedData.hlsli"
 #include "Common/Spherical Harmonics/SphericalHarmonics.hlsli"
 Texture2D<float3> SpecularTexture : register(t0);
 Texture2D<unorm float3> AlbedoTexture : register(t1);
 Texture2D<unorm float3> NormalRoughnessTexture : register(t2);
 Texture2D<float3> MasksTexture : register(t3);
+#if defined(DEFERRED_SURFACE_COMPOSITION)
+Texture2D<float4> Masks2Texture : register(t9);
+Texture2D<unorm float> SurfaceNativeVertexAO : register(t16);
+#else
 Texture2D<unorm float> Masks2Texture : register(t9);
+#endif
 
 RWTexture2D<float4> MainRW : register(u0);
 RWTexture2D<float4> NormalTAAMaskSpecularMaskRW : register(u1);
@@ -101,6 +107,28 @@ void SampleSSGISpecular(uint2 pixCoord, sh2 lobe, inout float ao, out float3 il,
 	float3 specularColor = SpecularTexture[dispatchID.xy];
 	float3 albedo = AlbedoTexture[dispatchID.xy];
 
+#if defined(DEFERRED_SURFACE_COMPOSITION)
+	bool surfaceSource = SurfaceComposition::IsSource(MasksTexture[dispatchID.xy].x);
+	bool validSurfaceSource = false;
+	float3 noSunDiffuseColor = diffuseColor;
+	float surfaceSunTransmittance = 1.0;
+	if (surfaceSource) {
+		float3 noSun = Masks2Texture[dispatchID.xy].rgb;
+		float transmittance = MasksTexture[dispatchID.xy].y;
+		validSurfaceSource = SurfaceComposition::IsValidSource(diffuseColor, noSun, transmittance);
+		if (validSurfaceSource) {
+			noSunDiffuseColor = noSun;
+			surfaceSunTransmittance = transmittance;
+		} else {
+			// Invalid extension data is no-source/native-only (neutral T = 1).
+			// A malformed native endpoint has no valid diffuse contribution; do
+			// not turn the material into Unlit or poison the shared main target.
+			if (!SurfaceComposition::IsValidDiffuse(diffuseColor))
+				diffuseColor = 0.0;
+		}
+	}
+#endif
+
 	float depth = DepthTexture[dispatchID.xy];
 	float4 positionWS = float4(2 * float2(uv.x, -uv.y + 1) - 1, depth, 1);
 	positionWS = mul(FrameBuffer::CameraViewProjInverse, positionWS);
@@ -122,7 +150,25 @@ void SampleSSGISpecular(uint2 pixCoord, sh2 lobe, inout float ao, out float3 il,
 
 	// Masks2.x stores 1 - vertexAO (Lighting.hlsl only); cleared to 0 for
 	// pixels with no vertex AO contribution, so vertexAO defaults to 1.
+#	if defined(DEFERRED_SURFACE_COMPOSITION)
+	// The bridge publishes the original R16 inverse-AO only after whole-target
+	// initialization this frame. Null/mismatched publication cannot interpret
+	// the source counterfactual RGB as AO; native fallback retains UNORM bins.
+	uint surfaceMainWidth, surfaceMainHeight;
+	uint surfaceNativeVertexAOWidth, surfaceNativeVertexAOHeight;
+	MainRW.GetDimensions(surfaceMainWidth, surfaceMainHeight);
+	SurfaceNativeVertexAO.GetDimensions(surfaceNativeVertexAOWidth, surfaceNativeVertexAOHeight);
+	bool surfaceNativeVertexAOReady = surfaceMainWidth > 0 && surfaceMainHeight > 0 &&
+		surfaceNativeVertexAOWidth == surfaceMainWidth && surfaceNativeVertexAOHeight == surfaceMainHeight;
+	float inverseVertexAO = 0.0;
+	if (surfaceNativeVertexAOReady)
+		inverseVertexAO = SurfaceNativeVertexAO[dispatchID.xy];
+	else if (!surfaceSource)
+		inverseVertexAO = SurfaceComposition::NativeInverseVertexAO(Masks2Texture[dispatchID.xy].x);
+	float vertexAO = 1.0 - inverseVertexAO;
+#	else
 	float vertexAO = 1.0 - Masks2Texture[dispatchID.xy].x;
+#	endif
 	ssgiAo = saturate(ssgiAo / max(vertexAO, EPSILON_DIVISION));
 
 	float3 linAlbedo = Color::IrradianceToLinear(albedo / Color::PBRLightingScale);
@@ -159,25 +205,18 @@ void SampleSSGISpecular(uint2 pixCoord, sh2 lobe, inout float ao, out float3 il,
 		directionalAmbientColor = max(0, directionalAmbientColor);
 	}
 
-	{
-		float maxScale = 1.0;
-		if (directionalAmbientColor.x > 0.0)
-			maxScale = min(maxScale, diffuseColor.x / directionalAmbientColor.x);
-		if (directionalAmbientColor.y > 0.0)
-			maxScale = min(maxScale, diffuseColor.y / directionalAmbientColor.y);
-		if (directionalAmbientColor.z > 0.0)
-			maxScale = min(maxScale, diffuseColor.z / directionalAmbientColor.z);
-		directionalAmbientColor *= maxScale;
-
-		diffuseColor = max(0.0, diffuseColor - directionalAmbientColor);
-		linDiffuseColor = Color::IrradianceToLinear(diffuseColor);
-		linDiffuseColor *= sqrt(multiBounceSSGIAo);
-		diffuseColor = Color::IrradianceToGamma(linDiffuseColor);
-		diffuseColor += Color::IrradianceToGamma(Color::IrradianceToLinear(directionalAmbientColor) * multiBounceSSGIAo);
-		linDiffuseColor = Color::IrradianceToLinear(diffuseColor);
+	linDiffuseColor = SurfaceComposition::DiffuseWithSSGIAO(diffuseColor, directionalAmbientColor, multiBounceSSGIAo);
+#	if defined(DEFERRED_SURFACE_COMPOSITION)
+	if (validSurfaceSource) {
+		float3 noSunLinear = SurfaceComposition::DiffuseWithSSGIAO(noSunDiffuseColor, directionalAmbientColor, multiBounceSSGIAo);
+		linDiffuseColor = SurfaceComposition::WithSunTransmittance(linDiffuseColor, noSunLinear, surfaceSunTransmittance);
 	}
+#	endif
 
 	linDiffuseColor += ssgiIl * linAlbedo;
+#elif defined(DEFERRED_SURFACE_COMPOSITION)
+	if (validSurfaceSource)
+		linDiffuseColor = SurfaceComposition::WithSunTransmittance(linDiffuseColor, Color::IrradianceToLinear(noSunDiffuseColor), surfaceSunTransmittance);
 #endif
 
 	float3 color = linDiffuseColor + specularColor;

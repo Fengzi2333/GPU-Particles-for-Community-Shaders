@@ -49,12 +49,11 @@ int main(int argc, char** argv)
     } else {
         const char* lighting[] = {"IBL", "SSGI", "VOLUMETRIC_SHADOWS", "SKYLIGHTING"};
         for (unsigned mask = 0; mask < 16; ++mask) {
-            for (unsigned variant = 0; variant < 4; ++variant) {
+            for (bool probe : {false, true}) {
                 std::vector<D3D_SHADER_MACRO> macros;
                 for (unsigned bit = 0; bit < 4; ++bit)
                     if (mask & (1u << bit)) macros.push_back({lighting[bit], nullptr});
-                if (variant & 1) macros.push_back({"GPUPARTICLES_PREMULTIPLIED", "1"});
-                if (variant & 2) macros.push_back({"GPUPARTICLES_CLIP_PROBE", "1"});
+                if (probe) macros.push_back({"GPUPARTICLES_CLIP_PROBE", "1"});
                 compile("RenderPS.hlsl", "ps_5_0", macros);
             }
         }

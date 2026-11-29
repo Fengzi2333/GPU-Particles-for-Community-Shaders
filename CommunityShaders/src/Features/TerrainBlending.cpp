@@ -6,6 +6,7 @@
 #include "ShaderCache.h"
 #include "State.h"
 #include "Utils/D3D.h"
+#include "GPUParticles.h"
 
 #define I18N_KEY_PREFIX "feature.terrain_blending."
 
@@ -59,8 +60,62 @@ ID3D11ComputeShader* TerrainBlending::GetDepthBlendShader()
 	return depthBlendShader;
 }
 
+ID3D11ComputeShader* TerrainBlending::GetFinalSceneDepthPublicationShader()
+{
+	auto* device = globals::d3d::device;
+	if (finalSceneDepthPublicationShaderDevice.get() != device) {
+		finalSceneDepthPublicationShader = nullptr;
+		finalSceneDepthPublicationShaderDevice.copy_from(device);
+		finalSceneDepthPublicationShaderAttempted = false;
+	}
+	if (!device || finalSceneDepthPublicationShaderAttempted)
+		return finalSceneDepthPublicationShader.get();
+	finalSceneDepthPublicationShaderAttempted = true;
+	try {
+		winrt::com_ptr<ID3D11DeviceChild> compiled;
+		compiled.attach(Util::CompileShader(L"Data\\Shaders\\TerrainBlending\\DepthBlend.hlsl", { { "PUBLISH_FINAL_SCENE_DEPTH", "1" } }, "cs_5_0"));
+		if (compiled) {
+			finalSceneDepthPublicationShader = compiled.try_as<ID3D11ComputeShader>();
+			Util::SetResourceName(finalSceneDepthPublicationShader.get(), "TerrainBlending::FinalSceneDepthPublication");
+		}
+	} catch (const std::exception& error) {
+		logger::error("[Terrain Blending] Final scene depth publication shader unavailable: {}", error.what());
+	} catch (...) {
+		logger::error("[Terrain Blending] Final scene depth publication shader unavailable");
+	}
+	return finalSceneDepthPublicationShader.get();
+}
+
+ID3D11ComputeShader* TerrainBlending::GetMeshOffPrepassDepthShader()
+{
+	auto* device = globals::d3d::device;
+	if (meshOffPrepassDepthShaderDevice.get() != device) {
+		meshOffPrepassDepthShader = nullptr;
+		meshOffPrepassDepthShaderDevice.copy_from(device);
+		meshOffPrepassDepthShaderAttempted = false;
+	}
+	if (!device || meshOffPrepassDepthShaderAttempted) return meshOffPrepassDepthShader.get();
+	meshOffPrepassDepthShaderAttempted = true;
+	try {
+		meshOffPrepassDepthShader.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(
+			L"Data\\Shaders\\TerrainBlending\\DepthBlend.hlsl", { { "PUBLISH_MESH_OFF_PREPASS", "1" } }, "cs_5_0")));
+		Util::SetResourceName(meshOffPrepassDepthShader.get(), "TerrainBlending::MeshOffPrepassDepth");
+	} catch (...) { logger::error("[Terrain Blending] Mesh Off receiver-depth shader unavailable"); }
+	return meshOffPrepassDepthShader.get();
+}
+
+bool TerrainBlending::HasPrepassDepthPublication(uint32_t frame, ID3D11ShaderResourceView* mainDepth, bool requireOff) const noexcept
+{
+	return loaded && settings.Enabled && globals::state && frame == globals::state->frameCount &&
+		prepassDepthFrame == frame && prepassDepthGeneration && prepassDepthMain == mainDepth && mainDepth &&
+		blendedDepthTexture && blendedDepthTexture16 && blendedDepthTexture->srv && blendedDepthTexture->uav &&
+		blendedDepthTexture16->srv && blendedDepthTexture16->uav && prepassDepthOutput == blendedDepthTexture->srv.get() &&
+		prepassDepthOutput16 == blendedDepthTexture16->srv.get() && (!requireOff || prepassDepthIncludesOff);
+}
+
 void TerrainBlending::SetupResources()
 {
+	prepassDepthFrame = UINT32_MAX; prepassDepthMain = prepassDepthOutput = prepassDepthOutput16 = nullptr;
 	auto renderer = globals::game::renderer;
 	auto device = globals::d3d::device;
 
@@ -194,21 +249,38 @@ void TerrainBlending::BlendPrepassDepths()
 	if (globals::state->frameAnnotations)
 		globals::state->BeginPerfEvent("Terrain Blending - Blend Prepass Depths");
 
+	prepassDepthFrame = UINT32_MAX; prepassDepthMain = prepassDepthOutput = prepassDepthOutput16 = nullptr;
+	prepassDepthIncludesOff = false;
 	auto context = globals::d3d::context;
-	context->OMSetRenderTargets(0, nullptr, nullptr);
-
 	auto dispatchCount = Util::GetScreenDispatchCount();
+	ID3D11ShaderResourceView* offDepth = nullptr;
+	ID3D11ShaderResourceView* offCoverage = nullptr;
+	const bool hasOff = globals::features::gpuParticles.QueryMeshOffPrepassDepth(globals::state->frameCount, offDepth, offCoverage);
+	auto* depthShader = hasOff ? GetMeshOffPrepassDepthShader() : GetDepthBlendShader();
+	// No partial output may become a receiver-depth publication. In particular,
+	// a missing UAV must not advance the generation merely because Dispatch ran.
+	if (!context || !globals::d3d::device || !globals::game::renderer || !depthShader || !depthSRVBackup ||
+		!terrainDepth.depthSRV || !blendedDepthTexture || !blendedDepthTexture16 ||
+		!blendedDepthTexture->srv || !blendedDepthTexture->uav || !blendedDepthTexture16->srv || !blendedDepthTexture16->uav ||
+		!dispatchCount.x || !dispatchCount.y || (hasOff && (!offDepth || !offCoverage)) ||
+		FAILED(globals::d3d::device->GetDeviceRemovedReason())) {
+		if (globals::state->frameAnnotations) globals::state->EndPerfEvent();
+		return;
+	}
+	context->OMSetRenderTargets(0, nullptr, nullptr);
+	ID3D11ShaderResourceView* savedOffViews[2]{};
+	if (hasOff) context->CSGetShaderResources(2, 2, savedOffViews);
 
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "Terrain Blending - Depth Blend CS");
 
-		ID3D11ShaderResourceView* views[2] = { depthSRVBackup, terrainDepth.depthSRV };
-		context->CSSetShaderResources(0, ARRAYSIZE(views), views);
+		ID3D11ShaderResourceView* views[4] = { depthSRVBackup, terrainDepth.depthSRV, offDepth, offCoverage };
+		context->CSSetShaderResources(0, hasOff ? 4u : 2u, views);
 
 		ID3D11UnorderedAccessView* uavs[2] = { blendedDepthTexture->uav.get(), blendedDepthTexture16->uav.get() };
 		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
 
-		context->CSSetShader(GetDepthBlendShader(), nullptr, 0);
+		context->CSSetShader(depthShader, nullptr, 0);
 
 		globals::profiler->BeginPass("TerrainBlending::DepthBlend");
 		context->Dispatch(dispatchCount.x, dispatchCount.y, 1);
@@ -231,6 +303,18 @@ void TerrainBlending::BlendPrepassDepths()
 	auto& mainDepth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
 
 	context->CopyResource(terrainDepth.texture, mainDepth.texture);
+	if (hasOff) {
+		context->CSSetShaderResources(2, 2, savedOffViews);
+		for (auto* view : savedOffViews) if (view) view->Release();
+	}
+	if (depthShader && depthSRVBackup && terrainDepth.depthSRV && dispatchCount.x && dispatchCount.y &&
+		globals::d3d::device && SUCCEEDED(globals::d3d::device->GetDeviceRemovedReason()) && prepassDepthGeneration != UINT64_MAX) {
+		prepassDepthFrame = globals::state->frameCount; ++prepassDepthGeneration;
+		prepassDepthMain = depthSRVBackup;
+		prepassDepthOutput = blendedDepthTexture->srv.get();
+		prepassDepthOutput16 = blendedDepthTexture16->srv.get();
+		prepassDepthIncludesOff = hasOff;
+	}
 
 	if (globals::state->frameAnnotations)
 		globals::state->EndPerfEvent();
@@ -238,6 +322,11 @@ void TerrainBlending::BlendPrepassDepths()
 
 void TerrainBlending::ClearShaderCache()
 {
+	prepassDepthFrame = UINT32_MAX; prepassDepthMain = prepassDepthOutput = prepassDepthOutput16 = nullptr;
+	meshOffPrepassDepthShader = nullptr; meshOffPrepassDepthShaderDevice = nullptr; meshOffPrepassDepthShaderAttempted = false;
+	finalSceneDepthPublicationShader = nullptr;
+	finalSceneDepthPublicationShaderDevice = nullptr;
+	finalSceneDepthPublicationShaderAttempted = false;
 	if (terrainVertexShader) {
 		terrainVertexShader->Release();
 		terrainVertexShader = nullptr;
@@ -286,6 +375,10 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 			singleton.ResetTerrainDepth();
 		}
 
+		// On surfaces join the real main depth before screen shadows / conservative
+		// fog depth. Keep the existing terrain min publication; final depth uses a
+		// separate direct-publication contract after all native material draws.
+		globals::features::gpuParticles.OnSceneDepthPrepassEnded();
 		singleton.BlendPrepassDepths();
 	} else {
 		mainDepth.depthSRV = singleton.depthSRVBackup;

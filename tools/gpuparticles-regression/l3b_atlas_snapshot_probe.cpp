@@ -13,10 +13,11 @@ using Microsoft::WRL::ComPtr;
 static int checks, failures;
 static void Expect(bool value, const char* name) { ++checks; if (!value) { ++failures; std::printf("FAIL %s\n", name); } }
 static void Check(HRESULT result) { if (FAILED(result)) throw std::runtime_error("D3D setup/readback failed"); }
-static unsigned names;
+static unsigned names, retirementNames;
 static void Name(ID3D11DeviceChild* object, const char* name) noexcept
 {
- ++names;
+ if (std::strcmp(name,"GPUParticles::ShadowAtlasRetirement")==0) ++retirementNames;
+ else ++names;
  object->SetPrivateData(WKPDID_D3DDebugObjectName, static_cast<UINT>(std::strlen(name)), name);
 }
 static ComPtr<ID3D11Texture2D> Texture(ID3D11Device* device, UINT width=8, UINT height=4, UINT slices=3, DXGI_FORMAT format=DXGI_FORMAT_R32_TYPELESS, UINT mips=1)

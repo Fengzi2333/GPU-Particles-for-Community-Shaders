@@ -1,5 +1,6 @@
 #include "LightLimitFix.h"
 #include "Effects11.h"
+#include "GPUParticles.h"
 #include "InverseSquareLighting.h"
 #include "LinearLighting.h"
 
@@ -165,20 +166,36 @@ void LightLimitFix::SetupResources()
 
 	{
 		D3D11_BUFFER_DESC sbDesc{};
-		sbDesc.Usage = D3D11_USAGE_DYNAMIC;
-		sbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-		sbDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		sbDesc.Usage = D3D11_USAGE_DEFAULT;
+		sbDesc.CPUAccessFlags = 0;
+		sbDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 		sbDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
 		sbDesc.StructureByteStride = sizeof(LightData);
 		sbDesc.ByteWidth = sizeof(LightData) * MAX_LIGHTS;
 		lights = eastl::make_unique<Buffer>(sbDesc, nullptr, "LLF::Lights");
 
-		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
 		srvDesc.Format = DXGI_FORMAT_UNKNOWN;
 		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
 		srvDesc.Buffer.FirstElement = 0;
 		srvDesc.Buffer.NumElements = MAX_LIGHTS;
 		lights->CreateSRV(srvDesc);
+
+		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+		uavDesc.Format = DXGI_FORMAT_UNKNOWN;
+		uavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+		uavDesc.Buffer.FirstElement = 0;
+		uavDesc.Buffer.NumElements = MAX_LIGHTS;
+		uavDesc.Buffer.Flags = 0;
+		lights->CreateUAV(uavDesc);
+
+		sbDesc.StructureByteStride = sizeof(uint32_t);
+		sbDesc.ByteWidth = sizeof(uint32_t);
+		lightTotalCount = eastl::make_unique<Buffer>(sbDesc, nullptr, "LLF::LightTotalCount");
+		srvDesc.Buffer.NumElements = 1;
+		lightTotalCount->CreateSRV(srvDesc);
+		uavDesc.Buffer.NumElements = 1;
+		lightTotalCount->CreateUAV(uavDesc);
 	}
 
 	{
@@ -529,11 +546,22 @@ void LightLimitFix::UpdateLights()
 
 	lightCount = std::min((uint)lightsData.size(), MAX_LIGHTS);
 
-	D3D11_MAPPED_SUBRESOURCE mapped;
-	DX::ThrowIfFailed(context->Map(lights->resource.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
-	size_t bytes = sizeof(LightData) * lightCount;
-	memcpy_s(mapped.pData, bytes, lightsData.data(), bytes);
-	context->Unmap(lights->resource.get(), 0);
+	if (lightCount > 0) {
+		const UINT bytes = static_cast<UINT>(sizeof(LightData) * lightCount);
+		const D3D11_BOX box{ 0, 0, 0, bytes, 1, 1 };
+		context->UpdateSubresource(lights->resource.get(), 0, &box, lightsData.data(), 0, 0);
+	}
+	context->UpdateSubresource(lightTotalCount->resource.get(), 0, nullptr, &lightCount, 0, 0);
+	maxClusteredLightCount = lightCount;
+	globals::features::gpuParticles.InjectClusteredLights(
+		lights->uav.get(),
+		lightTotalCount->uav.get(),
+		lightCount,
+		MAX_LIGHTS,
+		eyePositionCached,
+		globals::state->frameCount,
+		maxClusteredLightCount);
+	maxClusteredLightCount = std::min(maxClusteredLightCount, MAX_LIGHTS);
 
 	UpdateStructure();
 
@@ -556,6 +584,8 @@ void LightLimitFix::UpdateLights()
 		std::copy_n(clusterSize, 3, particleSnapshot.clusterSize);
 		particleSnapshot.thirdPerson = globals::game::frameBufferCached.GetFrameParams().y != 0;
 		CaptureParticleRooms();
+		if (particleSnapshotGeneration == UINT64_MAX) throw std::overflow_error("LLF particle publication generation exhausted");
+		particleSnapshot.generation = ++particleSnapshotGeneration;
 		particleSnapshot.publication = { globals::state->frameCount, static_cast<uint32_t>(particleSnapshot.lights.size()), true };
 	});
 }
@@ -626,6 +656,7 @@ void LightLimitFix::UpdateStructure()
 	{
 		LightCullingCB updateData{};
 		updateData.LightCount = lightCount;
+		updateData.MaxLightCount = std::min(maxClusteredLightCount, MAX_LIGHTS);
 		std::copy(clusterSize, clusterSize + 3, updateData.ClusterSize);
 
 		lightCullingCB->Update(updateData);
@@ -636,7 +667,7 @@ void LightLimitFix::UpdateStructure()
 		ID3D11Buffer* buffer = lightCullingCB->CB();
 		context->CSSetConstantBuffers(0, 1, &buffer);
 
-		ID3D11ShaderResourceView* srvs[] = { clusters->srv.get(), lights->srv.get() };
+		ID3D11ShaderResourceView* srvs[] = { clusters->srv.get(), lights->srv.get(), lightTotalCount->srv.get() };
 		context->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);
 
 		ID3D11UnorderedAccessView* uavs[] = { lightIndexCounter->uav.get(), lightIndexList->uav.get(), lightGrid->uav.get() };
@@ -653,8 +684,8 @@ void LightLimitFix::UpdateStructure()
 	ID3D11Buffer* null_buffer = nullptr;
 	context->CSSetConstantBuffers(0, 1, &null_buffer);
 
-	ID3D11ShaderResourceView* null_srvs[2] = { nullptr };
-	context->CSSetShaderResources(0, 2, null_srvs);
+	ID3D11ShaderResourceView* null_srvs[3] = { nullptr };
+	context->CSSetShaderResources(0, 3, null_srvs);
 
 	ID3D11UnorderedAccessView* null_uavs[3] = { nullptr };
 	context->CSSetUnorderedAccessViews(0, 3, null_uavs, nullptr);

@@ -11,6 +11,9 @@ SamplerState PointSampler : register(s0);
 #include "Common/Color.hlsli"
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
+#if defined(DEFERRED_SURFACE_COMPOSITION)
+#	include "Common/SurfaceComposition.hlsli"
+#endif
 #include "SubsurfaceScattering/SSSCommon.hlsli"
 
 #if defined(BURLEY)
@@ -28,7 +31,11 @@ SamplerState PointSampler : register(s0);
 
 #if defined(BURLEY)
 
+#	if defined(DEFERRED_SURFACE_COMPOSITION)
+	float sssAmount = SurfaceComposition::SubsurfaceAmount(MaskTexture[DTid.xy].x);
+#	else
 	float sssAmount = MaskTexture[DTid.xy].x;
+#	endif
 
 	if (sssAmount > 0.0) {
 		bool humanProfile = MaskTexture[DTid.xy].y > 0.0;
@@ -39,7 +46,11 @@ SamplerState PointSampler : register(s0);
 
 #elif defined(HORIZONTAL)
 
+#	if defined(DEFERRED_SURFACE_COMPOSITION)
+	float sssAmount = SurfaceComposition::SubsurfaceAmount(MaskTexture[DTid.xy].x);
+#	else
 	float sssAmount = MaskTexture[DTid.xy].x;
+#	endif
 	bool humanProfile = MaskTexture[DTid.xy].y > 0.0;
 
 	float4 color = SSSSBlurCS(texCoord, float2(1.0, 0.0), sssAmount, humanProfile);
@@ -47,7 +58,11 @@ SamplerState PointSampler : register(s0);
 
 #else
 
+#	if defined(DEFERRED_SURFACE_COMPOSITION)
+	float sssAmount = SurfaceComposition::SubsurfaceAmount(MaskTexture[DTid.xy].x);
+#	else
 	float sssAmount = MaskTexture[DTid.xy].x;
+#	endif
 
 	if (sssAmount > 0.0) {
 		bool humanProfile = MaskTexture[DTid.xy].y > 0.0;

@@ -3,7 +3,8 @@ $ErrorActionPreference='Stop'
 $dir=Split-Path -Parent $MyInvocation.MyCommand.Path
 $root=(Resolve-Path "$dir\..\..").Path
 $cs="$root\CommunityShaders"
-$build="$cs\build\ALL\l4-consumption\task-2a-tests"
+. "$dir\legacy_regression_paths.ps1"
+$build=Resolve-LegacyRegressionBuildDirectory "$cs\build\ALL\l4-consumption\task-2a-tests"
 New-Item -ItemType Directory -Force $build | Out-Null
 $encoding=New-Object Text.UTF8Encoding($false)
 $manifest=Get-Content "$cs\build\ALL\l4-consumption\baseline-task1-manifest.json" -Raw | ConvertFrom-Json
@@ -24,13 +25,13 @@ if($Mutation){
  foreach($rootShader in @('Lighting','RunGrass','DistantTree','Effect','Water','Particle')){Copy-Item "$sourceCS\package\Shaders\$rootShader.hlsl" "$overlay\$rootShader.hlsl" -Force}
  switch($Mutation){
   'wrongOffset' {$file='DistantTree.hlsl';$old='input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz';$new='input.WorldPosition.xyz - FrameBuffer::CameraPosAdjust.xyz';$CaseFilter='tree-forward'}
-  'duplicateT' {$file='Lighting.hlsl';$old='* GPUParticlesTransmittanceAtWorldPosition(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);';$new='* GPUParticlesTransmittanceAtWorldPosition(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz) * GPUParticlesTransmittanceAtWorldPosition(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);';$CaseFilter='lighting-forward'}
-  'ambientLeak' {$file='DistantTree.hlsl';$old='diffuseColor += directionalAmbientColor;';$new='diffuseColor += directionalAmbientColor * GPUParticlesTransmittanceAtWorldPosition(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);';$CaseFilter='tree-forward'}
-  'grassMissing' {$file='RunGrass.hlsl';$old='float3 dirLightColor = Color::DirectionalLight(DirLightColor.xyz / max(llDirLightMult, 1e-5), SharedData::linearLightingSettings.isDirLightLinear) * llDirLightMult;'+"`n"+"`tdirLightColor *= GPUParticlesTransmittanceAtWorldPosition(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);";$new='float3 dirLightColor = Color::DirectionalLight(DirLightColor.xyz / max(llDirLightMult, 1e-5), SharedData::linearLightingSettings.isDirLightLinear) * llDirLightMult;';$CaseFilter='grass-original'}
+  'duplicateT' {$file='Lighting.hlsl';$old='dirLightColor *= ShadowSampling::GetWorldShadowWithVolume(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz);';$new='dirLightColor *= ShadowSampling::GetWorldShadowWithVolume(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz) * ShadowSampling::GetVolumeTransmittance(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);';$CaseFilter='lighting-forward'}
+  'ambientLeak' {$file='DistantTree.hlsl';$old='diffuseColor += directionalAmbientColor;';$new='diffuseColor += directionalAmbientColor * ShadowSampling::GetVolumeTransmittance(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);';$CaseFilter='tree-forward'}
+  'grassMissing' {$file='RunGrass.hlsl';$old='float3 dirLightColor = Color::DirectionalLight(DirLightColor.xyz / max(llDirLightMult, 1e-5), SharedData::linearLightingSettings.isDirLightLinear) * llDirLightMult;'+"`n"+"`tdirLightColor *= ShadowSampling::GetVolumeTransmittance(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz);";$new='float3 dirLightColor = Color::DirectionalLight(DirLightColor.xyz / max(llDirLightMult, 1e-5), SharedData::linearLightingSettings.isDirLightLinear) * llDirLightMult;';$CaseFilter='grass-original'}
   'vsmGate' {$file='Effect.hlsl';$old='ShadowSampling::HasDirectionalShadows() || GPUParticlesTransmittanceIsEnabled()';$new='ShadowSampling::HasDirectionalShadows()';$CaseFilter='effect-lighting'}
   'nativeGate' {$file='Effect.hlsl';$old='unusedSurfaceShadow, true, ShadowSampling::HasDirectionalShadows()';$new='unusedSurfaceShadow, true, true';$CaseFilter='effect-mixed-native-off'}
-  'pathEndpoint' {$file='Common/ShadowSampling.hlsli';$old='GPUParticlesTransmittanceAtWorldPosition(sampledPositionWS + FrameBuffer::CameraPosAdjust.xyz)';$new='GPUParticlesTransmittanceAtWorldPosition(positionWS + FrameBuffer::CameraPosAdjust.xyz)';$CaseFilter='water-spatial-function'}
-  'waterSunEndpoint' {$file='Water.hlsl';$old='GPUParticlesTransmittanceAtWorldPosition(worldPosition + FrameBuffer::CameraPosAdjust.xyz)';$new='GPUParticlesTransmittanceAtWorldPosition(worldPosition + float3(128,0,0) + FrameBuffer::CameraPosAdjust.xyz)';$CaseFilter='water-spatial-function'}
+  'pathEndpoint' {$file='Common/ShadowSampling.hlsli';$old='GetVolumeTransmittance(sampledPositionWS + FrameBuffer::CameraPosAdjust.xyz)';$new='GetVolumeTransmittance(positionWS + FrameBuffer::CameraPosAdjust.xyz)';$CaseFilter='water-spatial-function'}
+  'waterSunEndpoint' {$file='Water.hlsl';$old='ShadowSampling::GetVolumeTransmittance(worldPosition + FrameBuffer::CameraPosAdjust.xyz)';$new='ShadowSampling::GetVolumeTransmittance(worldPosition + float3(128,0,0) + FrameBuffer::CameraPosAdjust.xyz)';$CaseFilter='water-spatial-function'}
  }
  $text=[IO.File]::ReadAllText("$sourceCS\package\Shaders\$file")
  if(!$text.Contains($old)){throw "Missing mutation anchor: $Mutation"}

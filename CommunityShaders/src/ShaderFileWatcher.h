@@ -15,7 +15,9 @@ namespace SIE
 	{
 	public:
 		/**
-		 * @brief Records which includes a compiled .hlsl file depends on.
+		 * @brief Conservatively merges dependencies of every resident permutation of a .hlsl file.
+		 * @details One variant must not erase another variant's conditional includes. Unregister/Clear
+		 * retires the union; disk input validation prevents unnecessary native recompilation of hits.
 		 * @param hlslFile Path to the compiled .hlsl file.
 		 * @param includes Paths to all files included during compilation.
 		 */
@@ -23,15 +25,6 @@ namespace SIE
 		{
 			std::lock_guard lock(mutex);
 			std::string normalizedHlsl = Util::FixFilePath(hlslFile);
-			auto it = hlslToIncludes.find(normalizedHlsl);
-			if (it != hlslToIncludes.end()) {
-				for (const auto& oldInc : it->second) {
-					hlsliToHlsl[oldInc].erase(normalizedHlsl);
-					if (hlsliToHlsl[oldInc].empty())
-						hlsliToHlsl.erase(oldInc);
-				}
-			}
-			hlslToIncludes[normalizedHlsl].clear();
 			for (const auto& inc : includes) {
 				std::string normalizedInc = Util::FixFilePath(inc);
 				hlslToIncludes[normalizedHlsl].insert(normalizedInc);

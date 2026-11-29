@@ -35,6 +35,11 @@ namespace GPUParticlesVolume
 			std::string asset;
 			uint32_t emitter, base, quota;
 			bool occlude;
+			float shadowStrength = 1.0f;
+			float scatteringG = 0.45f;
+			float ambientOcclusion = 1.0f;
+			uint32_t maxSteps = 48;
+			float multiScatter = 0.25f;
 		};
 		struct Snapshot
 		{

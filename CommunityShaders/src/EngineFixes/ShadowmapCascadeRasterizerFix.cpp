@@ -1,4 +1,5 @@
 #include "ShadowmapCascadeRasterizerFix.h"
+#include "Features/GPUParticlesSunShadow.h"
 
 void ShadowmapRasterizerFix::Install()
 {
@@ -31,7 +32,11 @@ void ShadowmapRasterizerFix::BSShadowDirectionalLight_RenderShadowmaps_RenderCas
 	//Emplace
 	std::memcpy(*gRasterStates, shadowmapRasterStates[cascade], sizeof(RasterStateArray));
 
-	func(light, arg1, arg2, flags);
+	{
+		GPUParticlesSunShadow::CascadeScope sunCaster(light);
+		func(light, arg1, arg2, flags);
+		sunCaster.Finish();
+	}
 
 	//Restore
 	if (cascade == numCascades - 1)

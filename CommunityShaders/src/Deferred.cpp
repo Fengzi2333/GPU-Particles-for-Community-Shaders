@@ -1,4 +1,5 @@
 #include "Deferred.h"
+#include "DeferredSurfaceDecalBridge.h"
 
 #include <DDSTextureLoader.h>
 
@@ -9,6 +10,7 @@
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
 #include "Features/GPUParticles.h"
+#include "Features/GPUParticlesSunShadow.h"
 #include "Features/ParticleLightState.h"
 #include "Features/ParticleShadowRuntime.h"
 #include "Features/IBL.h"
@@ -20,6 +22,9 @@
 #include "Features/CSEditor.h"
 
 #include "Hooks.h"
+
+Deferred::Deferred() = default;
+Deferred::~Deferred() = default;
 
 struct DepthStates
 {
@@ -36,6 +41,66 @@ struct BlendStates
 		return blendStates;
 	}
 };
+
+namespace
+{
+	constexpr uint64_t SurfaceCompositionShaderObjectBytes = 4096;
+
+	ID3D11ComputeShader* CompileDeferredComposite(bool interior, bool surfaceComposition)
+	{
+		std::vector<std::pair<const char*, const char*>> defines;
+		if (interior)
+			defines.push_back({ "INTERIOR", nullptr });
+		if (globals::features::dynamicCubemaps.loaded)
+			defines.push_back({ "DYNAMIC_CUBEMAPS", nullptr });
+		if (!interior && globals::features::skylighting.loaded)
+			defines.push_back({ "SKYLIGHTING", nullptr });
+		if (globals::features::screenSpaceGI.loaded)
+			defines.push_back({ "SSGI", nullptr });
+		if (globals::features::ibl.loaded)
+			defines.push_back({ "IBL", nullptr });
+		if (globals::features::terrainBlending.loaded)
+			defines.push_back({ "TERRAIN_BLENDING", nullptr });
+		if (surfaceComposition)
+			defines.push_back({ "DEFERRED_SURFACE_COMPOSITION", nullptr });
+		return static_cast<ID3D11ComputeShader*>(Util::CompileShader(
+			L"Data\\Shaders\\DeferredCompositeCS.hlsl", defines, "cs_5_0"));
+	}
+
+	std::array<ID3D11DeviceChild*, 6> TargetChildren(const RE::BSGraphics::RenderTargetData& target)
+	{
+		return {target.texture, target.textureCopy, target.RTV, target.SRV, target.SRVCopy, target.UAV};
+	}
+	bool SameTarget(const RE::BSGraphics::RenderTargetData& left, const RE::BSGraphics::RenderTargetData& right)
+	{
+		return TargetChildren(left) == TargetChildren(right);
+	}
+	// Temporarily transfer the table's existing references to saved. The native AO
+	// table receives its own engine references; a foreign replacement is never overwritten.
+	struct NativeAOTargetScope
+	{
+		RE::BSGraphics::RenderTargetData& table;
+		RE::BSGraphics::RenderTargetData saved, installed;
+		explicit NativeAOTargetScope(RE::BSGraphics::RenderTargetData& target, const RE::BSGraphics::RenderTargetData& native) :
+			table(target), saved(target), installed(native)
+		{
+			for (auto* child : TargetChildren(installed)) if (child) child->AddRef();
+			table = installed;
+			globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);
+		}
+		~NativeAOTargetScope()
+		{
+			if (SameTarget(table, installed)) {
+				for (auto* child : TargetChildren(installed)) if (child) child->Release();
+				table = saved;
+			} else {
+				// The foreign owner consumed/released the installed table references.
+				for (auto* child : TargetChildren(saved)) if (child) child->Release();
+			}
+			globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);
+		}
+	};
+}
 
 void SetupRenderTarget(RE::RENDER_TARGET target, D3D11_TEXTURE2D_DESC texDesc, D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc, D3D11_RENDER_TARGET_VIEW_DESC rtvDesc, D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc, DXGI_FORMAT format, uint bindFlags)
 {
@@ -87,11 +152,233 @@ void SetupRenderTarget(RE::RENDER_TARGET target, D3D11_TEXTURE2D_DESC texDesc, D
 		DX::ThrowIfFailed(device->CreateUnorderedAccessView(data.texture, &uavDesc, &data.UAV));
 }
 
+bool Deferred::HasSurfaceCompositionTarget() const noexcept
+{
+	const auto* renderer = globals::game::renderer;
+	return renderer && surfaceCompositionResources.Ready(renderer->GetRuntimeData().renderTargets[MASKS2],
+		globals::d3d::device, globals::d3d::context);
+}
+
+bool Deferred::HasSurfaceCompositionOwnership() const noexcept
+{
+	return surfaceCompositionResources.HasAllocations() || (surfaceDecalBridge && surfaceDecalBridge->OwnedBytes() != 0);
+}
+
+bool Deferred::RequiresSurfaceCompositionConsumer() const noexcept
+{
+	const auto* renderer = globals::game::renderer;
+	if (!renderer) return false;
+	const auto& target = renderer->GetRuntimeData().renderTargets[MASKS2];
+	if (target.texture) {
+		D3D11_TEXTURE2D_DESC desc{};
+		target.texture->GetDesc(&desc);
+		if (desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) return true;
+	}
+	if (target.SRV) {
+		D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+		target.SRV->GetDesc(&desc);
+		if (desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) return true;
+	}
+	return false;
+}
+
+bool Deferred::SurfaceCompositionReady() const noexcept
+{
+	return surfaceCompositionShadersReady && surfaceComposite && surfaceCompositeInterior && HasSurfaceCompositionTarget() &&
+		surfaceDecalBridge && surfaceDecalBridge->Ready() && globals::features::subsurfaceScattering.SurfaceCompositionShadersReady();
+}
+
+uint64_t Deferred::SurfaceCompositionAllocatedBytes() const noexcept
+{
+	const RE::BSGraphics::RenderTargetData empty{};
+	const auto* renderer = globals::game::renderer;
+	const auto& target = renderer ? renderer->GetRuntimeData().renderTargets[MASKS2] : empty;
+	return surfaceCompositionResources.AllocatedBytes(target) +
+		(surfaceComposite ? SurfaceCompositionShaderObjectBytes : 0) +
+		(surfaceCompositeInterior ? SurfaceCompositionShaderObjectBytes : 0) +
+		globals::features::subsurfaceScattering.SurfaceCompositionShaderBytes() +
+		(surfaceDecalBridge ? surfaceDecalBridge->OwnedBytes() : 0);
+}
+
+bool Deferred::PrepareSurfaceComposition(uint64_t maximumOwnedBytes, std::string& error) noexcept
+{
+	// Every failed pre-geometry preparation revokes the old borrowed-target lease,
+	// including failures before bridge.Prepare (budget, shader, viewport, renderer).
+	// Never dismantle a frame already inside the geometry/decal window.
+	struct PreparationLease
+	{
+		std::unique_ptr<DeferredSurfaceDecalBridge::Resources>& bridge;
+		uint32_t& frame;
+		ID3D11ShaderResourceView*& view;
+		bool beforeGeometry, accepted = false;
+		~PreparationLease()
+		{
+			if (accepted || !beforeGeometry) return;
+			frame = UINT32_MAX; view = nullptr;
+			if (bridge) { std::string ignored; bridge->Release(ignored); }
+		}
+	} lease{surfaceDecalBridge, surfaceNativeAOFrame, surfaceNativeAOView, !deferredPass && !surfaceDecalWindow};
+	try {
+		error.clear();
+		auto* renderer = globals::game::renderer;
+		if (!renderer || !globals::d3d::device || !globals::d3d::context || !lease.beforeGeometry) {
+			error = "Deferred surface composition requires the pre-geometry renderer window";
+			return false;
+		}
+		// Mirroring cannot be proved if even one immediate draw form is unobserved.
+		// Reuse the installer's complete seven-hook evidence, independently of
+		// whether this frame requests native sun-shadow sampling.
+		if (!surfaceShadowReceiver.HasCompleteDrawHooks()) {
+			error = "Deferred surface composition requires complete native decal draw-hook coverage";
+			return false;
+		}
+		// Cache invalidation never dismantles a frame already submitted. Retire the
+		// fixed decal helpers at the next pre-geometry transaction instead.
+		if (surfaceDecalCacheInvalidated) {
+			if (surfaceDecalBridge && !surfaceDecalBridge->Release(error)) return false;
+			surfaceNativeAOFrame = UINT32_MAX; surfaceNativeAOView = nullptr;
+			surfaceDecalCacheInvalidated = false;
+		}
+		if (surfaceDecalBridge) surfaceDecalBridge->Poll();
+		surfaceCompositionResources.Poll();
+		const uint64_t resident = SurfaceCompositionAllocatedBytes();
+		const uint64_t shaderCandidate = (surfaceCompositionShadersReady ? 0 : 2 * SurfaceCompositionShaderObjectBytes) +
+			globals::features::subsurfaceScattering.SurfaceCompositionShaderCandidateBytes();
+		if (resident > maximumOwnedBytes || shaderCandidate > maximumOwnedBytes - resident) {
+			error = "Deferred surface composition shader/target overlap exceeds the owner cap";
+			return false;
+		}
+		if (!surfaceCompositionShadersReady) {
+			if (surfaceCompositionCompilationAttempted) {
+				error = "Deferred surface composition compilation failed; explicit cache invalidation is required";
+				return false;
+			}
+			surfaceCompositionCompilationAttempted = true;
+			winrt::com_ptr<ID3D11ComputeShader> exterior, interior;
+			exterior.attach(CompileDeferredComposite(false, true));
+			interior.attach(CompileDeferredComposite(true, true));
+			if (!exterior || !interior) {
+				error = "Deferred surface composition shaders unavailable; original target retained";
+				return false;
+			}
+			Util::SetResourceName(exterior.get(), "Deferred::SurfaceComposite");
+			Util::SetResourceName(interior.get(), "Deferred::SurfaceCompositeInterior");
+			surfaceComposite = std::move(exterior);
+			surfaceCompositeInterior = std::move(interior);
+			surfaceCompositionShadersReady = true;
+		}
+		if (!globals::features::subsurfaceScattering.PrepareSurfaceCompositionShaders(error))
+			return false;
+		const uint64_t shaderBytes = 2 * SurfaceCompositionShaderObjectBytes +
+			globals::features::subsurfaceScattering.SurfaceCompositionShaderBytes();
+		if (maximumOwnedBytes < shaderBytes) {
+			error = "Deferred surface composition cap cannot retain its prepared shader objects";
+			return false;
+		}
+		if (!surfaceDecalBridge) surfaceDecalBridge = std::make_unique<DeferredSurfaceDecalBridge::Resources>();
+		surfaceDecalBridge->Poll();
+		const uint64_t bridgeResident = surfaceDecalBridge->OwnedBytes();
+		if (bridgeResident > maximumOwnedBytes - shaderBytes) {
+			error = "Deferred decal bridge retirement exceeds the owner cap";
+			return false;
+		}
+		auto& target = renderer->GetRuntimeData().renderTargets[MASKS2];
+		if (!surfaceCompositionResources.Prepare(target, globals::d3d::device, globals::d3d::context,
+			true, maximumOwnedBytes - shaderBytes - bridgeResident, error)) return false;
+		const auto nativeAO = surfaceCompositionResources.NativeAO(target, globals::d3d::device, globals::d3d::context);
+		UINT viewportCount = 1;
+		D3D11_VIEWPORT viewport{};
+		globals::d3d::context->RSGetViewports(&viewportCount, &viewport);
+		if (viewportCount != 1 || !surfaceTargetGeneration || surfaceTargetGeneration == UINT64_MAX) { error = "Deferred decal bridge has no available current target/viewport generation"; return false; }
+		if (!surfaceViewportGeneration || std::memcmp(&surfacePreparedViewport, &viewport, sizeof(viewport)) != 0) {
+			if (surfaceViewportGeneration == UINT64_MAX) { error = "Deferred surface viewport generation exhausted"; return false; }
+			++surfaceViewportGeneration; surfacePreparedViewport = viewport;
+		}
+		DeferredSurfaceDecalBridge::Inputs bridge;
+		bridge.device = globals::d3d::device; bridge.context = globals::d3d::context;
+		bridge.noSunTarget = target.RTV; bridge.noSunSource = target.SRV;
+		bridge.maskTarget = renderer->GetRuntimeData().renderTargets[MASKS].RTV;
+		bridge.maskSource = renderer->GetRuntimeData().renderTargets[MASKS].SRV;
+		bridge.nativeAOTexture = nativeAO.texture; bridge.nativeAOTarget = nativeAO.RTV; bridge.nativeAOSource = nativeAO.SRV;
+		bridge.mainTarget = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].RTV;
+		bridge.viewport = viewport; bridge.surfaceGeneration = surfaceCompositionResources.Generation();
+		bridge.targetGeneration = surfaceTargetGeneration; bridge.viewportGeneration = surfaceViewportGeneration;
+		const uint64_t targetAndShaders = surfaceCompositionResources.AllocatedBytes(target) + shaderBytes;
+		if (targetAndShaders > maximumOwnedBytes) { error = "Deferred surface target leaves no decal bridge cap"; return false; }
+		lease.accepted = surfaceDecalBridge->Prepare(bridge, true, maximumOwnedBytes - targetAndShaders, error);
+		return lease.accepted;
+	} catch (const std::exception& failure) { error = failure.what(); }
+	catch (...) { error = "Deferred surface composition preparation failed"; }
+	return false;
+}
+
+bool Deferred::InitialiseSurfaceCompositionAO(std::string& error) noexcept
+{
+	surfaceNativeAOFrame = UINT32_MAX; surfaceNativeAOView = nullptr;
+	if (!surfaceDecalBridge || !surfaceDecalBridge->Ready() || !HasSurfaceCompositionTarget()) {
+		error = "Deferred native AO bridge is not prepared";
+		return false;
+	}
+	if (!surfaceDecalBridge->InitialiseNativeAO(error)) return false;
+	const auto original = surfaceCompositionResources.NativeAO(globals::game::renderer->GetRuntimeData().renderTargets[MASKS2],
+		globals::d3d::device, globals::d3d::context);
+	if (!original.SRV) { error = "Deferred original AO lease changed"; return false; }
+	surfaceNativeAOView = original.SRV; surfaceNativeAOFrame = globals::state->frameCount;
+	return true;
+}
+
+ID3D11ShaderResourceView* Deferred::GetSurfaceCompositionVertexAO() const noexcept
+{
+	if (!globals::state || !globals::game::renderer || surfaceNativeAOFrame != globals::state->frameCount || !surfaceNativeAOView)
+		return nullptr;
+	const auto original = surfaceCompositionResources.NativeAO(globals::game::renderer->GetRuntimeData().renderTargets[MASKS2],
+		globals::d3d::device, globals::d3d::context);
+	return original.SRV == surfaceNativeAOView ? original.SRV : nullptr;
+}
+
+void Deferred::MirrorSurfaceDecalDraw(ID3D11DeviceContext* context, const DeferredSurfaceDecalBridge::DrawProof& proof,
+	void (*draw)(void*), void* argument) noexcept
+{
+	if (!surfaceDecalWindow || !surfaceDecalBridge) return;
+	std::string error;
+	const auto result = surfaceDecalBridge->MirrorDraw(context, proof, draw, argument, error);
+	if (result == DeferredSurfaceDecalBridge::DrawResult::Rejected && !surfaceDecalFailureLogged) {
+		logger::warn("[Deferred] Native decal source endpoint unavailable: {}; diffuse solar composition neutral for this frame", error);
+		surfaceDecalFailureLogged = true;
+	}
+}
+
+bool Deferred::ReleaseSurfaceComposition(std::string& error) noexcept
+{
+	if (!globals::game::renderer) {
+		error = "Deferred surface composition renderer is unavailable";
+		return false;
+	}
+	if (deferredPass || surfaceDecalWindow) { error = "Deferred surface release outside pre-geometry window"; return false; }
+	if (surfaceDecalBridge) {
+		if (!surfaceDecalBridge->Release(error)) return false;
+		surfaceDecalBridge->Poll();
+	}
+	surfaceNativeAOFrame = UINT32_MAX; surfaceNativeAOView = nullptr;
+	return surfaceCompositionResources.Release(globals::game::renderer->GetRuntimeData().renderTargets[MASKS2],
+		true, error);
+}
+
 void Deferred::SetupResources()
 {
 	shadowMatrixSnapshot = {};
 	++shadowMatrixGeneration;
 	auto renderer = globals::game::renderer;
+	// Renderer recreation may replace the table before this callback. Never restore
+	// an old backing over that new identity; the owner retires the old allocation.
+	std::string surfaceReleaseError;
+	surfaceNativeAOFrame = UINT32_MAX; surfaceNativeAOView = nullptr;
+	if (surfaceTargetGeneration != UINT64_MAX) ++surfaceTargetGeneration;
+	if (surfaceDecalBridge && !surfaceDecalBridge->Release(surfaceReleaseError))
+		logger::warn("[Deferred] Decal bridge release deferred during renderer setup: {}", surfaceReleaseError);
+	if (!surfaceCompositionResources.Release(renderer->GetRuntimeData().renderTargets[MASKS2],
+		!deferredPass, surfaceReleaseError))
+		logger::warn("[Deferred] Surface target release deferred during renderer setup: {}", surfaceReleaseError);
 
 	{
 		auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
@@ -259,6 +546,7 @@ void Deferred::StartDeferred()
 {
 	if (!globals::state->inWorld)
 		return;
+	surfaceNativeAOFrame = UINT32_MAX; surfaceNativeAOView = nullptr;
 	globals::state->UpdateSharedData(true, false);
 
 	auto shadowState = globals::game::shadowState;
@@ -351,11 +639,14 @@ void Deferred::DeferredPasses()
 
 	auto& ibl = globals::features::ibl;
 
+	// t16 belongs only to the explicit extended-target consumer. Preserve the
+	// original sixteen-slot binding/cleanup when no Mesh source target is installed.
+	const UINT compositeResourceCount = RequiresSurfaceCompositionConsumer() ? 17u : 16u;
 	// Deferred Composite
 	{
 		TracyD3D11Zone(globals::state->tracyCtx, "Deferred Composite");
 
-		ID3D11ShaderResourceView* srvs[16]{
+		ID3D11ShaderResourceView* srvs[17]{
 			specular.SRV,                                                                                    // t0  SpecularTexture
 			albedo.SRV,                                                                                      // t1  AlbedoTexture
 			normalRoughness.SRV,                                                                             // t2  NormalRoughnessTexture
@@ -372,12 +663,13 @@ void Deferred::DeferredPasses()
 			ssgi_hq_spec ? ssgi_gi_spec : nullptr,                                                           // t13 SsgiSpecularTexture
 			ibl.loaded ? ibl.envIBLTexture->srv.get() : nullptr,                                             // t14 EnvIBLTexture
 			ibl.loaded ? ibl.skyIBLTexture->srv.get() : nullptr,                                             // t15 SkyIBLTexture
+			compositeResourceCount == 17 ? GetSurfaceCompositionVertexAO() : nullptr,                        // t16 original native R16 inverse vertex AO
 		};
 
 		if (dynamicCubemaps.loaded)
 			context->CSSetSamplers(0, 1, &linearSampler);
 
-		context->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);
+		context->CSSetShaderResources(0, compositeResourceCount, srvs);
 
 		ID3D11UnorderedAccessView* uavs[3]{ main.UAV, normals.UAV, motionVectors.UAV };
 		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
@@ -395,8 +687,8 @@ void Deferred::DeferredPasses()
 
 	// Clear
 	{
-		ID3D11ShaderResourceView* views[16]{ nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-		context->CSSetShaderResources(0, ARRAYSIZE(views), views);
+		ID3D11ShaderResourceView* views[17]{};
+		context->CSSetShaderResources(0, compositeResourceCount, views);
 
 		ID3D11UnorderedAccessView* uavs[3]{ nullptr, nullptr, nullptr };
 		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
@@ -426,6 +718,7 @@ void Deferred::DeferredPasses()
 
 void Deferred::EndDeferred()
 {
+	surfaceShadowReceiver.EndFrame();
 	if (!globals::state->inWorld)
 		return;
 
@@ -624,60 +917,40 @@ void Deferred::ClearShaderCache()
 		mainCompositeInteriorCS->Release();
 		mainCompositeInteriorCS = nullptr;
 	}
+	surfaceCompositionShadersReady = false;
+	surfaceCompositionCompilationAttempted = false;
+	surfaceDecalCacheInvalidated = true;
+	// These kernels are a public-target consumer, even while SSS is unloaded.
+	globals::features::subsurfaceScattering.InvalidateSurfaceCompositionShaders();
+	// Preserve a type-correct consumer while an extended target is installed.
+	// A failed recompile disables new source submissions, not the existing scene.
+	if (!RequiresSurfaceCompositionConsumer()) {
+		surfaceComposite = nullptr;
+		surfaceCompositeInterior = nullptr;
+	}
 }
 
 ID3D11ComputeShader* Deferred::GetComputeMainComposite()
 {
+	// A float4 target must never be consumed by the original UNORM declaration.
+	// Its source-compatible shader remains retained across cache invalidation until
+	// the pre-geometry preparation transaction can replace it safely.
+	if (RequiresSurfaceCompositionConsumer())
+		return surfaceComposite.get();
 	if (!mainCompositeCS) {
 		logger::debug("Compiling DeferredCompositeCS");
-
-		std::vector<std::pair<const char*, const char*>> defines;
-
-		if (globals::features::dynamicCubemaps.loaded)
-			defines.push_back({ "DYNAMIC_CUBEMAPS", nullptr });
-
-		if (globals::features::skylighting.loaded)
-			defines.push_back({ "SKYLIGHTING", nullptr });
-
-		if (globals::features::screenSpaceGI.loaded)
-			defines.push_back({ "SSGI", nullptr });
-
-		if (globals::features::ibl.loaded)
-			defines.push_back({ "IBL", nullptr });
-
-		// TERRAIN_BLENDING flips DepthTexture's HLSL type from `Texture2D<unorm float>`
-		// (R24_UNORM_X8_TYPELESS game depth) to `Texture2D<float>` (R32_FLOAT blendedDepth).
-		if (globals::features::terrainBlending.loaded)
-			defines.push_back({ "TERRAIN_BLENDING", nullptr });
-
-		mainCompositeCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\DeferredCompositeCS.hlsl", defines, "cs_5_0"));
+		mainCompositeCS = CompileDeferredComposite(false, false);
 	}
 	return mainCompositeCS;
 }
 
 ID3D11ComputeShader* Deferred::GetComputeMainCompositeInterior()
 {
+	if (RequiresSurfaceCompositionConsumer())
+		return surfaceCompositeInterior.get();
 	if (!mainCompositeInteriorCS) {
 		logger::debug("Compiling DeferredCompositeCS INTERIOR");
-
-		std::vector<std::pair<const char*, const char*>> defines;
-		defines.push_back({ "INTERIOR", nullptr });
-
-		if (globals::features::dynamicCubemaps.loaded)
-			defines.push_back({ "DYNAMIC_CUBEMAPS", nullptr });
-
-		if (globals::features::screenSpaceGI.loaded)
-			defines.push_back({ "SSGI", nullptr });
-
-		if (globals::features::ibl.loaded)
-			defines.push_back({ "IBL", nullptr });
-
-		// TERRAIN_BLENDING flips DepthTexture's HLSL type from `Texture2D<unorm float>`
-		// (R24_UNORM_X8_TYPELESS game depth) to `Texture2D<float>` (R32_FLOAT blendedDepth).
-		if (globals::features::terrainBlending.loaded)
-			defines.push_back({ "TERRAIN_BLENDING", nullptr });
-
-		mainCompositeInteriorCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\DeferredCompositeCS.hlsl", defines, "cs_5_0"));
+		mainCompositeInteriorCS = CompileDeferredComposite(true, false);
 	}
 	return mainCompositeInteriorCS;
 }
@@ -685,6 +958,7 @@ ID3D11ComputeShader* Deferred::GetComputeMainCompositeInterior()
 void Deferred::Hooks::Main_RenderShadowMaps::thunk()
 {
 	{
+		GPUParticlesSunShadow::MainScope sunCaster;
 		ParticleShadowRuntime::ProductionScope productionScope;
 		ParticleShadowDiagnostics::WriteProducerScope writeScope(ParticleShadowDiagnostics::writeTrace, globals::state->frameCount);
 		func();
@@ -692,11 +966,45 @@ void Deferred::Hooks::Main_RenderShadowMaps::thunk()
 	globals::deferred->EarlyPrepasses();
 };
 
+void Deferred::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
+{
+	func(a1, a2);
+	// Terrain Blending owns its earlier callback, before its min(main, terrain)
+	// publication. The call-site wrappers may chain in either installation order.
+	const auto& terrain = globals::features::terrainBlending;
+	if (globals::shaderCache->IsEnabled() && !(terrain.loaded && terrain.settings.Enabled))
+		globals::features::gpuParticles.OnSceneDepthPrepassEnded();
+}
+
+void Deferred::Hooks::Main_RenderShadowmasks::thunk(bool a1)
+{
+	globals::state->BeginPerfEvent("Shadowmasks");
+	globals::features::gpuParticles.PrepareMeshSceneShadowReceiver();
+	auto& receiver = globals::deferred->GetSurfaceShadowReceiver();
+	receiver.BeginShadowMasks(globals::d3d::context, globals::state->frameCount);
+	struct Scope
+	{
+		DeferredSurfaceShadowReceiver::Tracker& receiver;
+		~Scope()
+		{
+			receiver.EndShadowMasks(globals::d3d::context, globals::state->frameCount);
+			globals::state->EndPerfEvent();
+		}
+	} scope{receiver};
+	func(a1);
+}
+
 void Deferred::Hooks::Main_RenderWorld::thunk(bool a1)
 {
 	auto* const state = globals::state;
 	state->permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
 	state->inWorld = true;
+	globals::features::gpuParticles.SyncSceneMeshEmissionTargets();
+	struct SceneCaptureScope
+	{
+		SceneCaptureScope() { globals::features::gpuParticles.BeginSceneMeshCaptureWindow(false); }
+		~SceneCaptureScope() { globals::features::gpuParticles.EndSceneMeshCaptureWindow(); }
+	} sceneCaptureScope;
 	func(a1);
 
 	state->inWorld = false;
@@ -725,10 +1033,42 @@ void Deferred::Hooks::Main_RenderWorld_BlendedDecals::thunk(RE::BSShaderAccumula
 		}
 	}
 
-	// Deferred blended decals
-
-	func(This, RenderFlags);
-
+	// Mesh must populate the native surface BEFORE decals. Preserve the original
+	// R16 AO role while the same native decal result is broadcast to both endpoints.
+	if (deferred->deferredPass)
+		globals::features::gpuParticles.DrawDeferredMeshSurfaces();
+	bool decalWindow = false;
+	RE::BSGraphics::RenderTargetData nativeAO{};
+	std::string decalError;
+	if (deferred->deferredPass && deferred->surfaceDecalBridge && deferred->GetSurfaceCompositionVertexAO()) {
+		auto& target = globals::game::renderer->GetRuntimeData().renderTargets[MASKS2];
+		nativeAO = deferred->surfaceCompositionResources.NativeAO(target, globals::d3d::device, globals::d3d::context);
+		decalWindow = nativeAO.texture && nativeAO.RTV && nativeAO.SRV && deferred->surfaceDecalBridge->BeginDecals(decalError);
+	}
+	if (decalWindow) {
+		NativeAOTargetScope targetScope(globals::game::renderer->GetRuntimeData().renderTargets[MASKS2], nativeAO);
+		deferred->surfaceDecalWindow = true;
+		struct DecalScope
+		{
+			Deferred& deferred;
+			~DecalScope()
+			{
+				deferred.surfaceDecalWindow = false;
+				std::string error;
+				if (!deferred.surfaceDecalBridge->EndDecals(error) && !deferred.surfaceDecalFailureLogged) {
+					logger::warn("[Deferred] Native decal source composition neutral: {}", error);
+					deferred.surfaceDecalFailureLogged = true;
+				}
+			}
+		} decalScope{*deferred};
+		func(This, RenderFlags); // Exactly one original native decal submission.
+	} else {
+		if (!decalError.empty() && !deferred->surfaceDecalFailureLogged) {
+			logger::warn("[Deferred] Native decal bridge unavailable: {}", decalError);
+			deferred->surfaceDecalFailureLogged = true;
+		}
+		func(This, RenderFlags);
+	}
 	deferred->EndDeferred();
 
 	// Copy depth from before water
@@ -758,6 +1098,11 @@ void Deferred::Hooks::Main_RenderFirstPersonView::thunk(bool a1, bool a2)
 {
 	auto* const state = globals::state;
 	state->permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
+	struct SceneCaptureScope
+	{
+		SceneCaptureScope() { globals::features::gpuParticles.BeginSceneMeshCaptureWindow(true); }
+		~SceneCaptureScope() { globals::features::gpuParticles.EndSceneMeshCaptureWindow(); }
+	} sceneCaptureScope;
 	func(a1, a2);
 	state->permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
 }

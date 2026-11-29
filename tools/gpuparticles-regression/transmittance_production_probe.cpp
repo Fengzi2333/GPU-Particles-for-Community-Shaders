@@ -25,7 +25,7 @@ struct Scene {
  ~Scene(){globals::game::scene.shadowSceneNode[0]=nullptr;Deferred::active=nullptr;}
 };
 static void Setup(GPUParticles& p,uint32_t slots=1,float tau=.69314718056f){
- p.poolLimit=slots;p.emitters[0].maxParticles=slots;p.emitters[0].volume=true;p.settings.Scale=1;
+ p.poolLimit=slots;p.emitters[0].maxParticles=slots;p.emitters[0].volume=true;p.emitters[0].castShadows=true;p.emitters[0].renderMode=GPUParticles::RenderMode::Volume;p.settings.Scale=1;
  p.emitters[0].material.opticalDepth=tau;for(auto& k:p.emitters[0].sizeKeys)k=1;for(auto& k:p.emitters[0].colorKeys)k={1,1,1,1};
  Init(p);std::vector<GPUParticles::ParticleData> values(slots);for(auto& v:values){v.position={.5f,.5f,.5f};v.size=1;v.maxLife=10;v.life=1;}
  globals::d3d::context->UpdateSubresource(p.particleBuffer->resource.get(),0,nullptr,values.data(),0,0);
@@ -201,7 +201,7 @@ static void StateAndBudget(Scene& scene){
   Ptr<ID3D11UnorderedAccessView> got;c->CSGetUnorderedAccessViews(5,1,&got);Check(got.get()==cs&&Counter(got.get())==7,"old CS UAV hidden append counter preserved");got=nullptr;c->OMGetRenderTargetsAndUnorderedAccessViews(0,nullptr,nullptr,3,1,&got);Check(got.get()==om&&Counter(got.get())==9,"old OM UAV hidden append counter preserved");
  };
  verify();p.ProduceTransmittance();Check(bool(p.QueryTransmittance(globals::state->frameCount)),"guarded production publishes");verify();Input input;Check(p.BuildTransmittanceInput(input),"state failure real input available");unsigned checks=0;p.transmittance.Produce(d,c,input,p.transmittanceConfiguration,[&](){return ++checks<3;});Check(!p.QueryTransmittance(globals::state->frameCount),"partial failed publication is never accepted");verify();
- auto dynamicFrame=p.transmittance.frameBuffer;D3D11_BUFFER_DESC defaultDesc{};defaultDesc.ByteWidth=sizeof(Constants);defaultDesc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;Ptr<ID3D11Buffer> nonDynamic;HR(d->CreateBuffer(&defaultDesc,nullptr,&nonDynamic));checks=0;
+ auto dynamicFrame=p.transmittance.frameBuffer;D3D11_BUFFER_DESC defaultDesc{};defaultDesc.ByteWidth=sizeof(Constants);defaultDesc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;Microsoft::WRL::ComPtr<ID3D11Buffer> nonDynamic;HR(d->CreateBuffer(&defaultDesc,nullptr,&nonDynamic));checks=0;
  bool uploaded=p.transmittance.Produce(d,c,input,p.transmittanceConfiguration,[&](){if(++checks==3)p.transmittance.frameBuffer=nonDynamic;return true;});p.transmittance.frameBuffer=dynamicFrame;Check(!uploaded&&!p.QueryTransmittance(globals::state->frameCount)&&Ready(p,true),"actual second-batch Map failure is fail-closed without core revocation");verify();
  p.ProduceTransmittance();field=p.QueryTransmittance(globals::state->frameCount);p.drawGate.CaptureViewport({13,17,53,59,.2f,.7f},globals::state->frameCount);auto* diagnosticTarget=globals::game::renderer->GetRuntimeData().renderTargets[0].RTV;
  p.DrawTransmittanceDiagnostic(diagnosticTarget);Check(!p.transmittanceDiagnostic.Failed(),"real diagnostic renderer succeeds with nondefault states");verify();
@@ -235,7 +235,7 @@ static void AggregateMaximum(){
  D3D11_TEXTURE2D_DESC td{};td.Width=td.Height=td.MipLevels=1;td.ArraySize=64;td.Format=DXGI_FORMAT_R32_FLOAT;td.SampleDesc.Count=1;td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
  Ptr<ID3D11Texture2D> scratch,global;HR(d->CreateTexture2D(&td,nullptr,&scratch));Ptr<ID3D11RenderTargetView> target;D3D11_RENDER_TARGET_VIEW_DESC rt{};rt.Format=td.Format;rt.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2DARRAY;rt.Texture2DArray.ArraySize=1;HR(d->CreateRenderTargetView(scratch.get(),&rt,&target));Ptr<ID3D11ShaderResourceView> delta;HR(d->CreateShaderResourceView(scratch.get(),nullptr,&delta));Ptr<ID3D11RenderTargetView> allSlices;HR(d->CreateRenderTargetView(scratch.get(),nullptr,&allSlices));const float initiallyZero[4]{};c->ClearRenderTargetView(allSlices.get(),initiallyZero);
  td.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;HR(d->CreateTexture2D(&td,nullptr,&global));Ptr<ID3D11UnorderedAccessView> output;HR(d->CreateUnorderedAccessView(global.get(),nullptr,&output));Ptr<ID3D11ShaderResourceView> view;HR(d->CreateShaderResourceView(global.get(),nullptr,&view));
- Ptr<ID3D11ComputeShader> prefix;prefix.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittancePrefixCS.hlsl",0,"cs_5_0")));
+ Ptr<ID3D11ComputeShader> prefix;prefix.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittancePrefixCS.hlsl",{},"cs_5_0")));
  const char* fixed=R"(cbuffer Fixed:register(b4){float4 contribution;uint4 control;};struct V{float4 p:SV_POSITION;nointerpolation uint id:TEXCOORD0;};V vs(uint id:SV_VertexID,uint instance:SV_InstanceID){V o;o.p=float4(id==2?3:-1,id==1?3:-1,0,1);o.id=instance+control.x;return o;}float ps(V input):SV_TARGET{bool high=control.y==0 || (control.y==1?(input.id%2==0):(control.y==2?input.id<control.z:input.id>=control.z));return high?contribution.x:contribution.y;})";
  auto vsCode=Code(fixed,"vs","vs_5_0"),psCode=Code(fixed,"ps","ps_5_0");Ptr<ID3D11VertexShader> vs;Ptr<ID3D11PixelShader> ps;HR(d->CreateVertexShader(vsCode->GetBufferPointer(),vsCode->GetBufferSize(),nullptr,&vs));HR(d->CreatePixelShader(psCode->GetBufferPointer(),psCode->GetBufferSize(),nullptr,&ps));
  auto blendDesc=AdditiveBlendDescription();Ptr<ID3D11BlendState> blend;HR(d->CreateBlendState(&blendDesc,&blend));D3D11_RASTERIZER_DESC rasterDesc{};rasterDesc.FillMode=D3D11_FILL_SOLID;rasterDesc.CullMode=D3D11_CULL_NONE;Ptr<ID3D11RasterizerState> raster;HR(d->CreateRasterizerState(&rasterDesc,&raster));
@@ -263,10 +263,10 @@ static void AggregateMaximum(){
 }
 static void CompilerDispatch(){
  Ptr<ID3D11DeviceChild> child;Ptr<ID3D11VertexShader> vertex;Ptr<ID3D11PixelShader> pixel;Ptr<ID3D11ComputeShader> compute;Ptr<ID3D11GeometryShader> geometry;
- child.attach(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceDeltaVS.hlsl",0,"vs_5_0"));Check(child&&SUCCEEDED(child.As(&vertex)),"actual shared compiler preserves real VS dispatch");
- child=nullptr;child.attach(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceDeltaPS.hlsl",0,"ps_5_0"));Check(child&&SUCCEEDED(child.As(&pixel)),"actual shared compiler preserves real PS dispatch");
- child=nullptr;child.attach(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittancePrefixCS.hlsl",0,"cs_5_0"));Check(child&&SUCCEEDED(child.As(&compute)),"actual shared compiler preserves real CS dispatch");
- child=nullptr;child.attach(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceCompilerGS.hlsl",0,"gs_5_0"));Check(child&&SUCCEEDED(child.As(&geometry)),"actual shared compiler GS admission and factory create a real geometry shader");
+ child.attach(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceDeltaVS.hlsl",{},"vs_5_0"));Check(child&&SUCCEEDED(child.As(&vertex)),"actual shared compiler preserves real VS dispatch");
+ child=nullptr;child.attach(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceDeltaPS.hlsl",{},"ps_5_0"));Check(child&&SUCCEEDED(child.As(&pixel)),"actual shared compiler preserves real PS dispatch");
+ child=nullptr;child.attach(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittancePrefixCS.hlsl",{},"cs_5_0"));Check(child&&SUCCEEDED(child.As(&compute)),"actual shared compiler preserves real CS dispatch");
+ child=nullptr;child.attach(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\TransmittanceCompilerGS.hlsl",{},"gs_5_0"));Check(child&&SUCCEEDED(child.As(&geometry)),"actual shared compiler GS admission and factory create a real geometry shader");
  std::cout<<"ACTUAL_SHARED_SHADER_DISPATCH=PASS VS/PS/CS/GS real admission+factory; GEOMETRYSHADER macro required\n";
 }
 template<class P>static bool DiagnosticControlsAvailable(P& p){if constexpr(requires{p.DrawTransmittanceSettings();})return true;else return false;}

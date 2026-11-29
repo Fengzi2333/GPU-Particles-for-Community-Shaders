@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cs = (Resolve-Path (Join-Path $dir '..\..\CommunityShaders')).Path
-$build = Join-Path $cs 'build\ALL\material-inputs-tests'
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (Join-Path $cs 'build\ALL\material-inputs-tests')
 $deps = Join-Path $cs 'build\ALL\vcpkg_installed\x64-windows-static-md-release'
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $vs = 'C:\Program Files\Microsoft Visual Studio\18\Community'

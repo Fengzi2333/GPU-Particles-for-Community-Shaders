@@ -42,9 +42,10 @@ struct ProductionFixture
 	int inverseVisits = 0;
 	struct Profiler { int ends = 0; void EndPass() { ++ends; } } profilerStorage;
 	Profiler* profiler = &profilerStorage;
-	struct Context { int draws = 0; void DrawInstanced(int, int, int, int) { ++draws; } } contextStorage;
+	struct Context { int draws = 0, submittedInstances = 0; void DrawInstanced(int vertices, int count, int startVertex, int startInstance) { Require(vertices == 4 && startVertex == 0 && startInstance == 0, "sprite draw topology/offsets unchanged"); ++draws; submittedInstances += count; } } contextStorage;
 	Context* context = &contextStorage;
 	int quota = 1;
+	int instances = 7;
 	struct Group { int totalEntries = 1; } group;
 #include "volume_diagnostics_probe_under_test.h"
 };
@@ -100,6 +101,7 @@ int main()
 				if (mismatch) production.MismatchBlock();
 				production.SubmitSprites();
 				assert(production.contextStorage.draws == (mismatch ? 0 : 2));
+				assert(production.contextStorage.submittedInstances == (mismatch ? 0 : 2 * production.instances));
 				if (mismatch) {
 					assert(production.continued == (tests.bypassSpriteDepth && requests ? 1 : 0));
 					assert(production.profilerStorage.ends == (production.continued ? 0 : 1));

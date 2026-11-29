@@ -147,6 +147,17 @@ public:
 	/** @brief Returns the Burley SSS compute shader, compiling on first use. */
 	ID3D11ComputeShader* GetComputeShaderBurley();
 
+	/** @brief Prepares all source-aware kernels before the extended GBuffer can receive geometry. */
+	bool PrepareSurfaceCompositionShaders(std::string& error) noexcept;
+	/** @brief Public-consumer invalidation participates in global clear even when this feature is unloaded. */
+	void InvalidateSurfaceCompositionShaders() noexcept;
+	/** @brief Requires explicit re-preparation after cache invalidation; disabled SSS needs no kernels. */
+	bool SurfaceCompositionShadersReady() const noexcept;
+	/** @brief Nominal additional cached shader-object bytes; no new SSS texture or buffer is allocated. */
+	uint64_t SurfaceCompositionShaderBytes() const noexcept;
+	/** @brief Additional candidate charge needed before the next source-aware compile transaction. */
+	uint64_t SurfaceCompositionShaderCandidateBytes() const noexcept;
+
 	/** @brief Looks up the beast race keyword after game data is loaded. */
 	virtual void DataLoaded() override;
 	/** @brief Installs the BSLightingShader geometry setup hook after plugin load. */
@@ -173,4 +184,7 @@ public:
 		}
 	};
 
+private:
+	winrt::com_ptr<ID3D11ComputeShader> surfaceHorizontal, surfaceVertical, surfaceBurley;
+	bool surfaceShadersReady = false, surfaceCompilationAttempted = false;
 };

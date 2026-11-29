@@ -135,7 +135,9 @@ public:
 		uint32_t unsupportedRooms{};
 		uint32_t clusteredCount{};
 		uint64_t shadowEpoch{};
+		uint64_t generation{}; // Successful table/cluster/room publication, including repeated same-frame updates.
 	} particleSnapshot;
+	uint64_t particleSnapshotGeneration = 0;
 	ParticleLightState::SidecarWork particleSnapshotWork;
 
 	struct ParticleShadowCapture
@@ -190,7 +192,8 @@ public:
 	struct alignas(16) LightCullingCB
 	{
 		uint LightCount;
-		uint pad[3];
+		uint MaxLightCount;
+		uint pad[2];
 		uint ClusterSize[4];
 	};
 	STATIC_ASSERT_ALIGNAS_16(LightCullingCB);
@@ -231,12 +234,14 @@ public:
 	ConstantBuffer* lightCullingCB = nullptr;
 
 	eastl::unique_ptr<Buffer> lights = nullptr;
+	eastl::unique_ptr<Buffer> lightTotalCount = nullptr;
 	eastl::unique_ptr<Buffer> clusters = nullptr;
 	eastl::unique_ptr<Buffer> lightIndexCounter = nullptr;
 	eastl::unique_ptr<Buffer> lightIndexList = nullptr;
 	eastl::unique_ptr<Buffer> lightGrid = nullptr;
 
 	std::uint32_t lightCount = 0;
+	std::uint32_t maxClusteredLightCount = 0;
 	float lightsNear = 1;
 	float lightsFar = 16384;
 

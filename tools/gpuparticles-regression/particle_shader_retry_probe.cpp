@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -6,9 +8,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "legacy_regression_mesh_boundary.h"
 #include "../../CommunityShaders/src/Features/GPUParticlesFrameLifecycle.h"
 
-static unsigned compileCalls{}, volumeCompileCalls{}, logCalls{};
+static unsigned compileCalls{}, volumeCompileCalls{}, plainRenderPSCalls{}, clipRenderPSCalls{}, logCalls{};
 enum class Failure
 {
 	None,
@@ -44,6 +47,11 @@ namespace globals::d3d
 {
 	inline ID3D11DeviceContext* context = nullptr;
 }
+namespace globals::game
+{
+	struct UIAdapter { bool GameIsPaused() const { throw std::runtime_error("NativeContact is out of scope"); } };
+	inline UIAdapter* ui = nullptr;
+}
 namespace globals::features
 {
 	struct Feature
@@ -75,13 +83,16 @@ namespace Util
 		if (failure == Failure::Throw)
 			throw std::runtime_error("controlled compile failure");
 		if (std::strcmp(stage, "ps_5_0") == 0 && std::wstring(path).find(L"RenderPS") != std::wstring::npos) {
-			if (failure == Failure::CorePixel)
+			const bool clip = std::any_of(defines.begin(), defines.end(), [](const auto& define) {
+				return std::strcmp(define.first, "GPUPARTICLES_CLIP_PROBE") == 0;
+			});
+			++(clip ? clipRenderPSCalls : plainRenderPSCalls);
+			if ((failure == Failure::CorePixel && !clip) || (failure == Failure::Optional && clip))
 				return nullptr;
-			if (failure == Failure::Optional && !defines.empty()) {
-				for (const auto& item : defines)
-					if (std::strcmp(item.first, "GPUPARTICLES_PREMULTIPLIED") == 0 || std::strcmp(item.first, "GPUPARTICLES_CLIP_PROBE") == 0)
-						return nullptr;
-			}
+			if (std::any_of(defines.begin(), defines.end(), [](const auto& define) {
+					return std::strcmp(define.first, "GPUPARTICLES_PREMULTIPLIED") == 0;
+				}))
+				throw std::runtime_error("retired macro requested by production core compiler");
 		}
 		return reinterpret_cast<ID3D11DeviceChild*>(uintptr_t{ 0x1000 });
 	}
@@ -109,6 +120,21 @@ struct VolumeRenderer
 };
 struct GPUParticles
 {
+	// Mesh is deliberately absent; touching any fake state operation fails.
+	LegacyRegressionMesh::Runtime* meshRuntime = nullptr;
+	struct NativeContactBoundary { bool attempted{}; struct {} publishShaders; } *nativeContact = nullptr;
+	void InvalidateNativeContact(bool) { throw std::runtime_error("NativeContact is out of scope"); }
+	void ObserveNativeContactPause(bool) { throw std::runtime_error("NativeContact is out of scope"); }
+	bool particlePoolRebuildPending = false, crossSnapshotValid = false;
+	uint64_t crossSnapshotGeneration = 0;
+	bool CrossReady() const { return false; }
+	void InvalidateRibbon(bool) {}
+	bool crossAvailable = false, crossShaderCompilationAttempted = false;
+	enum class RenderMode { Billboard, Volume, CrossBillboard, Ribbon, Mesh };
+	struct Emitter { RenderMode renderMode = RenderMode::Billboard; uint32_t quota = 1; };
+	std::vector<Emitter> emitters{{}};
+	Shader<ID3D11ComputeShader> crossEmitCS, crossSimulateCS;
+	Shader<ID3D11VertexShader> crossRenderVS, crossRenderVSSorted;
 	VolumeRenderer volumeRenderer;
 	struct {} physicalInputs;
 	struct { void clear() {} } physicalMaterialScratch;
@@ -121,13 +147,17 @@ struct GPUParticles
 	void CreateUpdateShaders();
 	bool shaderCompilationAttempted{};
 	Shader<ID3D11VertexShader> renderVS, renderVSCulled, renderVSSorted, anchorProbeVS;
-	Shader<ID3D11PixelShader> renderPS, renderPSPremultiplied, renderPSProbe, renderPSPremultipliedProbe, anchorProbePS;
+	Shader<ID3D11PixelShader> renderPS, renderPSProbe, anchorProbePS;
 	Shader<ID3D11ComputeShader> simulateCS, emitCS, cullCS, sortBuildCS, sortHistogramCS, sortScanCS, sortScatterCS;
 	struct Point
 	{
 		Shader<ID3D11ComputeShader> shader;
 		bool compilationAttempted{};
 	} pointLighting;
+	struct {} screenSpaceBounce;
+	std::atomic<bool> shaderCacheClearRequested{};
+	void ApplyShaderCacheClear();
+	void ConsumeCacheClearRequestForProbe();
 	bool additiveBlendState = true, linearClampSampler = true;
 	unsigned drawVisits{};
 	void CreateShaders();
@@ -200,9 +230,14 @@ int main()
 	Check(compileCalls > thrown && particles.drawVisits == 3, "device-resource setup invalidates a failed generation");
 	failure = Failure::Optional;
 	particles.ClearShaderCache();
+	Check(particles.renderPS && particles.renderPSProbe && particles.shaderCacheClearRequested, "request is deferred to the particle owner phase");
+	particles.ConsumeCacheClearRequestForProbe();
+	Check(!particles.renderPS && !particles.renderPSProbe, "explicit invalidation clears both shared pixel stages");
+	const auto plainBefore = plainRenderPSCalls, clipBefore = clipRenderPSCalls;
 	particles.FrameStep();
 	const auto optional = compileCalls;
-	Check(particles.drawVisits == 4 && !particles.renderPSPremultiplied, "optional failure preserves core draw eligibility");
+	Check(plainRenderPSCalls == plainBefore + 1 && clipRenderPSCalls == clipBefore + 1, "one plain and one clip probe compile per generation");
+	Check(particles.drawVisits == 4 && particles.renderPS && !particles.renderPSProbe, "optional clip failure preserves shared core draw eligibility");
 	particles.FrameStep();
 	Check(compileCalls == optional && particles.drawVisits == 5, "optional failure does not recompile the core batch");
 	// Preserve every sprite assertion above; independently execute extracted volume
@@ -223,6 +258,7 @@ int main()
 	Check(logCalls == failedVolumeLogs, "failed volume generation does not repeat compile logs");
 	Check(volume.drawVisits == 121, "sprites continue during failed volume generation");
 	volume.ClearShaderCache();
+	volume.ConsumeCacheClearRequestForProbe();
 	Check(!volume.volumeRenderer.compilationAttempted && !volume.volumeRenderer.vertexShader && !volume.volumeRenderer.pixelShader, "production clear invalidates volume admission and both stages");
 	volume.VolumeFrameStep();
 	Check(volumeCompileCalls == failedVolume + 2 && volume.volumeDrawVisits == 0, "volume cache clear permits one failed retry");
@@ -258,6 +294,7 @@ int main()
 	}
 	Check(compileCalls == failedCompute, "real failed compute generation never recompiles across frames");
 	compute.ClearShaderCache();
+	compute.ConsumeCacheClearRequestForProbe();
 	Check(!compute.updateShaderCompilationAttempted && !compute.emitCS && !compute.simulateCS, "real ClearShaderCache revokes compute latch and shaders");
 	compute.CreateUpdateShaders();
 	Check(compileCalls == failedCompute + 2 && !compute.emitCS && !compute.simulateCS, "real clear permits exactly one failed compute retry");
@@ -266,6 +303,7 @@ int main()
 	Check(compileCalls == failedComputeRetry, "real compute retry failure relatches");
 	failure = Failure::None;
 	compute.ClearShaderCache();
+	compute.ConsumeCacheClearRequestForProbe();
 	compute.CreateUpdateShaders();
 	Check(compute.emitCS && compute.simulateCS && compileCalls == failedComputeRetry + 2, "real clear recovers both compute stages");
 	failure = Failure::CorePixel;
@@ -276,6 +314,8 @@ int main()
 	compute.ClearShaderCache();
 	compute.FrameStep();
 	Check(compute.emitCS && compute.simulateCS && !compute.renderPS, "render exception preserves independently compiled compute stages");
+	Check(!particles.meshRuntime && !volume.meshRuntime && !compute.meshRuntime && LegacyRegressionMesh::forbiddenOperations == 0, "legacy retry never creates or calls Mesh production state");
+	std::printf("LEGACY_MESH_BOUNDARY=PASS (inert fake only; not Mesh coverage)\n");
 	std::printf("SHADER_RETRY_CHECKS=%u SHADER_RETRY_FAILED=%u COMPILE_CALLS=%u VOLUME_COMPILE_CALLS=%u\n", checks, failures, compileCalls, volumeCompileCalls);
 	return static_cast<int>(failures);
 }

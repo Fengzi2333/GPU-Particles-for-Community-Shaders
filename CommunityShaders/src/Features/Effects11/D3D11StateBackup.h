@@ -182,6 +182,7 @@ namespace Effects11Util
 		static constexpr UINT kPSCBs = 2;
 		static constexpr UINT kCSSRVs = 2;
 		static constexpr UINT kCSCBs = 2;
+		static constexpr UINT kShaderClassInstanceCapacity = D3D11_SHADER_MAX_INTERFACES;
 
 		// Input Assembler (vertex buffer slot 0 only)
 		ID3D11InputLayout* iaInputLayout = nullptr;
@@ -190,8 +191,11 @@ namespace Effects11Util
 		UINT iaVB0Stride = 0;
 		UINT iaVB0Offset = 0;
 
-		// Vertex Shader (shader only)
+		// GetShader AddRefs both the shader and each active dynamic-linkage instance.
+		// Fixed SDK-bounded storage keeps Save allocation-free; Release owns these refs.
 		ID3D11VertexShader* vs = nullptr;
+		ID3D11ClassInstance* vsClassInstances[kShaderClassInstanceCapacity] = {};
+		UINT vsClassInstanceCount = 0;
 
 		// Rasterizer (state + viewports)
 		ID3D11RasterizerState* rs = nullptr;
@@ -200,6 +204,8 @@ namespace Effects11Util
 
 		// Pixel Shader (shader + SRVs 0..15 + sampler 0 + CBs 0..1)
 		ID3D11PixelShader* ps = nullptr;
+		ID3D11ClassInstance* psClassInstances[kShaderClassInstanceCapacity] = {};
+		UINT psClassInstanceCount = 0;
 		ID3D11ShaderResourceView* psSRVs[kPSSRVs] = {};
 		ID3D11SamplerState* psSampler0 = nullptr;
 		ID3D11Buffer* psCBs[kPSCBs] = {};
@@ -215,6 +221,8 @@ namespace Effects11Util
 
 		// Compute Shader (shader + SRVs 0..1 + UAV 0 + CBs 0..1)
 		ID3D11ComputeShader* cs = nullptr;
+		ID3D11ClassInstance* csClassInstances[kShaderClassInstanceCapacity] = {};
+		UINT csClassInstanceCount = 0;
 		ID3D11ShaderResourceView* csSRVs[kCSSRVs] = {};
 		ID3D11UnorderedAccessView* csUAV0 = nullptr;
 		ID3D11Buffer* csCBs[kCSCBs] = {};
@@ -225,13 +233,15 @@ namespace Effects11Util
 			ctx->IAGetPrimitiveTopology(&iaTopology);
 			ctx->IAGetVertexBuffers(0, 1, &iaVB0, &iaVB0Stride, &iaVB0Offset);
 
-			ctx->VSGetShader(&vs, nullptr, nullptr);
+			vsClassInstanceCount = kShaderClassInstanceCapacity;
+			ctx->VSGetShader(&vs, vsClassInstances, &vsClassInstanceCount);
 
 			ctx->RSGetState(&rs);
 			rsNumViewports = kMaxViewports;
 			ctx->RSGetViewports(&rsNumViewports, rsViewports);
 
-			ctx->PSGetShader(&ps, nullptr, nullptr);
+			psClassInstanceCount = kShaderClassInstanceCapacity;
+			ctx->PSGetShader(&ps, psClassInstances, &psClassInstanceCount);
 			ctx->PSGetShaderResources(0, kPSSRVs, psSRVs);
 			ctx->PSGetSamplers(0, 1, &psSampler0);
 			ctx->PSGetConstantBuffers(0, kPSCBs, psCBs);
@@ -240,7 +250,8 @@ namespace Effects11Util
 			ctx->OMGetBlendState(&omBlendState, omBlendFactor, &omSampleMask);
 			ctx->OMGetDepthStencilState(&omDepthStencilState, &omStencilRef);
 
-			ctx->CSGetShader(&cs, nullptr, nullptr);
+			csClassInstanceCount = kShaderClassInstanceCapacity;
+			ctx->CSGetShader(&cs, csClassInstances, &csClassInstanceCount);
 			ctx->CSGetShaderResources(0, kCSSRVs, csSRVs);
 			ctx->CSGetUnorderedAccessViews(0, 1, &csUAV0);
 			ctx->CSGetConstantBuffers(0, kCSCBs, csCBs);
@@ -252,12 +263,12 @@ namespace Effects11Util
 			ctx->IASetPrimitiveTopology(iaTopology);
 			ctx->IASetVertexBuffers(0, 1, &iaVB0, &iaVB0Stride, &iaVB0Offset);
 
-			ctx->VSSetShader(vs, nullptr, 0);
+			ctx->VSSetShader(vs, vsClassInstanceCount ? vsClassInstances : nullptr, vsClassInstanceCount);
 
 			ctx->RSSetState(rs);
 			ctx->RSSetViewports(rsNumViewports, rsViewports);
 
-			ctx->PSSetShader(ps, nullptr, 0);
+			ctx->PSSetShader(ps, psClassInstanceCount ? psClassInstances : nullptr, psClassInstanceCount);
 			ctx->PSSetShaderResources(0, kPSSRVs, psSRVs);
 			ctx->PSSetSamplers(0, 1, &psSampler0);
 			ctx->PSSetConstantBuffers(0, kPSCBs, psCBs);
@@ -266,7 +277,7 @@ namespace Effects11Util
 			ctx->OMSetBlendState(omBlendState, omBlendFactor, omSampleMask);
 			ctx->OMSetDepthStencilState(omDepthStencilState, omStencilRef);
 
-			ctx->CSSetShader(cs, nullptr, 0);
+			ctx->CSSetShader(cs, csClassInstanceCount ? csClassInstances : nullptr, csClassInstanceCount);
 			ctx->CSSetShaderResources(0, kCSSRVs, csSRVs);
 			ctx->CSSetUnorderedAccessViews(0, 1, &csUAV0, nullptr);
 			ctx->CSSetConstantBuffers(0, kCSCBs, csCBs);
@@ -277,8 +288,12 @@ namespace Effects11Util
 			SafeRelease(iaInputLayout);
 			SafeRelease(iaVB0);
 			SafeRelease(vs);
+			SafeReleaseArray(vsClassInstances);
+			vsClassInstanceCount = 0;
 			SafeRelease(rs);
 			SafeRelease(ps);
+			SafeReleaseArray(psClassInstances);
+			psClassInstanceCount = 0;
 			SafeReleaseArray(psSRVs);
 			SafeRelease(psSampler0);
 			SafeReleaseArray(psCBs);
@@ -287,6 +302,8 @@ namespace Effects11Util
 			SafeRelease(omBlendState);
 			SafeRelease(omDepthStencilState);
 			SafeRelease(cs);
+			SafeReleaseArray(csClassInstances);
+			csClassInstanceCount = 0;
 			SafeReleaseArray(csSRVs);
 			SafeRelease(csUAV0);
 			SafeReleaseArray(csCBs);

@@ -13,7 +13,7 @@
 - **消费者准备**：当前点光采样、方向/环境受光输入、排序和相机数据仍在各自有效时点准备。提前更新不等于把所有 GPU 工作搬到早期。
 - **晚期绘制**：沿用 Deferred 结束处的 viewport 捕获及现有后处理入口，准备相机、受光、排序与绘制；不得再次推进物理/发射状态。
 
-现有入口的依据是 Deferred::EarlyPrepasses：SharedData 更新、局部阴影冻结、方向矩阵复制之后调用所有 feature 的 EarlyPrepass，且早于不透明场景绘制。此入口只用于本轮核心更新，不改上游特性排序，不声明它能满足所有未来光照算法的时点要求。
+通常由 Deferred::EarlyPrepasses 调用核心更新：先更新 SharedData、冻结局部阴影、复制方向矩阵，再进入各 feature 的 EarlyPrepass，早于不透明场景绘制。自 1-25-0 起，开启原生太阳深度投射的 Opaque Mesh 需要在原生 `Main_RenderShadowMaps` 前走**同一个** Early 核心更新入口。透射、体积物理页等仍只在原来的 `EarlyPrepass` 边界准备一次；没有合格原生投射源时，不提前推进模拟。不改变其他 feature 的排序。
 
 ## 3. 每帧一次与发布契约
 

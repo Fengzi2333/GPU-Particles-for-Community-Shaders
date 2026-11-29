@@ -3,7 +3,8 @@ $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = (Resolve-Path (Join-Path $dir '..\..')).Path
 $cs = Join-Path $root 'CommunityShaders'
-$build = Join-Path $cs 'build\ALL\lighting-architecture\task3-tests'
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (Join-Path $cs 'build\ALL\lighting-architecture\task3-tests')
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $source = [IO.File]::ReadAllText((Join-Path $cs 'src\Features\ParticleLightingSources.cpp'))
 $start = $source.IndexOf('namespace ParticleLighting', [StringComparison]::Ordinal)

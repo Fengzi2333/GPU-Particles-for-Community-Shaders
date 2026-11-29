@@ -1,0 +1,53 @@
+静态 NIF Mesh 粒子测试：单个青色雕像
+
+内容
+从用户提供的 Temp/magestatue.nif 仅提取静态雕像，保留 SE/AE 的
+20.2.0.7 / user=12 / stream=100 格式和 BSTriShape。
+去掉原生火/霜/电粒子、动画控制器、行为图、碰撞与外部贴图依赖。
+保留 32,670 顶点和 62,544 三角形；位置、UV、法线、三角索引不变，
+仅修正三个不满足解码正交约束的切线帧。原文件未修改。
+本包只含测试内容，不含 DLL、Shader、ESP、脚本或 DDS。
+
+手动加载
+1. 需要已经支持 Mesh 的本项目 GPUParticles 1-20-0 候选及匹配数据。
+   本包不更新程序，也不修复此前的物理路径拒绝。
+2. ZIP 根目录直接是 meshes/ 和 SKSE/，没有额外 Data 套层。
+   请自行通过 MO2 加载，保持 NIF 为 loose 文件；本工具不部署文件。
+3. INI 仍叫 000_mesh_smoke_test.ini，用于覆盖旧 OBJ 测试定义。
+   请确认新包的这个 INI 实际胜出；不要另存一个以 .ini 结尾的测试副本。
+   旧 OBJ/MTL 即使保留，本配置也不引用它们。
+
+最小目视测试
+1. 在空旷地点切第三人称，打开 CS → GPU Particles。
+2. 记录原设置，开启 Enabled、Follow Player、Depth Sort，输入
+   Offset X=0、Y=0、Z=100。Offset 是世界轴，不是相机前方。
+   这些全局设置也影响其他未附着发射源，测试结束应还原。
+3. 关闭 Override Emission Source；如测试源继承旧节点附件，先 Detach。
+4. 点击 Reload Emitters，确认列表名称变为 Mesh_NIF_Statue_Test，配额为1。
+   关闭面板回到游戏，等待数秒。
+5. 期望：玩家初始发射位置上方出现一个青色、不受光照的静止雕像。
+   它不会旋转、上浮或持续生成；寿命一小时，不带原模型的原生特效。
+   粒子位置固定在世界中，玩家移动后不会跟随；要重新放置就 Reload。
+   不要把配额增至旧用例的32，以免超过每组几何预算。
+
+日志判读（由用户检查并反馈）
+配置读入应出现：
+[GPU Particles] Emitter 'Mesh_NIF_Statue_Test' (1 particles) loaded from '000_mesh_smoke_test.ini'
+该行只证明 INI 已读入。实际几何资源还应出现前缀：
+[GPU Particles] Mesh resource <generation> matched main <generation>:
+若只有此测试 Mesh，合计应为 emitters=1、vertices=32670、triangles=62544；
+存在其他 Mesh 时这是合计数，不要求相同。
+若仍出现 Asset reparse target escapes authorized content root，说明仍被同一
+物理路径门禁挡住，尚未到 NIF 引擎加载；请反馈相关行，不据此判定 NIF 损坏。
+也请反馈 asset rejected、admission rejected、Mesh draw unavailable 或
+Failed to compile shader。不要仅靠 spawned=0 判失败，本例只首发一次。
+
+校验边界
+已做四块静态引用结构检查及生产 NIF 几何解码/归一化/校验（127项），
+打包时逐文件核对 ZIP 字节；未做通用 NIF roundtrip、真实引擎
+BSModelDB::Demand、游戏 VB/IB 寿命、画面、VR 或 GPU 性能验收。
+NIF 和 OBJ 仍共用原物理路径校验，本包不保证解决 alive=0。
+
+还原
+由用户停用本独立测试包，使旧 INI 恢复胜出，并还原之前记录的面板设置。
+不要删除其他发射器或整个 meshes 目录。

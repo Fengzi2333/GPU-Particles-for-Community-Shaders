@@ -21,13 +21,27 @@
 # The exit code of this script is the number of FAILED probes (zero when all of
 # them passed).
 
-param()
+param(
+	[switch]$Isolated,
+	[string]$OutputDirectory = '',
+	[string[]]$Probe = @(),
+	[switch]$ListOnly
+)
 
-$ErrorActionPreference = 'Continue'
-
+$ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$workspace = [IO.Path]::GetFullPath((Join-Path $dir '..\..'))
+. "$dir\legacy_regression_paths.ps1"
+if ($OutputDirectory -and !$Isolated) { throw 'OutputDirectory requires -Isolated' }
+if ($env:GPUPARTICLES_LEGACY_OUTPUT_ROOT) { throw 'Invoke aggregate with a clean GPUPARTICLES_LEGACY_OUTPUT_ROOT environment' }
 $logs = Join-Path $dir 'logs'
-if (-not (Test-Path $logs)) { New-Item -ItemType Directory -Path $logs | Out-Null }
+if ($Isolated) {
+	if (!$OutputDirectory) { throw '-Isolated requires a fresh -OutputDirectory' }
+	$allowed = Join-Path $workspace 'CommunityShaders\build\ALL\mesh-20261114\legacy-regression01'
+	$OutputDirectory = Assert-LegacyRegressionDirectory $OutputDirectory $allowed
+	if (Test-Path -LiteralPath $OutputDirectory) { throw 'Refusing to overwrite an existing evidence run' }
+	$logs = Join-Path $OutputDirectory 'logs'
+}
 
 # The runner script and the name its log gets.
 $runners = @(
@@ -38,8 +52,11 @@ $runners = @(
 	@{ Script = 'transmittance_surface_probe_negative.ps1'; Name = 'transmittance-surface-negatives' },
 	@{ Script = 'run_transmittance_inputs_probe.ps1'; Name = 'transmittance-inputs' },
 	@{ Script = 'run_transmittance_production_probe.ps1'; Name = 'transmittance-production' },
+	@{ Script = 'run_transmittance_universal_probe.ps1'; Name = 'transmittance-universal' },
+	@{ Script = 'run_mesh_sun_shadow_probe.ps1'; Name = 'mesh-sun-shadow-depth' },
 	@{ Script = 'run_particle_frame_lifecycle_probe.ps1'; Name = 'particle-frame-lifecycle' },
 	@{ Script = 'run_emitter_reload_probe.ps1'; Name = 'emitter-reload-lifecycle' },
+	@{ Script = 'run_emission_freelist_probe.ps1'; Name = 'emission-freelist-saturation' },
 	@{ Script = 'run_volume_diagnostics_probe.ps1'; Name = 'volume-visibility-diagnostics' },
 	@{ Script = 'run_volume_camera_probe.ps1'; Name = 'volume-camera-bridge' },
 	@{ Script = 'run_volume_integration_probe.ps1'; Name = 'volume-integration' },
@@ -69,6 +86,30 @@ $runners = @(
 	@{ Script = 'run_shadow_anchor_decision_probe.ps1'; Name = 'shadow-anchor-decision' }
 )
 
+foreach ($name in $Probe) { if ($name -notin $runners.Name) { throw "Unknown probe: $name" } }
+if ($Probe.Count) { $runners = @($runners | Where-Object { $_.Name -in $Probe }) }
+if ($ListOnly) { $runners | ForEach-Object { Write-Output $_.Name }; exit 0 }
+if ($Isolated) {
+	# Claim the fresh run without -Force; a concurrent claim must fail, not merge.
+	New-Item -ItemType Directory -Path $OutputDirectory | Out-Null
+}
+New-Item -ItemType Directory -Path $logs -Force | Out-Null
+function SourceIdentity {
+	@('GPUParticles.cpp','GPUParticles.h') | ForEach-Object {
+		Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $workspace "CommunityShaders\src\Features\$_") | Select-Object Path,Hash
+	}
+}
+if ($Isolated) {
+	# Hash actual dirty worktree inputs, never substitute HEAD for the accepted baseline.
+	$inputRoots = @('CommunityShaders\src','CommunityShaders\features','CommunityShaders\package','tools\gpuparticles-regression','tools\gpuparticles-volume')
+	$manifest = foreach ($inputRoot in $inputRoots) {
+		Get-ChildItem -LiteralPath (Join-Path $workspace $inputRoot) -Recurse -File | Where-Object {
+			$_.Extension -in @('.cpp','.h','.hlsl','.hlsli','.ps1','.py','.ini') -and $_.FullName -notmatch '\\(build|logs|__pycache__)\\'
+		} | ForEach-Object { Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName | Select-Object Path,Hash }
+	}
+	$manifest | ConvertTo-Json -Depth 4 | Out-File (Join-Path $OutputDirectory 'source-sha256.json') -Encoding utf8
+	@('lighting: production fault injection skipped; positive suite retained','l3a-lighting: production fault injection skipped; positive suite retained','All build-copy negative controls remain enabled','Cross/Ribbon specialist suites are not included in the historical 37 aggregate entries') | Out-File (Join-Path $OutputDirectory 'scope.txt') -Encoding utf8
+}
 $results = @()
 foreach ($runner in $runners) {
 	$path = Join-Path $dir $runner.Script
@@ -85,8 +126,24 @@ foreach ($runner in $runners) {
 
 	$arguments = @()
 	if ($runner.ContainsKey('Arguments')) { $arguments = @($runner.Arguments) }
-	$output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $path @arguments 2>&1
-	$exit = $LASTEXITCODE
+	$before = @(SourceIdentity)
+	$started = Get-Date -Format o
+	if ($Isolated) {
+		$probeOutput = Join-Path $OutputDirectory $runner.Name
+		if (Test-Path -LiteralPath $probeOutput) { throw "Probe evidence already exists: $probeOutput" }
+		New-Item -ItemType Directory -Path $probeOutput | Out-Null
+		if ($runner.Script -in @('run_lighting_probe.ps1','run_l3a_lighting_probe.ps1')) { $arguments += '-SkipFaultInjection' }
+	}
+	# The shared launcher owns/restores all temp variables for the whole process tree.
+	$childDirectory = if ($Isolated) { $probeOutput } else { '' }
+	$childTemporary = if ($Isolated) { Join-Path $OutputDirectory 'work-temp' } else { '' }
+	$processResult = Invoke-LegacyRegressionChildProcess $path $arguments $childDirectory $childTemporary
+	$output = $processResult.Output
+	$exit = $processResult.Exit
+	$after = @(SourceIdentity)
+	if ($Isolated) {
+		[PSCustomObject]@{ Name=$runner.Name; Started=$started; Exit=$exit; Before=$before; After=$after; SourceChanged=(($before.Hash -join ',') -ne ($after.Hash -join ',')); Arguments=$arguments } | ConvertTo-Json -Depth 6 | Out-File (Join-Path $probeOutput 'execution.json') -Encoding utf8
+	}
 
 	# The log is written in one go, so it holds the whole run and not a part of
 	# it, and it is written even when the runner failed.

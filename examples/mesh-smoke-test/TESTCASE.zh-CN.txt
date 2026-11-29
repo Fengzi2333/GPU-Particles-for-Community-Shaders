@@ -1,0 +1,83 @@
+Mesh 粒子目视测试：双色旋转晶体
+
+用途
+默认先测 OBJ 几何、两个材质槽、三轴旋转、生命周期和场景深度遮挡。
+PBR 预设再测青色金属主体与橙色 Unlit 尖端的同网格受光对照。
+这是小负载冒烟用例，不是全功能、NIF、透明自交或 GPU 性能验收。
+
+前置与手动放置
+1. 需要已安装支持 Mesh 的本项目 GPUParticles 1-20-0 候选及匹配的
+   Community Shaders 1.9.0 基础数据；原版 CS 1.9.0 本身不带此功能。
+2. 生成的 ZIP 根目录直接是 meshes/ 与 SKSE/，没有多余 Data 套层。
+   请自行把它作为独立测试内容包加载；本工具不会安装到 MO2 或游戏目录。
+   它不含 DLL、Shader、DDS、ESP 或 Papyrus，不覆盖 default.ini。
+3. 若手动使用本源码目录，则把 Data/ 下的 meshes/ 和 SKSE/ 对应放置，
+   不能只复制 INI；OBJ 引用以实际 Data 根为准，不相对 INI 文件夹。
+4. 保持 OBJ 和 MTL 为 loose 文件，不打进 BSA。
+
+先看到效果
+1. 使用第三人称，在较空旷、方便观察的地点打开 CS → GPU Particles。
+2. 开启 Enabled、Follow Player、Depth Sort；Follow offset 设为 X=0、Y=0、Z=100。
+   这三个 offset 是世界轴，不是“相机前方”。Follow Player 与 offset 影响所有
+   未附着发射源；先记录原值，测试结束还原，不需要保存或覆盖全局 JSON。
+3. 本测试若继承了旧节点附件，先仅对 Mesh_Smoke_Test 执行 Detach；关闭
+   Override Emission Source。节点附着和 source override 优先于 Follow Player。
+4. 点击 Reload Emitters；在列表中找到 Mesh_Smoke_Test（000_mesh_smoke_test.ini）。
+   打开面板/暂停时模拟可能冻结，关闭面板回到游戏后等待约 6 秒再观察。
+5. 期望：玩家附近不断生成青色主体、橙色尖端的非对称三维晶体，缓慢上浮并绕
+   三轴翻转；不是始终朝向相机的平面。约 12 个同时存活，配额上限 32。
+   生命约 6 秒，最后约 2 秒淡出，连续观察 2 分钟仍持续生成，不应发满后永久停住。
+   每个晶体 8 个三角形；此发射器配额几何上界 256 面，不代表整个场景或实际帧成本。
+
+逐项判读
+A. 几何/材质：绕晶体移动视角，轮廓与朝向应有透视变化；橙色尖端和青色主体
+   始终是同一个晶体上的两部分，不丢半边、不退回精灵。
+B. 世界位置：只转相机，已有晶体不应跟着镜头平移；角色移动时，新生源跟随，
+   旧粒子继续自己的世界轨迹，不会把整团已有晶体一起拖走。
+C. 深度：把墙、柱子或岩石挡在相机和晶体之间，遮住的像素应被场景挡住。
+   这是 DepthTest=On、Softness=0 的硬边对照，不是软粒子测试；粒子不写场景深度。
+D. 暂停：打开会暂停模拟的菜单后旋转应停止；恢复后继续，不补跳一大段角度。
+E. Reload：再次 Reload Emitters 后短暂清空并重新生成是预期；不应读出错材质、
+   闪退或永久不再发射。已有其他内容会照其原重载语义一起重置。
+F. 透明：本例走 Premultiplied，必须开启 Depth Sort。整个晶体按实例中心近似
+   排序，不保证闭合透明壳内部逐面的前后关系；淡出时的内部重叠不单独判为排序故障。
+
+切到 PBR 对照（只保留一个活跃 INI）
+1. 先备份 000_mesh_smoke_test.ini 到发射器目录之外，或备份为 .ini.unlit-backup。
+   不要保留另一个以 .ini 结尾的副本，否则会多加载一个同名发射器。
+2. 将 000_mesh_smoke_test.ini.pbr-example 的内容覆盖到 000_mesh_smoke_test.ini，
+   点击 Reload Emitters。也可只把原 INI 的 [MeshMaterial] Shading 改为 PBR；
+   [MeshMaterial:orange_tip] Shading=Unlit 保持不动。
+3. 青色主体是金属度 .85、粗糙度 .22 的 PBR；橙色尖端仍是无光照对照。
+   在晴天/阴影/已有点光附近观察，再改变视角：主体的受光/高光应响应场景与方向，
+   尖端不随这些光源变亮。Unlit 仍受雾、覆盖和深度影响，不要求屏幕色值恒定。
+4. 不要靠改 Appearance.Lit 选择 Mesh PBR，它不是 Mesh 的材质模式开关。
+   资源缺失时只会缺对应光照项；没有可用反射环境的地点，金属可能很暗。
+   不以单个场景“没反光”判为所有 PBR 失效，先回 Unlit 确认几何仍在。
+
+看不到时（由用户在自己的环境检查）
+- 先确认已使用本项目 Mesh 候选，不是只更新普通 CS；ZIP 只有测试内容。
+- 确认 Depth Sort 开启，测试行拿到非零 quota；其它发射源可能耗尽共享池。
+  文件名前缀 000 只是尽早申请 32 槽，不会突破全局容量。
+- 检查 loose OBJ/MTL 与 INI 是否都实际可见、相对路径是否保持不变。
+- 确认第三人称、位置/offset、附件/override；离墙远一些。
+- 用户自行检查日志。配置成功应出现：
+  [GPU Particles] Emitter 'Mesh_Smoke_Test' (32 particles) loaded from '000_mesh_smoke_test.ini'
+  这只证明 INI 读入；实际资源还应有前缀：
+  [GPU Particles] Mesh resource <generation> matched main <generation>:
+  若只有此测试 Mesh，emitters=1、vertices=24、triangles=8；同时存在其它 Mesh 时
+  这是合计数，不要求相同。resident/peak 不写死，随同组和资源而变。
+- 不应出现针对该文件的 asset rejected、triangle/sort admission rejected、
+  material admission rejected，或 Mesh draw unavailable / Failed to compile shader。
+  遇到问题请回报测试版本、截图和相关日志片段，不必提供整个游戏环境。
+
+卸载/还原
+由用户停用独立测试内容包；如手工放置，仅移除本包的 000_mesh_smoke_test.ini、
+其 .pbr-example 与 meshes/gpuparticles/tests/mesh_smoke_crystal.obj/.mtl，
+不要删除其它发射器或整个 meshes 目录。还原之前记录的全局面板设置。
+
+离线校验范围
+打包前用项目实际 Mesh 配置/材质解析器和 OBJ Loader 验证这两套 INI、全部8面、
+两材质槽、法线/切线与绕序，以及无需外部贴图的依赖闭包；ZIP 逐文件核对字节。
+这不等于已在游戏、NIF Demand、VR 或独显上运行通过。
+源用例：examples/mesh-smoke-test/。

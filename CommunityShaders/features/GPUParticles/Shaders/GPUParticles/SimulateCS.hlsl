@@ -1,4 +1,15 @@
 #include "GPUParticles/GPUParticles.hlsli"
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+#define GPUPARTICLES_CROSS_UPDATE
+#include "GPUParticles/CrossBillboard.hlsli"
+#endif
+
+#ifdef GPUPARTICLES_MESH
+#if defined(GPUPARTICLES_CROSS_BILLBOARD)
+#error Mesh simulation uses its own optional sidecar variant
+#endif
+#include "GPUParticles/MeshUpdate.hlsli"
+#endif
 
 RWStructuredBuffer<ParticleData> particles : register(u0);
 // The freelist EmitCS.hlsl pops from; this pass only pushes onto it, see
@@ -43,6 +54,13 @@ cbuffer PerFrameCB : register(b1)
 // what makes SpawnRate the real spawn rate instead of "respawn on death".
 [numthreads(64, 1, 1)] void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
+#ifdef GPUPARTICLES_MESH
+	uint meshMainCount, meshMainStride, meshFreeCount, meshFreeStride, meshCounterCount, meshCounterStride;
+	particles.GetDimensions(meshMainCount, meshMainStride);
+	deadList.GetDimensions(meshFreeCount, meshFreeStride);
+	deadCounts.GetDimensions(meshCounterCount, meshCounterStride);
+	if (!GPUParticles_MeshCanUpdate(emitter, GPUParticles_FrameIndex, meshMainCount, meshFreeCount, meshCounterCount)) return;
+#endif
 	uint localSlot = dispatchThreadID.x;
 	if (localSlot >= emitter.maxParticles)
 		return;
@@ -61,6 +79,14 @@ cbuffer PerFrameCB : register(b1)
 		// Retire the slot before publishing it: EmitCS.hlsl runs first next frame and
 		// only takes a slot back out of the freelist while it is marked dead.
 		particle.maxLife = 0.0;
+#ifdef GPUPARTICLES_MESH
+		uint meshDeadAuxiliary;
+		if (GPUParticles_MeshUpdateIndex(slotIndex, meshDeadAuxiliary)) GPUParticles_MeshStates[meshDeadAuxiliary] = (MeshState)0;
+#endif
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+		uint deadAuxiliary;
+		if (GPUParticles_CrossIndex(slotIndex, deadAuxiliary)) GPUParticles_CrossStates[deadAuxiliary] = (GPUParticles_CrossState)0;
+#endif
 		particles[slotIndex] = particle;
 
 		// Push. The value returned is the entry position, taken from the same counter
@@ -78,6 +104,36 @@ cbuffer PerFrameCB : register(b1)
 	particle.velocity += emitter.gravity * deltaTime;
 	particle.position += particle.velocity * deltaTime;
 	particle.life += deltaTime;
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+	uint auxiliaryIndex;
+	if (GPUParticles_CrossIndex(slotIndex, auxiliaryIndex)) {
+		GPUParticles_CrossState state = GPUParticles_CrossStates[auxiliaryIndex];
+		if (state.valid != 0u) {
+			if (GPUParticles_CrossEmitter.modeParams.y == 0u) {
+				state.baseOrientation = GPUParticles_CrossEmitter.modeParams.x == 2u
+					? GPUParticles_CrossVelocityOrientation(particle.velocity, state.baseOrientation, GPUParticles_CrossEmitter.baseOrientation, GPUParticles_CrossEmitter.velocityParams.x, true)
+					: GPUParticles_CrossEmitter.baseOrientation;
+			}
+			state.angleRadians += state.angularVelocityRadians * deltaTime;
+			state.valid = all(isfinite(state.baseOrientation)) && isfinite(state.angleRadians);
+			if (state.valid != 0u) {
+				state.angleRadians = GPUParticles_CrossPhase(state.angleRadians);
+				state.valid = isfinite(state.angleRadians) && abs(state.angleRadians) <= 3.141593;
+			}
+			if (state.valid == 0u) state = (GPUParticles_CrossState)0;
+		}
+		GPUParticles_CrossStates[auxiliaryIndex] = state;
+	}
+#endif
 
+#ifdef GPUPARTICLES_MESH
+	uint meshAuxiliaryIndex;
+	if (GPUParticles_MeshUpdateIndex(slotIndex, meshAuxiliaryIndex)) {
+		MeshState meshState = GPUParticles_MeshStates[meshAuxiliaryIndex];
+		MeshSimulateState(meshState, GPUParticles_MeshEmitter, particle.velocity, deltaTime,
+			particle.life < particle.maxLife, GPUParticles_MeshExpectedPublication);
+		GPUParticles_MeshStates[meshAuxiliaryIndex] = meshState;
+	}
+#endif
 	particles[slotIndex] = particle;
 }

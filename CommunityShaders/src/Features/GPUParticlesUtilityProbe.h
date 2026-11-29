@@ -111,8 +111,12 @@ namespace GPUParticlesUtilityProbe
 
 	/** @brief Records only reflected Utility directional shadow PS contracts as shader private data. */
 	void RegisterPixelShader(ID3D11PixelShader* shader, const void* bytecode, size_t size);
+	/** @brief Queries whether a bound PS matches the directional Utility shadowmask contract and returns its t3/t4 slot. */
+	bool QueryDirectionalShadowmaskContract(ID3D11PixelShader* shader, uint32_t& shadowSrvSlot) noexcept;
 	/** @brief Measures the actual bound Utility draw inputs, at most once a second. */
 	void BeforeDraw(ID3D11DeviceContext* context);
+	/** @brief Captures the Utility shadowmask output immediately after a matching draw when requested. */
+	void AfterDraw(ID3D11DeviceContext* context) noexcept;
 	/** @brief Displays the latest completed nonblocking measurement. */
 	void DrawReadout();
 }

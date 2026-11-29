@@ -34,10 +34,11 @@ foreach($case in $cases){foreach($world in @('', 'TERRAIN_SHADOWS CLOUD_SHADOWS 
 }}
 # The optimized grass vertex bridge is a distinct stage: validate all three routes.
 foreach($d in @('GRASS_OPTIMIZATIONS','GRASS_OPTIMIZATIONS GRASS_LIGHTING','GRASS_OPTIMIZATIONS GRASS_LIGHTING TRUE_PBR')){CompileRoot "$SourceRoot\package\Shaders\RunGrass.hlsl" ($d -split ' ') 'vs_5_0'}
-foreach($premult in 0,1){foreach($probe in 0,1){foreach($sky in 0,1){foreach($ibl in 0,1){foreach($shadows in 0,1,2){
- $d=@();if($premult){$d+='GPUPARTICLES_PREMULTIPLIED=1'};if($probe){$d+='GPUPARTICLES_CLIP_PROBE=1'};if($sky){$d+='SKYLIGHTING'};if($ibl){$d+='IBL'};if($shadows -ge 1){$d+='VOLUMETRIC_SHADOWS'};if($shadows -eq 2){$d+=@('TERRAIN_SHADOWS','CLOUD_SHADOWS')}
+# Alpha aliases share RenderPS. Keep the UAV diagnostic and all lighting combinations.
+foreach($probe in 0,1){foreach($sky in 0,1){foreach($ibl in 0,1){foreach($shadows in 0,1,2){
+ $d=@();if($probe){$d+='GPUPARTICLES_CLIP_PROBE=1'};if($sky){$d+='SKYLIGHTING'};if($ibl){$d+='IBL'};if($shadows -ge 1){$d+='VOLUMETRIC_SHADOWS'};if($shadows -eq 2){$d+=@('TERRAIN_SHADOWS','CLOUD_SHADOWS')}
  CompileRoot "$SourceRoot\features\GPUParticles\Shaders\GPUParticles\RenderPS.hlsl" $d
-}}}}}
+}}}}
 foreach($sky in 0,1){foreach($ibl in 0,1){foreach($vsm in 0,1){foreach($ssgi in 0,1){
  $d=@();if($sky){$d+='SKYLIGHTING'};if($ibl){$d+='IBL'};if($vsm){$d+='VOLUMETRIC_SHADOWS'};if($ssgi){$d+='SSGI'}
  CompileRoot "$SourceRoot\features\GPUParticles\Shaders\GPUParticles\VolumePS.hlsl" $d

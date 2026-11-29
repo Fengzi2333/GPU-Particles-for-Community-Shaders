@@ -12,8 +12,10 @@ namespace GPUParticlesVolume
 		template <class T>
 		using Ptr = Microsoft::WRL::ComPtr<T>;
 		ID3D11DeviceContext* context;
-		std::array<Ptr<ID3D11ShaderResourceView>, 7> resources;
+		std::array<Ptr<ID3D11ShaderResourceView>, 8> resources;
+		std::array<Ptr<ID3D11ShaderResourceView>, 4> vertexResources;
 		Ptr<ID3D11Buffer> constant;
+		Ptr<ID3D11Buffer> vertexConstant;
 		Ptr<ID3D11SamplerState> sampler;
 		Ptr<ID3D11VertexShader> vertex;
 		Ptr<ID3D11PixelShader> pixel;
@@ -43,8 +45,10 @@ namespace GPUParticlesVolume
 	public:
 		explicit Bindings(ID3D11DeviceContext* c) : context(c)
 		{
-			for (UINT i = 0; i < 7; ++i) c->PSGetShaderResources(i >= 5 ? i + 11 : i, 1, resources[i].GetAddressOf());
+			for (UINT i = 0; i < 8; ++i) c->PSGetShaderResources(i >= 6 ? i + 10 : i, 1, resources[i].GetAddressOf());
+			for (UINT i = 0; i < 4; ++i) c->VSGetShaderResources(i, 1, vertexResources[i].GetAddressOf());
 			c->PSGetConstantBuffers(2, 1, constant.GetAddressOf());
+			c->VSGetConstantBuffers(0, 1, vertexConstant.GetAddressOf());
 			c->PSGetSamplers(1, 1, sampler.GetAddressOf());
 			ID3D11ClassInstance* instances[256]{};
 			c->VSGetShader(vertex.GetAddressOf(), instances, &vertexCount);
@@ -76,12 +80,18 @@ namespace GPUParticlesVolume
 			ID3D11RenderTargetView* rt[8]{};
 			for (UINT i = 0; i < 8; ++i) rt[i] = targets[i].Get();
 			context->OMSetRenderTargets(8, rt, depthView.Get());
-			for (UINT i = 0; i < 7; ++i) {
+			for (UINT i = 0; i < 8; ++i) {
 				auto* resource = resources[i].Get();
-				context->PSSetShaderResources(i >= 5 ? i + 11 : i, 1, &resource);
+				context->PSSetShaderResources(i >= 6 ? i + 10 : i, 1, &resource);
+			}
+			for (UINT i = 0; i < 4; ++i) {
+				auto* resource = vertexResources[i].Get();
+				context->VSSetShaderResources(i, 1, &resource);
 			}
 			auto* cb = constant.Get();
 			context->PSSetConstantBuffers(2, 1, &cb);
+			auto* vcb = vertexConstant.Get();
+			context->VSSetConstantBuffers(0, 1, &vcb);
 			auto* sm = sampler.Get();
 			context->PSSetSamplers(1, 1, &sm);
 			auto vi = Raw(vertexInstances), pi = Raw(pixelInstances), gi = Raw(geometryInstances), hi = Raw(hullInstances), di = Raw(domainInstances);
@@ -95,6 +105,75 @@ namespace GPUParticlesVolume
 			context->RSSetState(raster.Get());
 			context->OMSetBlendState(blend.Get(), blendFactor, mask);
 			context->OMSetDepthStencilState(depth.Get(), stencil);
+		}
+	};
+
+	/// Saves and restores Compute Shader state touched by the Froxel volume passes.
+	class FroxelCSBindings
+	{
+		template <class T>
+		using Ptr = Microsoft::WRL::ComPtr<T>;
+		ID3D11DeviceContext* context;
+		Ptr<ID3D11ComputeShader> compute;
+		std::array<Ptr<ID3D11ClassInstance>, 256> computeInstances;
+		UINT computeCount = 256;
+		std::array<Ptr<ID3D11UnorderedAccessView>, 6> uavs;
+		std::array<Ptr<ID3D11ShaderResourceView>, 128> srvs;
+		std::array<Ptr<ID3D11Buffer>, 14> cbs;
+		std::array<Ptr<ID3D11SamplerState>, 16> samplers;
+
+	public:
+		explicit FroxelCSBindings(ID3D11DeviceContext* c) : context(c)
+		{
+			ID3D11ClassInstance* instances[256]{};
+			c->CSGetShader(compute.GetAddressOf(), instances, &computeCount);
+			for (UINT i = 0; i < computeCount; ++i) computeInstances[i].Attach(instances[i]);
+			c->CSGetUnorderedAccessViews(0, 6, uavs[0].GetAddressOf());
+			c->CSGetShaderResources(0, 128, srvs[0].GetAddressOf());
+			c->CSGetConstantBuffers(0, 14, cbs[0].GetAddressOf());
+			c->CSGetSamplers(0, 16, samplers[0].GetAddressOf());
+		}
+		FroxelCSBindings(const FroxelCSBindings&) = delete;
+		FroxelCSBindings& operator=(const FroxelCSBindings&) = delete;
+		~FroxelCSBindings()
+		{
+			ID3D11UnorderedAccessView* nullUavs[6]{};
+			context->CSSetUnorderedAccessViews(0, 6, nullUavs, nullptr);
+			std::array<ID3D11ShaderResourceView*, 128> rawSrvs{};
+			for (size_t i = 0; i < 128; ++i) rawSrvs[i] = srvs[i].Get();
+			context->CSSetShaderResources(0, 128, rawSrvs.data());
+			std::array<ID3D11Buffer*, 14> rawCbs{};
+			for (size_t i = 0; i < 14; ++i) rawCbs[i] = cbs[i].Get();
+			context->CSSetConstantBuffers(0, 14, rawCbs.data());
+			std::array<ID3D11SamplerState*, 16> rawSamplers{};
+			for (size_t i = 0; i < 16; ++i) rawSamplers[i] = samplers[i].Get();
+			context->CSSetSamplers(0, 16, rawSamplers.data());
+			std::array<ID3D11UnorderedAccessView*, 6> rawUavs{ uavs[0].Get(), uavs[1].Get(), uavs[2].Get(), uavs[3].Get(), uavs[4].Get(), uavs[5].Get() };
+			context->CSSetUnorderedAccessViews(0, 6, rawUavs.data(), nullptr);
+			std::array<ID3D11ClassInstance*, 256> rawInst{};
+			for (UINT i = 0; i < computeCount; ++i) rawInst[i] = computeInstances[i].Get();
+			context->CSSetShader(compute.Get(), rawInst.data(), computeCount);
+		}
+
+		static void MirrorPixelGlobalsToCompute(ID3D11DeviceContext* c)
+		{
+			ID3D11Buffer* psCBs[14]{};
+			c->PSGetConstantBuffers(0, 14, psCBs);
+			c->CSSetConstantBuffers(0, 14, psCBs);
+			for (auto* b : psCBs)
+				if (b) b->Release();
+
+			ID3D11ShaderResourceView* psSRVs[118]{};
+			c->PSGetShaderResources(10, 118, psSRVs);
+			c->CSSetShaderResources(10, 118, psSRVs);
+			for (auto* s : psSRVs)
+				if (s) s->Release();
+
+			ID3D11SamplerState* psSamplers[16]{};
+			c->PSGetSamplers(0, 16, psSamplers);
+			c->CSSetSamplers(0, 16, psSamplers);
+			for (auto* s : psSamplers)
+				if (s) s->Release();
 		}
 	};
 }

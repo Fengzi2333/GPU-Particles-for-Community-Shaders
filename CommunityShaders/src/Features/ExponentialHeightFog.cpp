@@ -16,6 +16,8 @@
 #include "Utils/Game.h"
 #include "WeatherVariableRegistry.h"
 
+#include <cstring>
+
 #define I18N_KEY_PREFIX "feature.exp_height_fog."
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
@@ -209,10 +211,7 @@ void ExponentialHeightFog::ClearShaderCache()
 {
 	volumetricShadersFailed = false;
 	InvalidateIntegratedLightScattering();
-	solarHistoryKey = {};
-	hasLightScatteringHistory = false;
-	hasConservativeDepthHistory = false;
-	lastPrepassFrame = UINT32_MAX;
+	ResetVolumetricHistory();
 	if (materialSetupCS) {
 		materialSetupCS->Release();
 		materialSetupCS = nullptr;
@@ -267,11 +266,9 @@ void ExponentialHeightFog::EnsureVolumetricResources()
 	if (vBufferA && currentGridSize.x == gridSize.x && currentGridSize.y == gridSize.y && currentGridSize.z == gridSize.z)
 		return;
 
-	solarHistoryKey = {};
-	hasLightScatteringHistory = false;
-	hasConservativeDepthHistory = false;
-	lastPrepassFrame = UINT32_MAX;
+	ResetVolumetricHistory();
 	InvalidateIntegratedLightScattering();
+	++volumetricResourceGeneration;
 	currentGridSize = gridSize;
 
 	D3D11_TEXTURE3D_DESC texDesc{};
@@ -344,6 +341,7 @@ void ExponentialHeightFog::EnsureVolumetricResources()
 void ExponentialHeightFog::ReleaseVolumetricResources()
 {
 	InvalidateIntegratedLightScattering();
+	++volumetricResourceGeneration;
 	vBufferA.reset();
 	conservativeDepth.reset();
 	conservativeDepthHistory.reset();
@@ -351,16 +349,43 @@ void ExponentialHeightFog::ReleaseVolumetricResources()
 	lightScatteringHistory.reset();
 	integratedLightScattering.reset();
 	currentGridSize = {};
-	solarHistoryKey = {};
-	hasLightScatteringHistory = false;
-	hasConservativeDepthHistory = false;
-	lastPrepassFrame = UINT32_MAX;
+	ResetVolumetricHistory();
 	ID3D11ShaderResourceView* nullSRV = nullptr;
 	globals::d3d::context->PSSetShaderResources(19, 1, &nullSRV);
 }
 
+void ExponentialHeightFog::BindIntegratedLightScatteringForMainView(ID3D11DeviceContext* context, ID3D11Buffer* frameBuffer, const float3& eye) noexcept
+{
+	if (!context)
+		return;
+
+	auto* device = globals::d3d::device;
+	const auto& published = integratedLightScatteringView;
+	if (loaded && !volumetricShadersFailed && settings.enabled && settings.volumetricFogEnabled &&
+		settings.volumetricFogExtinctionScale > 0.0f && settings.fogDensity > 0.0f &&
+		settings.volumetricFogDistance > settings.volumetricFogStartDistance + 1.0f &&
+		context == globals::d3d::context && context == published.context &&
+		frameBuffer && frameBuffer == published.frameBuffer && device && device == published.device &&
+		SUCCEEDED(device->GetDeviceRemovedReason())) {
+		// The engine may upload a different camera into the same b12 object.
+		// The unjittered projection and origin must still match the producer.
+		const auto& camera = globals::game::frameBufferCached;
+		const auto& projection = camera.GetCameraViewProjUnjittered();
+		const auto& origin = camera.GetCameraPosAdjust();
+		if (std::memcmp(&projection, &published.unjitteredViewProjection, sizeof(projection)) == 0 &&
+			eye.x == origin.x && eye.y == origin.y && eye.z == origin.z &&
+			eye.x == published.eye.x && eye.y == published.eye.y && eye.z == published.eye.z) {
+			BindIntegratedLightScattering();
+			return;
+		}
+	}
+	ID3D11ShaderResourceView* nullSRV = nullptr;
+	context->PSSetShaderResources(19, 1, &nullSRV);
+}
+
 void ExponentialHeightFog::InvalidateIntegratedLightScattering()
 {
+	pendingSceneDepthHistory = {};
 	hasIntegratedLightScattering = false;
 	BindIntegratedLightScattering();
 }
@@ -420,8 +445,138 @@ ID3D11ComputeShader* ExponentialHeightFog::GetIntegrationCS()
 	return integrationCS;
 }
 
+void ExponentialHeightFog::ResetVolumetricHistory() noexcept
+{
+	pendingSceneDepthHistory = {};
+	solarHistoryKey = {};
+	hasLightScatteringHistory = false;
+	hasConservativeDepthHistory = false;
+	lastPrepassFrame = UINT32_MAX;
+}
+
+bool ExponentialHeightFog::HasCurrentPendingSceneDepthHistory() const noexcept
+{
+	return pendingSceneDepthHistory.valid && globals::state && globals::d3d::device && globals::d3d::context &&
+	       pendingSceneDepthHistory.frame == globals::state->frameCount &&
+	       pendingSceneDepthHistory.resourceGeneration == volumetricResourceGeneration &&
+	       pendingSceneDepthHistory.deviceIdentity == reinterpret_cast<uintptr_t>(globals::d3d::device) &&
+	       pendingSceneDepthHistory.contextIdentity == reinterpret_cast<uintptr_t>(globals::d3d::context) &&
+	       pendingSceneDepthHistory.temporalEnabled == Util::GetTemporal() &&
+	       settings.enabled && settings.volumetricFogEnabled && settings.volumetricFogExtinctionScale > 0.0f && settings.fogDensity > 0.0f &&
+	       !volumetricShadersFailed && hasIntegratedLightScattering && integratedLightScatteringFrame == pendingSceneDepthHistory.frame &&
+	       lightScattering && lightScatteringHistory && conservativeDepth && conservativeDepthHistory && integratedLightScattering &&
+	       SUCCEEDED(globals::d3d::device->GetDeviceRemovedReason());
+}
+
+ExponentialHeightFog::SolarHistoryKey ExponentialHeightFog::CaptureSolarHistoryKey() const
+{
+	auto& particles = globals::features::gpuParticles;
+	SolarHistoryKey key{};
+	key.requested = particles.settings.DirectionalTransmittance;
+	// CPU context getter, NOT GPU readback. The caller first authorizes the live binding.
+	winrt::com_ptr<ID3D11ShaderResourceView> authorizedView;
+	globals::d3d::context->CSGetShaderResources(126, 1, authorizedView.put());
+	key.authorized = authorizedView != nullptr;
+	if (key.authorized) {
+		const auto field = particles.QueryTransmittance(globals::state->frameCount);
+		key.particle = field.identity.particle;
+		key.assets = field.identity.assets;
+		key.output = field.outputGeneration;
+		key.textureColor = field.identity.textureColor;
+	}
+	return key;
+}
+
+void ExponentialHeightFog::CommitSceneDepthHistory() noexcept
+{
+	if (!HasCurrentPendingSceneDepthHistory()) {
+		ResetVolumetricHistory();
+		InvalidateIntegratedLightScattering();
+		return;
+	}
+
+	auto context = globals::d3d::context;
+	if (pendingSceneDepthHistory.temporalEnabled) {
+		context->CopyResource(lightScatteringHistory->resource.get(), lightScattering->resource.get());
+		hasLightScatteringHistory = true;
+		if (pendingSceneDepthHistory.depthPresent) {
+			context->CopyResource(conservativeDepthHistory->resource.get(), conservativeDepth->resource.get());
+			hasConservativeDepthHistory = true;
+		} else {
+			hasConservativeDepthHistory = false;
+		}
+	} else {
+		hasLightScatteringHistory = false;
+		hasConservativeDepthHistory = false;
+	}
+	solarHistoryKey = pendingSceneDepthHistory.solarKey;
+	lastPrepassFrame = pendingSceneDepthHistory.frame;
+	pendingSceneDepthHistory = {};
+}
+
+void ExponentialHeightFog::CommitPendingSceneDepthHistory() noexcept
+{
+	if (!pendingSceneDepthHistory.valid)
+		return;
+	if (!HasCurrentPendingSceneDepthHistory()) {
+		ResetVolumetricHistory();
+		InvalidateIntegratedLightScattering();
+		return;
+	}
+	try {
+		auto& particles = globals::features::gpuParticles;
+		GPUParticlesTransmittance::ConsumerBindings consumerGuard(globals::d3d::context, particles.transmittanceConsumer,
+			[](void*) { globals::features::gpuParticles.BindTransmittanceForScene(); });
+		particles.BindTransmittanceForScene();
+		if (!(CaptureSolarHistoryKey() == pendingSceneDepthHistory.solarKey)) {
+			ResetVolumetricHistory();
+			InvalidateIntegratedLightScattering();
+			return;
+		}
+		CommitSceneDepthHistory();
+	} catch (...) {
+		ResetVolumetricHistory();
+		InvalidateIntegratedLightScattering();
+	}
+}
+
+void ExponentialHeightFog::RefreshForFinalSceneDepth()
+{
+	if (!pendingSceneDepthHistory.valid)
+		return;
+	if (!HasCurrentPendingSceneDepthHistory()) {
+		ResetVolumetricHistory();
+		InvalidateIntegratedLightScattering();
+		return;
+	}
+	// Never reconsult the mesh deferral gate: final depth is already published.
+	ComputeVolumetricFog(true);
+}
+
 void ExponentialHeightFog::Prepass()
 {
+	ComputeVolumetricFog(!globals::state || !globals::features::gpuParticles.HasDeferredMeshOffDepth(globals::state->frameCount));
+}
+
+void ExponentialHeightFog::ComputeVolumetricFog(bool commitHistory)
+{
+	// A missed late phase must not relabel the previous frame's preview as history.
+	if (pendingSceneDepthHistory.valid && !HasCurrentPendingSceneDepthHistory())
+		ResetVolumetricHistory();
+	if (!globals::state || !globals::d3d::device || !globals::d3d::context) {
+		ResetVolumetricHistory();
+		InvalidateIntegratedLightScattering();
+		return;
+	}
+	const uint32_t frame = globals::state->frameCount;
+	auto* device = globals::d3d::device;
+	auto* initialContext = globals::d3d::context;
+	if (hasIntegratedLightScattering && integratedLightScatteringFrame == frame &&
+		lastPrepassFrame == frame && !volumetricShadersFailed &&
+		settings.enabled && settings.volumetricFogEnabled && settings.volumetricFogExtinctionScale > 0.0f && settings.fogDensity > 0.0f) {
+		BindIntegratedLightScattering();
+		return;
+	}
 	// Publication is valid only after this frame's integration dispatch succeeds.
 	InvalidateIntegratedLightScattering();
 	if (!settings.enabled || !settings.volumetricFogEnabled || settings.volumetricFogExtinctionScale <= 0.0f) {
@@ -430,13 +585,11 @@ void ExponentialHeightFog::Prepass()
 	}
 
 	EnsureVolumetricResources();
+	const uint64_t resourceGeneration = volumetricResourceGeneration;
 
 	if (settings.fogDensity <= 0.0f) {
 		InvalidateIntegratedLightScattering();
-		solarHistoryKey = {};
-		hasLightScatteringHistory = false;
-		hasConservativeDepthHistory = false;
-		lastPrepassFrame = UINT32_MAX;
+		ResetVolumetricHistory();
 		BindIntegratedLightScattering();
 		return;
 	}
@@ -452,10 +605,7 @@ void ExponentialHeightFog::Prepass()
 	// A failed shader must not publish a history frame or retain its eligibility.
 	if (!GetMaterialSetupCS() || !GetLightScatteringCS() || !GetIntegrationCS() || (depthSrv && !GetConservativeDepthCS())) {
 		InvalidateIntegratedLightScattering();
-		solarHistoryKey = {};
-		hasLightScatteringHistory = false;
-		hasConservativeDepthHistory = false;
-		lastPrepassFrame = UINT32_MAX;
+		ResetVolumetricHistory();
 		BindIntegratedLightScattering();
 		return;
 	}
@@ -511,7 +661,10 @@ void ExponentialHeightFog::Prepass()
 		0.0f
 	};
 
-	cb.clipToWorld = globals::game::frameBufferCached.GetCameraViewProjUnjittered().Invert();
+	const auto& fogCamera = globals::game::frameBufferCached;
+	const auto fogViewProjection = fogCamera.GetCameraViewProjUnjittered();
+	const auto fogEye = fogCamera.GetCameraPosAdjust();
+	cb.clipToWorld = fogViewProjection.Invert();
 
 	for (uint32_t i = 0; i < std::size(cb.frameJitterOffsets); i++) {
 		const uint32_t temporalFrame = (globals::state->frameCount - i) & 1023u;
@@ -580,31 +733,16 @@ void ExponentialHeightFog::Prepass()
 		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
 	}
 
+	SolarHistoryKey currentSolarKey{};
 	{
 		auto& particles = globals::features::gpuParticles;
 		GPUParticlesTransmittance::ConsumerBindings consumerGuard(context, particles.transmittanceConsumer,
 			[](void*) { globals::features::gpuParticles.BindTransmittanceForScene(); });
 		particles.BindTransmittanceForScene();
-		SolarHistoryKey currentSolarKey{};
-		currentSolarKey.requested = particles.settings.DirectionalTransmittance;
-		{
-			// CPU context getter, NOT GPU readback. Query alone is not authority:
-			// scene gates and consumer CreateBuffer/Map failures must be observed.
-			winrt::com_ptr<ID3D11ShaderResourceView> authorizedView;
-			context->CSGetShaderResources(126, 1, authorizedView.put());
-			currentSolarKey.authorized = authorizedView != nullptr;
-			if (currentSolarKey.authorized) {
-				const auto field = particles.QueryTransmittance(globals::state->frameCount);
-				currentSolarKey.particle = field.identity.particle;
-				currentSolarKey.assets = field.identity.assets;
-				currentSolarKey.output = field.outputGeneration;
-				currentSolarKey.textureColor = field.identity.textureColor;
-			}
-		}
+		currentSolarKey = CaptureSolarHistoryKey();
 		// Do NOT include per-frame material/light submission counters. Continuous
 		// authorized frames retain the user's original weight, including motion tails.
 		temporalHistoryValid = temporalHistoryValid && currentSolarKey == solarHistoryKey;
-		solarHistoryKey = currentSolarKey;
 		cb.historyParameters.x = temporalHistoryValid ? std::clamp(settings.volumetricHistoryWeight, 0.0f, 0.99f) : 0.0f;
 		if (!temporalHistoryValid)
 			cb.gridSizeAndFlags.w &= ~16u;
@@ -658,23 +796,23 @@ void ExponentialHeightFog::Prepass()
 	context->CSSetConstantBuffers(0, 1, nullCb);
 	context->CSSetShader(nullptr, nullptr, 0);
 
-	if (temporalReprojection) {
-		context->CopyResource(lightScatteringHistory->resource.get(), lightScattering->resource.get());
-		hasLightScatteringHistory = true;
-		if (depthSrv) {
-			context->CopyResource(conservativeDepthHistory->resource.get(), conservativeDepth->resource.get());
-			hasConservativeDepthHistory = true;
-		} else {
-			hasConservativeDepthHistory = false;
-		}
-	} else {
-		hasLightScatteringHistory = false;
-		hasConservativeDepthHistory = false;
+	// Record view identity only; the existing completion gate below still owns publication.
+	integratedLightScatteringView = { fogViewProjection, { fogEye.x, fogEye.y, fogEye.z }, frameBuffers[0], device, initialContext };
+	if (!globals::state || globals::state->frameCount != frame || globals::d3d::device != device ||
+		globals::d3d::context != initialContext || volumetricResourceGeneration != resourceGeneration) {
+		ResetVolumetricHistory();
+		InvalidateIntegratedLightScattering();
+		return;
 	}
-
-	lastPrepassFrame = globals::state->frameCount;
-	integratedLightScatteringFrame = globals::state->frameCount;
+	integratedLightScatteringFrame = frame;
 	hasIntegratedLightScattering = true;
+	pendingSceneDepthHistory = {
+		currentSolarKey, resourceGeneration,
+		reinterpret_cast<uintptr_t>(device), reinterpret_cast<uintptr_t>(context),
+		frame, temporalReprojection, depthSrv != nullptr, true
+	};
+	if (commitHistory)
+		CommitSceneDepthHistory();
 	BindIntegratedLightScattering();
 }
 

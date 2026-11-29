@@ -1,4 +1,5 @@
 #pragma once
+#include "SceneDepthPublication.h"
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -43,7 +44,9 @@ namespace Util
 	void SetResourceName(ID3D11DeviceChild* Resource, const char* Format, ...);
 
 	/**
-	 * @brief Compile an HLSL shader from file and create the appropriate D3D11 shader object.
+	 * @brief Compile an HLSL shader or reuse dependency-validated DXBC, then create its D3D11 shader object.
+	 * @details The existing disk-cache setting also controls custom-pass bytecode under Data/ShaderCache/CustomShaders.
+	 * Source, actual includes, compiler identity and complete options are checked; cache errors fall back to compilation.
 	 * @param FilePath Path to the HLSL source file.
 	 * @param Defines Preprocessor macro name/value pairs to pass to the compiler.
 	 * @param ProgramType Shader model target (e.g. "ps_5_0", "vs_5_0", "cs_5_0").
@@ -104,4 +107,20 @@ namespace Util
 	 * @return The depth SRV, or nullptr if unavailable.
 	 */
 	ID3D11ShaderResourceView* GetCurrentSceneDepthSRV(bool prefer16bit = false);
+
+	/**
+	 * @brief Preflight current CS scene-depth resources and cache the optional TB direct-publication shader before native geometry.
+	 * @details No textures/buffers are allocated (SceneDepthPublication::AdditionalTextureBufferBytes == 0).
+	 * TB owns at most one additional cached compute shader; its driver object cost is accounted separately by the caller.
+	 * On failure the single-use publication is invalidated; skip native geometry rather than leaving consumers stale.
+	 */
+	SceneDepthPublicationResult PrepareCurrentSceneDepthPublication(SceneDepthPublication& publication);
+
+	/**
+	 * @brief Queue final main depth into CS's existing POST_ZPREPASS_COPY and active TB 32/16-bit consumer resources.
+	 * @details Call after native geometry and before SSGI/Composite. Caller must first unbind all OM outputs and own their
+	 * restoration (including viewport). Revalidates original SRV identities, consumes preparation on every outcome,
+	 * creates/compiles nothing, and reports commands queued, never GPU completion. Does not rerun the TB min prepass.
+	 */
+	SceneDepthPublicationResult PublishCurrentSceneDepthPublication(SceneDepthPublication& publication);
 }  // namespace Util

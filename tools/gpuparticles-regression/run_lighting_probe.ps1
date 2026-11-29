@@ -42,7 +42,9 @@ $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Resolve-Path (Join-Path $dir '..\..')
 $csRoot = Join-Path $root 'CommunityShaders'
 $shaderRoot = Join-Path $csRoot 'features\GPUParticles\Shaders'
-$build = Join-Path $dir 'build'
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (Join-Path $dir 'build')
+if ($env:GPUPARTICLES_LEGACY_OUTPUT_ROOT) { $SkipFaultInjection = $true; Write-Output 'SKIPPED_PRODUCTION_FAULT_INJECTION=lighting (isolated mode; positive suite retained)' }
 $production = Join-Path $shaderRoot 'GPUParticles\ParticleLighting.hlsli'
 $composition = Join-Path $shaderRoot 'GPUParticles\ParticleLightingComposition.hlsli'
 $ambient = Join-Path $shaderRoot 'GPUParticles\ParticleAmbientLighting.hlsli'

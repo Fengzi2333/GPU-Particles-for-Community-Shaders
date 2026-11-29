@@ -1,4 +1,7 @@
 $ErrorActionPreference='Stop';$dir=Split-Path -Parent $MyInvocation.MyCommand.Path;$cs=(Resolve-Path "$dir\..\..\CommunityShaders").Path;$e="$cs\build\ALL\l4-consumption"
+. "$dir\legacy_regression_paths.ps1"
+$e=Resolve-LegacyRegressionBuildDirectory $e
+New-Item -ItemType Directory -Force $e | Out-Null
 function Case($name,$runner,$parameters,$expected){
  $log="$e\task-2b-fix1-$name.log";$err="$log.stderr"
  $p=Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$dir\$runner`" $parameters" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError $err

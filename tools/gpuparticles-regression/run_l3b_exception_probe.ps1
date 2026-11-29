@@ -2,7 +2,8 @@ $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = (Resolve-Path (Join-Path $dir '..\..')).Path
 $cs = Join-Path $root 'CommunityShaders'
-$build = Join-Path $cs 'build\ALL\l3b-regression'
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (Join-Path $cs 'build\ALL\l3b-regression')
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $source = [IO.File]::ReadAllText((Join-Path $cs 'src\Features\LightLimitFix.cpp'))
 $body = [regex]::Match($source, '(?s)void LightLimitFix::Prepass\(\)\s*\{.*?\r?\n\}').Value

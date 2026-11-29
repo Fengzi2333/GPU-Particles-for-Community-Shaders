@@ -2,7 +2,8 @@ param()
 $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cs = (Resolve-Path (Join-Path $dir '..\..\CommunityShaders')).Path
-$build = Join-Path $cs 'build\ALL\volume-sample-color-tests'
+. "$dir\legacy_regression_paths.ps1"
+$build = Resolve-LegacyRegressionBuildDirectory (Join-Path $cs 'build\ALL\volume-sample-color-tests')
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $vs = 'C:\Program Files\Microsoft Visual Studio\18\Community'
 Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')

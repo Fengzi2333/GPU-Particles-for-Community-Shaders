@@ -3,8 +3,11 @@ $ErrorActionPreference='Stop'
 $dir=Split-Path -Parent $MyInvocation.MyCommand.Path
 $cs=(Resolve-Path "$dir\..\..\CommunityShaders").Path
 $evidence="$cs\build\ALL\l4-consumption"
-$base="$evidence\task-1-tests"
-$build="$evidence\task-2b-tests"
+. "$dir\legacy_regression_paths.ps1"
+$base=Resolve-LegacyRegressionBuildDirectory "$evidence\task-1-tests"
+. "$dir\legacy_regression_scattering_paths.ps1"
+$build=Resolve-LegacyScatteringBuildDirectory "$evidence\task-2b-tests"
+New-Item -ItemType Directory -Force $build | Out-Null
 if(!$ReuseBase){& "$dir\run_transmittance_consumer_probe.ps1" -SkipNegative}
 $encoding=New-Object Text.UTF8Encoding($false)
 $text=[IO.File]::ReadAllText("$cs\src\Features\ExponentialHeightFog.cpp")
@@ -12,8 +15,13 @@ $header=[IO.File]::ReadAllText("$cs\src\Features\ExponentialHeightFog.h")
 function Slice($text,$start,$end){$a=$text.IndexOf($start,[StringComparison]::Ordinal);if($a -lt 0){throw "Missing $start"};$b=$text.IndexOf($end,$a+$start.Length,[StringComparison]::Ordinal);if($b -le $a){throw "Missing $end"};$text.Substring($a,$b-$a)}
 $key=Slice $header "`tstruct SolarHistoryKey" "`tbool hasLightScatteringHistory"
 $gate=Slice $text "`tconst bool temporalReprojection = Util::GetTemporal();" "`tVolumetricFogCB cb{};"
-$block=Slice $text "`t`tauto& particles = globals::features::gpuParticles;" "`t`tID3D11ShaderResourceView* srvs[5]"
-$reset=Slice $text "`tsolarHistoryKey = {};" "`tif (materialSetupCS)"
+# The solar-key capture and reset now have real helpers; keep their full bodies.
+$block=Slice $text "`tSolarHistoryKey currentSolarKey{};" "`t`tID3D11ShaderResourceView* srvs[5]"
+$reset=Slice $text 'void ExponentialHeightFog::ResetVolumetricHistory() noexcept' 'bool ExponentialHeightFog::HasCurrentPendingSceneDepthHistory()'
+$reset=$reset.Replace('void ExponentialHeightFog::ResetVolumetricHistory() noexcept','void ResetVolumetricHistory() noexcept')
+$capture=Slice $text 'ExponentialHeightFog::SolarHistoryKey ExponentialHeightFog::CaptureSolarHistoryKey() const' 'void ExponentialHeightFog::CommitSceneDepthHistory()'
+$capture=$capture.Replace('ExponentialHeightFog::','FogUnderTest::')
+$commit=Slice $text "`tsolarHistoryKey = pendingSceneDepthHistory.solarKey;" "`n}"
 $preflight=Slice $text "`tif (!GetMaterialSetupCS()" "`tauto& ibl = globals::features::ibl;"
 if($Mutation -eq 'neverClear'){$block=$block.Replace('temporalHistoryValid = temporalHistoryValid && currentSolarKey == solarHistoryKey;','temporalHistoryValid = temporalHistoryValid;')}
 if($Mutation -eq 'alwaysClear'){$block=$block.Replace('temporalHistoryValid = temporalHistoryValid && currentSolarKey == solarHistoryKey;','temporalHistoryValid = false;')}
@@ -26,7 +34,8 @@ KEY
  struct FakeCB {DirectX::XMUINT4 gridSizeAndFlags{};DirectX::XMFLOAT4 historyParameters{};}cb;
  struct Uploader {void Update(const FakeCB&) {}}upload;
  Uploader* volumetricFogCB=&upload;
- void Reset(){RESET}
+ void Reset(){ResetVolumetricHistory();}
+RESET
  bool compileFailure=false;
  void* GetMaterialSetupCS(){return compileFailure?nullptr:this;}
  void* GetLightScatteringCS(){return compileFailure?nullptr:this;}
@@ -40,11 +49,17 @@ KEY
  auto* context=globals::d3d::context;
 GATE
 BLOCK
+ }
+ // Scalar-history commit boundary only: the old fixture has no EHF output owners
+ // or deferred native-depth phase. Feed the actual commit tail, not a key model.
+ pendingSceneDepthHistory.solarKey=currentSolarKey;
+ pendingSceneDepthHistory.frame=globals::state->frameCount;
+COMMIT
  return temporalHistoryValid;
  }
 };
 '@
-$fixture=$fixture.Replace('KEY',$key).Replace('RESET',$reset).Replace('GATE',$gate).Replace('BLOCK',$block).Replace('PREFLIGHT',$preflight)
+$fixture=$fixture.Replace('KEY',$key).Replace('RESET',$reset).Replace('GATE',$gate).Replace('BLOCK',$block).Replace('PREFLIGHT',$preflight).Replace('COMMIT',$commit)+$capture
 $effects=[IO.File]::ReadAllText("$cs\src\Features\Effects11.cpp")
 $class=Slice $effects "`tclass ScopedVolumetricRaysBindings" "`n}"
 $bindingStart=$effects.IndexOf("`t`tauto& particles = globals::features::gpuParticles;")

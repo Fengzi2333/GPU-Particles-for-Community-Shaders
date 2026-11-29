@@ -2,8 +2,11 @@ param([switch]$ExpectRed,[switch]$SkipNegative)
 $ErrorActionPreference='Stop'
 $dir=Split-Path -Parent $MyInvocation.MyCommand.Path
 $cs=(Resolve-Path "$dir\..\..\CommunityShaders").Path
-$build="$cs\build\ALL\l4-production-tests"
+. "$dir\legacy_regression_paths.ps1"
+$build=Resolve-LegacyRegressionBuildDirectory "$cs\build\ALL\l4-production-tests"
 New-Item -ItemType Directory -Force $build | Out-Null
+$legacyLogRoot=Resolve-LegacyRegressionBuildDirectory "$cs\build\ALL\l4-production"
+New-Item -ItemType Directory -Force $legacyLogRoot | Out-Null
 $encoding=New-Object Text.UTF8Encoding($false)
 if($ExpectRed){
  $build="$build\baseline-red"
@@ -58,13 +61,18 @@ $setup=$setup.Substring($setup.IndexOf('# Reuse the existing production lifecycl
 $setup=$setup.Substring(0,$setup.IndexOf('$negative=@'))
 $setup=$setup.Replace('l4-input-tests','l4-production-tests')
 . ([scriptblock]::Create($setup))
+# The L4 panel reads this type, but the Volume-only host never owns native sun depth.
+$sunRuntime=[IO.File]::ReadAllText("$cs\src\Features\GPUParticlesSunShadowRuntime.h")
+$sunReceipt=SliceText $sunRuntime 'struct Receipt' 'struct Rasterizer'
+[IO.File]::WriteAllText("$build\mesh_sun_receipt.h",$sunReceipt,$encoding)
 $members=[IO.File]::ReadAllText("$build\inputs_members.h")
 # Exact public API section, excluding the following emitter-reload documentation.
 $a=$header.IndexOf('void RequestTransmittance(');$b=$header.IndexOf('transmittanceConfiguration;',$a)+'transmittanceConfiguration;'.Length
 $b=$header.IndexOf('static_assert(GPUParticlesTransmittance::MaximumSlots == kMaxParticleCapacity);',$a)+'static_assert(GPUParticlesTransmittance::MaximumSlots == kMaxParticleCapacity);'.Length
 $members=[IO.File]::ReadAllText("$build\inputs_members.h")+"`n static constexpr uint32_t kMaxParticleCapacity=4194304;`n"+$header.Substring($a,$b-$a)+@'
- void ClearShaderCache();bool shaderCompilationAttempted=false;
- FlagShader renderVSCulled,renderVSSorted,renderPSPremultiplied,renderPSProbe,renderPSPremultipliedProbe,anchorProbeVS,anchorProbePS;
+ void ClearShaderCache();void ApplyShaderCacheClear();bool shaderCompilationAttempted=false;
+ struct {} screenSpaceBounce; // No late screen-space bounce owner in this fixture.
+ FlagShader renderVSCulled,renderVSSorted,renderPSProbe,anchorProbeVS,anchorProbePS;
  FlagShader cullCS,sortBuildCS,sortHistogramCS,sortScanCS,sortScatterCS;
  struct {bool compilationAttempted=false;FlagShader shader;}pointLighting;
 '@
@@ -80,21 +88,25 @@ $profile=SliceText $utility 'if (!_stricmp(ProgramType, "ps_5_0"))' '// Add null
 $creation=SliceText $utility 'if (!_stricmp(ProgramType, "ps_5_0")) {' "`n`t}`n`n`t// RAII wrapper for D3D mapped resources"
 $creation=$creation.Replace('DX::ThrowIfFailed','HR') # fixture HRESULT exception adapter only
 [IO.File]::WriteAllText("$build\actual_shader_compiler_dispatch.h",$profile+"`n"+$creation,$encoding)
+$identity=SliceText $utility 'if (bytecode) {' 'if (shaderErrors)'
 $compiler=@'
 namespace Util {inline bool failCompute=false,failTransmittance=false,failDiagnostic=false;inline unsigned compileCalls=0,l4CompileCalls=0;
-ID3D11DeviceChild* CompileShader(const wchar_t* path,int,const char* stage){
+ID3D11DeviceChild* CompileShader(const wchar_t* path,const std::vector<std::pair<const char*,const char*>>& defines,const char* stage,const char* program="main",uint64_t* bytecodeIdentity=nullptr,std::vector<uint8_t>* bytecode=nullptr){
+ if(bytecodeIdentity)*bytecodeIdentity=0;if(bytecode)bytecode->clear();
  ++compileCalls;bool l4=std::wcsstr(path,L"Transmittance")!=nullptr;if(l4)++l4CompileCalls;
  if((std::wcsstr(path,L"Diagnostic")&&failDiagnostic)||(l4&&failTransmittance)||(!l4&&failCompute))return nullptr;
  const char* ProgramType=stage;auto* device=globals::d3d::device;std::vector<D3D_SHADER_MACRO> macros;
+ for(const auto& define:defines)macros.push_back({define.first,define.second});
  __PROFILE__
  macros.push_back({"WINPC",""});macros.push_back({"DX11",""});macros.push_back({nullptr,nullptr});
  std::wstring file=(l4||std::wcsstr(path,L"VolumeVS"))?std::wstring(L"GPUParticles/")+std::wstring(path).substr(std::wstring(path).find_last_of(L'\\')+1):(std::wcsstr(path,L"Simulate")?L"SimulateCS.hlsl":L"EmitCS.hlsl");
- Ptr<ID3DBlob> blob,errors;auto hr=D3DCompileFromFile(file.c_str(),macros.data(),D3D_COMPILE_STANDARD_FILE_INCLUDE,"main",stage,D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob,&errors);if(errors)std::cout<<(const char*)errors->GetBufferPointer();HR(hr);
+ Ptr<ID3DBlob> blob,errors;auto hr=D3DCompileFromFile(file.c_str(),macros.data(),D3D_COMPILE_STANDARD_FILE_INCLUDE,program,stage,D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob,&errors);if(errors)std::cout<<(const char*)errors->GetBufferPointer();HR(hr);
  ID3DBlob* shaderBlob=blob.get();
+ __IDENTITY__
  __CREATE__
 }}
 '@
-$compiler=$compiler.Replace('__PROFILE__',$profile).Replace('__CREATE__',$creation)
+$compiler=$compiler.Replace('__PROFILE__',$profile).Replace('__IDENTITY__',$identity).Replace('__CREATE__',$creation)
 if($a -lt 0 -or $lineEnd -le $a){throw 'Core compiler adapter anchor missing'}
 $hostText=$hostText.Remove($a,$lineEnd-$a).Insert($a,$compiler)
 $hostText=$hostText.Replace('bool renderVS=true,renderPS=true,additiveBlendState=true,linearClampSampler=true;','FlagShader renderVS{true},renderPS{true};bool additiveBlendState=true,linearClampSampler=true;')
@@ -102,6 +114,8 @@ $hostText=$hostText.Replace('inline void TextWrapped(const char*){}',@'
 inline void TextWrapped(const char*){}
 inline int requestedMode=-1,requestedCascade=-1,requestedLayer=-1;inline float requestedDepth=-1;inline std::vector<std::string> facts;
 inline bool TreeNode(const char*){return true;}inline void TreePop(){}
+inline bool Button(const char*){return false;}inline void SameLine(){}
+inline void SetClipboardText(const char*){throw std::runtime_error("Unrequested clipboard operation outside L4 fixture scope");}
 inline bool Combo(const char*,int* value,const char* const*,int){if(requestedMode<0)return false;*value=requestedMode;requestedMode=-1;return true;}
 inline bool SliderInt(const char* label,int* value,int,int){int& request=std::strstr(label,"cascade")?requestedCascade:requestedLayer;if(request<0)return false;*value=request;request=-1;return true;}
 inline bool SliderFloat(const char*,float* value,float,float){if(requestedDepth<0)return false;*value=requestedDepth;requestedDepth=-1;return true;}
@@ -118,7 +132,6 @@ Runtime& GetRuntimeData(){if(!texture&&globals::d3d::device){D3D11_TEXTURE2D_DES
 $stateHeader=[IO.File]::ReadAllText("$cs\src\State.h")
 $a=$stateHeader.IndexOf('bool IsFullScreenMenuOpen() const');$b=$stateHeader.IndexOf('}', $a)
 $hostText=$hostText.Replace('bool menu=false;', 'bool menu=false,isMapMenuOpen=false,isStatsMenuOpen=false;'+$stateHeader.Substring($a,$b+1-$a))
-$hostText=$hostText.Replace('struct {bool Enabled=true;float Scale=2;bool UseTextureColor=true;}settings;','struct {bool Enabled=true;float Scale=2;bool UseTextureColor=true;bool DirectionalTransmittance=false;}settings;')
 $hostText=$hostText.Replace('inline void TextWrapped(const char*){}','inline void TextWrapped(const char*){} inline bool Checkbox(const char*,bool*){return false;}')
 $hostText="#define TRANSMITTANCE_PRODUCTION_PROBE`n#define TracyD3D11Zone(...)`n"+$hostText
 [IO.File]::WriteAllText("$build\particle_frame_inputs_host.cpp",$hostText,$encoding)
@@ -142,7 +155,18 @@ namespace globals {struct ShaderCacheFixture {bool enabled=true;bool IsEnabled()
 '@
 [IO.File]::WriteAllText("$build\inputs_support.h",$support,$encoding)
 $physical=[IO.File]::ReadAllText("$build\inputs_physical_under_test.h")
-$physical+=SliceText $text 'void GPUParticles::InvalidateTransmittance()' 'void GPUParticles::EarlyPrepass()'
+# The old hosts have no surface emitters. Only the shape-specific resource
+# collector is substituted; Early, root admission and the Producer stay real.
+$rootEnd=if($text.Contains('void GPUParticles::Prepass()')){'void GPUParticles::Prepass()'}else{'void GPUParticles::EarlyPrepass()'}
+$root=SliceText $text 'void GPUParticles::InvalidateTransmittance()' $rootEnd
+$collector=SliceText $root 'void GPUParticles::BuildTransmittanceSurfaceDraws(' 'GPUParticlesTransmittance::Field GPUParticles::QueryTransmittance('
+$emptySurfaceCollector=@'
+void GPUParticles::BuildTransmittanceSurfaceDraws(GPUParticlesTransmittance::Input& input) {
+    if (!input.surfaces.empty() || std::any_of(emitters.begin(), emitters.end(), [](const auto& e){return e.castShadows && !e.volume;}))
+        throw std::runtime_error("Surface caster outside legacy L4 Volume fixture scope");
+}
+'@
+$physical+=$root.Replace($collector,$emptySurfaceCollector+"`n")
 $physical+=SliceText $text 'void GPUParticles::ClearShaderCache()' 'void GPUParticles::DataLoaded()'
 [IO.File]::WriteAllText("$build\inputs_physical_under_test.h",$physical,$encoding)
 $runner=$runner.Replace('"$dir\transmittance_inputs_probe.cpp"','"$dir\transmittance_production_probe.cpp"')
@@ -150,6 +174,7 @@ $runner=$runner.Replace('"$dir\particle_frame_lifecycle_probe.cpp"','"$dir\trans
 # The production input adapter is declared in the same class; real function bodies
 # are appended by the original extraction runner before compilation.
 [IO.File]::WriteAllText("$build\run-production-extracted.ps1",$runner,$encoding)
+New-Item -ItemType Directory -Force "$build\GPUParticles","$build\Common" | Out-Null
 foreach($file in @('VolumeVS.hlsl','TransmittanceDiagnosticPS.hlsl','TransmittanceCommon.hlsli','TransmittanceDeltaVS.hlsl','TransmittanceDeltaGS.hlsl','TransmittanceDeltaPS.hlsl','TransmittancePrefixCS.hlsl','VolumeDensity.hlsli','VolumeCommon.hlsli','VolumeIntegration.hlsli','MaterialInputs.hlsli')){Copy-Item "$cs\features\GPUParticles\Shaders\GPUParticles\$file" "$build\GPUParticles\$file" -Force}
 New-Item -ItemType Directory -Force "$build\Common" | Out-Null
 Copy-Item "$cs\package\Shaders\Common\GPUParticlesTransmittanceQuery.hlsli" "$build\Common\GPUParticlesTransmittanceQuery.hlsli" -Force
@@ -157,7 +182,7 @@ Copy-Item "$cs\package\Shaders\Common\GPUParticlesTransmittanceQuery.hlsli" "$bu
 [IO.File]::WriteAllText("$build\GPUParticles\TransmittanceCompilerGS.hlsl","#ifndef GEOMETRYSHADER`n#error Missing actual shared geometry admission macro`n#endif`n"+[IO.File]::ReadAllText("$cs\features\GPUParticles\Shaders\GPUParticles\TransmittanceDeltaGS.hlsl"),$encoding)
 # Test-only access to the real producer's private resource members enables an
 # actual D3D Map failure on batch two; no method body or scheduler is replaced.
-foreach($file in @('GPUParticlesTransmittanceConsumer.h','GPUParticlesTransmittanceDiagnostic.h','GPUParticlesTransmittanceData.h','GPUParticlesTransmittanceBindings.h','GPUParticlesTransmittance.h')){
+foreach($file in @('GPUParticlesTransmittanceConsumer.h','GPUParticlesTransmittanceDiagnostic.h','GPUParticlesTransmittanceData.h','GPUParticlesTransmittanceBindings.h','GPUParticlesTransmittance.h','GPUParticlesTransmittanceCapture.h','GPUParticlesTransmittanceCaptureProbes.h','GPUParticlesTransmittanceCaptureReplay.h','GPUParticlesTransmittanceCaptureStages.h')){
  $value=[IO.File]::ReadAllText("$cs\src\Features\$file")
  if($file -eq 'GPUParticlesTransmittance.h'){$value=$value.Replace('class Producer','struct Producer')}
  if($file -eq 'GPUParticlesTransmittanceDiagnostic.h'){$value=$value.Replace('class Diagnostic','struct Diagnostic')}
@@ -177,11 +202,15 @@ if(!$SkipNegative -and !$env:L4_ONLY){
   foreach($mode in @('scratch','global','batch','prefix','uv','depth','stale','failed','gs-admission','gs-factory')){
    $p=$producer;$g=$gs;$s=$prefixShader;$h=$common;$mutatedHost=$hostText
    switch($mode){
-    'scratch' {$p=$p.Replace('context->ClearRenderTargetView(scratchTarget.Get(), zero);','/* omitted scratch clear */');$expected='global field cleared between frames'}
+    'scratch' {
+     # Mutate the original Volume batch clear, not the new, separate surface pass.
+     $p=[regex]::Replace($p,'context->ClearRenderTargetView\(scratchTarget\.Get\(\), zero\);(?=\s+auto\* rt = scratchTarget\.Get\(\);)','/* omitted Volume scratch clear */')
+     $expected='global field cleared between frames'
+    }
     'global' {$p=$p.Replace('context->ClearUnorderedAccessViewFloat(prefixOutput.Get(), zero);','/* omitted global clear */');$expected='global field cleared between frames'}
     'batch' {$p=$p.Replace('start += BatchSlots','start += BatchSlots * 2');$expected='batch boundaries and both cascades agree with double oracle'}
     'prefix' {$s=$s.Replace('globalPrefix[coord]=globalPrefix[coord]+batchPrefix;','globalPrefix[coord]=globalPrefix[coord];');$expected='real Delta VS/GS/PS plus Prefix matches uniform double optical-depth oracle'}
-    'uv' {$g=$g.Replace('uv.x*2-1','uv.x');$expected='single-bin tau160 is not capped before fraction reconstruction'}
+    'uv' {$g=$g.Replace('uv.x*2-1','uv.x');$expected='real field query T1 and partial .5/full ln2 reference'}
     'depth' {$h=$h.Replace('sourceDepth[cascade] == 0 ? uvDepth.z : 1 - uvDepth.z','sourceDepth[cascade] == 0 ? 1 - uvDepth.z : uvDepth.z');$expected='real field query T1 and partial .5/full ln2 reference'}
     'stale' {$p=$p.Replace('!(current == publishedIdentity)','((void)current, false)');$expected='changed material generation cannot accept stale field'}
     'failed' {$p=[regex]::Replace($p,'published = false;\s+publishedIdentity = \{\};\s+publishedLight = \{\};','/* retained failed publication */');$expected='second batch identity failure is fail-closed without core revocation or resimulation'}
@@ -191,8 +220,8 @@ if(!$SkipNegative -and !$env:L4_ONLY){
    if($p -eq $producer -and $g -eq $gs -and $s -eq $prefixShader -and $h -eq $common -and $mutatedHost -eq $hostText){throw "Missing negative anchor $mode"}
    $mutant="$build\mutants\$mode";New-Item -ItemType Directory -Force $mutant|Out-Null
    foreach($entry in @(@($producerPath,$p),@($gsPath,$g),@($prefixPath,$s),@($commonPath,$h),@("$build\particle_frame_inputs_host.cpp",$mutatedHost))){[IO.File]::WriteAllText($entry[0],$entry[1],$encoding);Copy-Item $entry[0] "$mutant\$(Split-Path $entry[0] -Leaf)" -Force}
-   $log="$cs\build\ALL\l4-production\task-3-negative-$mode.log"
-   $process=Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$build\run-production-extracted.ps1`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError "$cs\build\ALL\l4-production\task-3-negative-$mode-stderr.log"
+   $log="$legacyLogRoot\task-3-negative-$mode.log"
+   $process=Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$build\run-production-extracted.ps1`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError "$legacyLogRoot\task-3-negative-$mode-stderr.log"
    $status=$process.ExitCode;$output=[IO.File]::ReadAllText($log)
    if($status -eq 0 -or $output -notmatch [regex]::Escape("FAIL: $expected") -or $output -match 'error C[0-9]+'){throw "Negative $mode did not compile and fail the designated executable assertion; see task-3-negative-$mode.log"}
    Copy-Item "$build\particle-frame.exe" "$mutant\production-negative.exe" -Force
@@ -226,8 +255,8 @@ if(!$SkipNegative -and !$env:L4_ONLY){
    foreach($entry in @(@($physicalPath,$ph),@($bindingsPath,$bi),@($dataPath,$da),@($diagnosticShaderPath,$ds))){[IO.File]::WriteAllText($entry[0],$entry[1],$encoding);Copy-Item $entry[0] "$mutant\$(Split-Path $entry[0] -Leaf)" -Force}
    if($source -ne $text){$sourcePath="$mutant\GPUParticles.cpp";[IO.File]::WriteAllText($sourcePath,$source,$encoding);$negativeRunner=$negativeRunner.Replace('[IO.File]::ReadAllText("$cs\src\Features\GPUParticles.cpp")',"[IO.File]::ReadAllText('$sourcePath')")}
    [IO.File]::WriteAllText("$mutant\run-negative.ps1",$negativeRunner,$encoding)
-   $log="$cs\build\ALL\l4-production\task-3-negative-$mode.log"
-   $process=Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$mutant\run-negative.ps1`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError "$cs\build\ALL\l4-production\task-3-negative-$mode-stderr.log"
+   $log="$legacyLogRoot\task-3-negative-$mode.log"
+   $process=Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$mutant\run-negative.ps1`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError "$legacyLogRoot\task-3-negative-$mode-stderr.log"
    $output=[IO.File]::ReadAllText($log)
    if($process.ExitCode -eq 0 -or $output -notmatch [regex]::Escape("FAIL: $expected") -or $output -match 'error C[0-9]+'){throw "Diagnostic negative $mode did not compile then fail designated assertion"}
    Copy-Item "$build\particle-frame.exe" "$mutant\diagnostic-negative.exe" -Force

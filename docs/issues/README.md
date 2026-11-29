@@ -23,6 +23,15 @@
 | [menu-input.md](./menu-input.md) | 进游戏后**鼠标消失**：首次设置吞掉了输入，而那个对话框没有被画出来（上游 CS 的条件不一致） | 新增（2026-10-23） |
 | [l3a-ibl.md](./l3a-ibl.md) | L3a IBL 接入：独立数值回归、CPU 快照对齐与源重置代次；用户确认受光正确、无异常 | 已实机闭合（2026-10-30） |
 | [l3b-point-shadows.md](./l3b-point-shadows.md) | L3b 局部阴影接通、R16 快照与运行时编译回归修复；用户确认正确受阴影、无急需解决的性能问题 | 当前已测环境实机验收完成（2026-11-03） |
+| [l4-transmittance-shadows.md](./l4-transmittance-shadows.md) | L4 无影、透射场连续性与 CS 公共消费入口；用户确认本次阴影效果完全正确，Git 索引恢复可读 | 当前已测环境阴影视觉验收完成（2026-11-11）；性能/VR不扩验 |
+| [mesh-particles.md](./mesh-particles.md) | Mesh原生接入、Opaque可选贴图数组误拒与spawned读数；用户确认目前无明显问题并授权落档 | `1-21-1`当前已测环境实机视觉验收完成（2026-11-22）；完整矩阵／引擎寿命／性能／VR不扩验 |
+| [mesh-native-sun-shadow.md](./mesh-native-sun-shadow.md) | 不透明 Mesh 原生太阳深度阴影：GPU 探针定位 `lightTransform` 未终态、`VS b12` 投影修复与 L4 空场提示分流 | `1-25-2` 当前已测环境实机视觉验收完成（2026-11-27）；空级联 `b12`/缓存残影/性能/VR不扩验 |
+| [particle-scene-lighting.md](./particle-scene-lighting.md) | F3（粒子照亮环境）：零回读 GPU 集群点光注入、视锥/曲线/ISL 联动与测试 INI 漂白修正 | `1-26-0` / `1-26-1` 当前已测环境实机视觉验收完成（2026-11-27）；性能/VR/`PortalStrict` 不扩验 |
+| [mesh-emission.md](./mesh-emission.md) | Mesh 发射形状（`ShapeType::Mesh`）：M1 离线立方体、M2 静态/骨骼 SO 捕获、空间半径平滑法线场、部分视锥静态缓存、1P 世界眼位对齐与 `SpawnRateArea` | `1-34-0` 当前已测环境实机视觉验收完成（2026-11-29）；VR/`BSEffectShader`/内部体积/全压测矩阵不扩验 |
+| [volume-rendering.md](./volume-rendering.md) | 真体积渲染：路线 2 OBB 实时重构、V1 体积光照、V2 Froxel 管线、真 3D 点光阴影复用与 `1-29-3` 硬编码清理 | `1-28-3` 主体验收 + `1-29-3` §4 硬编码清理实机验收完成（2026-11-28）；VR 与全性能矩阵不扩验 |
+| [transparent-motion-vectors.md](./transparent-motion-vectors.md) | T2（透明粒子运动矢量）：Froxel T2 链路补全、开关卡死修复与位移矢量调试叠加 | `1-28-4` 当前已测环境实机视觉验收完成（2026-11-28）；VR 与全压测矩阵不扩验 |
+| [t5-screen-space-bounce.md](./t5-screen-space-bounce.md) | T5（屏幕空间反弹光）：`1-29-0`/`1-29-1` 事故审阅记录与 `1-29-2` 方案 B 全向距离约束重构 | `1-29-2` 当前已测环境实机视觉验收完成（2026-11-28）；保留历史事故记录；VR 与全压测矩阵不扩验 |
+| [surface-bounce.md](./surface-bounce.md) | 原生表面碰撞：实机验收、放开槽限与压测、空池修复和室内外观察 | 2026-11-25 阶段结案：`1-22-0` 实机功能通过，`1-22-3` 收尾包；性能优化暂缓至距离场阶段 |
 | [global-alpha-sorting.md](./global-alpha-sorting.md) | 跨发射器全局 alpha 排序：停用、审计、恢复；1-7-3 后用户确认相关问题全部解决 | 已实机闭合（2026-10-24） |
 
 ## 原 `PLAN §14` 六条坑（一句话索引）
@@ -42,6 +51,16 @@
 
 | 日期 | 事件 | 分册 |
 |---|---|---|
+| 2026-11-29 | **Mesh 发射形状（`ShapeType::Mesh`，`1-30-0` → `1-34-0`）当前已测环境实机视觉验收完成**：完成 M1 离线 `.nif`/`.obj` 面积 CDF、M2 场景推模式 `VS Stream-Out`（Static + Skinned 5 变体）、空间半径平滑法线场（`MeshEmissionSmoothCS` + `EmitCS` 27 邻域 C1 径向核）、部分视锥静态缓存与显式偏移追加（`1-33-2`）、`CaptureOriginCB (b5)` 第一人称世界眼位对齐与 1P/3P 对称附着（`1-33-3`/`1-33-4`），以及 `[Emission] SpawnRateArea` 表面积等比发射与 4B 非阻塞异步回读（`1-34-0`）。用户实机确认符合预期并授权落档，4 项 Phase 2 可选拓展项已登记（VR/`BSEffectShader`/内部体积/全压测矩阵不扩验） | [Mesh 发射实机验收与问题总账](./mesh-emission.md) / [设计文档](../design/mesh-emission.md) |
+| 2026-11-28 | **Volume 硬编码与近似清理（`1-29-3`）当前已测环境实机视觉验收完成**：移除点光 `48.0f` 经验软化并复用原生 `ISL` `sizeBias`、新增 `FroxelScale` 将自阴影/AO 改为受 `sliceDt` 保护的无量纲尺度自适应并统一双八度多散射、高度雾改为逐 Froxel / 射线中点评估；用户实机确认无误并授权落档（Froxel 视锥边界截断保留为架构边界；VR 与全性能矩阵不扩验） | [Volume §4](./volume-rendering.md#4-事后代码审阅发现的硬编码与边界清理1-29-32026-11-28) |
+| 2026-11-28 | **Volume 硬编码与近似清理（`1-29-3`）当前已测环境实机视觉验收完成**：移除点光 `48.0f` 经验软化并复用原生 `ISL` `sizeBias`、新增 `FroxelScale` 将自阴影/AO 改为受 `sliceDt` 保护的无量纲尺度自适应并统一双八度多散射、高度雾改为逐 Froxel / 射线中点评估；用户实机确认无误并授权落档（Froxel 视锥边界截断保留为架构边界；VR 与全性能矩阵不扩验） | [Volume §4](./volume-rendering.md#4-事后代码审阅发现的硬编码与边界清理1-29-32026-11-28) |
+| 2026-11-28 | **T5（屏幕空间反弹光，`1-29-2` 方案 B）当前已测环境实机视觉验收完成**：先审阅暴露 `1-29-0`/`1-29-1` 擅改相机法线 `-normalize(view)`、原始 `CalculateGI` 麻点噪点/远景雪山冲白及非 Froxel 调试隔离不完整问题；随后按方案 B 重构为复用 SSGI 预过滤金字塔的三维 `IL Radius` 约束全向确定性聚集，并补齐 5 形态 1.0x 真隔离 Debug。用户实机确认符合预期并授权落档（VR 与全压测矩阵不扩验） | [T5 实机验收与问题总账](./t5-screen-space-bounce.md) |
+| 2026-11-28 | **T2（透明粒子运动矢量，`1-28-4`）当前已测环境实机视觉验收完成**：补齐 Froxel 管线 `froxelVelocity` → `froxelMotion` → `ApplyPS` 运动矢量写入，新增 `Debug: Visualize Motion Vectors`（`MotionVectorDebugPS.hlsl`）位移矢量调试视图；用户实机确认正常并授权落档；VR 与全性能压测不扩验 | [T2 实机验收与问题总账](./transparent-motion-vectors.md) |
+| 2026-11-28 | **Volume 真体积渲染（`1-27-0` → `1-28-3`）当前已测环境实机视觉验收完成**：完成路线 2 实例化 OBB 实时重构、V1 自阴影/散射、V2 `160×90×64` Froxel 管线、去抖动 2 点超采样、`[Volume] Type` 介质预设、`Color::Diffuse` 与太阳光归一化，以及复用真 3D `PointShadowMap` + `PointRooms`；用户实机确认均匀室内、晴朗室外与不均匀室内柱体阴影均通过并授权落档；VR 与全性能矩阵不扩验 | [Volume 实机验收与问题总账](./volume-rendering.md) |
+| 2026-11-27 | **不透明 Mesh 原生太阳阴影（`1-25-2`）当前已测环境实机验收完成**：`1-25-1` GPU 探针证实 `RenderCascade` 期 `descriptors[cascade].lightTransform` 尚未终态（`rejXY=4096`），`1-25-2` 改用当前级联 `VS b12`（`FrameBuffer::PerFrame`）投影并分流 L4 空场提示，用户确认阴影恢复正常且无面向结果编程 | [原生太阳阴影验收](./mesh-native-sun-shadow.md) |
+| 2026-11-25 | **原生表面碰撞阶段结案**：`1-22-0` 用户实机功能通过；`1-22-3` 收尾版修空发射器，离线验证。记录放开槽限后室内外负载差异；性能优化暂缓至引入距离场，不扩为性能或 VR 验收 | [碰撞验收与结案](./surface-bounce.md#7-阶段结案与实机负载观察2026-11-25) |
+| 2026-11-22 | **Mesh `1-21-1` 当前已测环境实机视觉验收完成**：用户确认“看起来没什么问题了，把mesh粒子落档吧”；本轮画面问题闭合，保留各版本门禁、同版本缓存补丁身份及独立故障待办；完整矩阵／引擎寿命／性能／VR不扩验 | [Mesh实机验收记录](./mesh-particles.md#1-实机验收记录2026-11-22) |
+| 2026-11-11 | **L4 当前已测环境阴影视觉验收完成**：用户确认“这次的阴影效果完全正确，可以落档了”；Git 索引恢复可读，历史受阻门禁不追认为通过；性能/VR及未逐项回报路径不扩验 | [L4 实机验收记录](./l4-transmittance-shadows.md#1-实机验收记录2026-11-11) |
 | 2026-10-29 | **1-13-4 用户实机验收通过**：粒子正确接收光照和阴影，自发光正确；当前光照 / 阴影 / 自发光能力完成，本轮异常闭合，未扩展为粒子投射阴影或照亮环境已完成 | [实机验收记录](./camera-space-saga.md#实机验收2026-10-29) / [光照设计](../design/particle-lighting.md) |
 | 2026-10-28 | **阴影采样三处缺陷 + 两个探针的输入/归属**：① 采样器漏设 `MaxLOD`（默认 0 ⇒ cascade 0 读到 cascade 1 的 moments，cascade 0 错读 mip0，而非两个级联互换）；② 2D 点采样路径无覆盖判据（越界点读**图边缘**）；②′ 级联选择被当成「只准读这一级」（非混合时首选不覆盖就答 1.0，不看另一级）；③ ESRAM 阴影图无条件参与 `min()` 合并（缺失时零深度＝最近，整图说「全被遮挡」）；④ 锚点探针提交前不查输入可用性（空 t18 被读成「完全被遮挡」并发布为 valid）—— 收口时判定抽到共享头文件 `GPUParticlesShadowAnchorDecision.h`，提交与回读两处共用；⑤ Utility 探针样本不记世界坐标/revision（换点后旧样本冒充当前锚点），且**已完成**的样本也只在回读那一刻问过一次归属。**当日离线红/绿已通过，实机验收于次日闭合，见上一行** | [camera-space-saga.md §41](./camera-space-saga.md) / [debug-probes.md](./debug-probes.md) |
 | 2026-09-28 | shader 编译失败（只挂 DLL）；打包改为 addon；问题总账建档 | [deployment-packaging.md](./deployment-packaging.md) |

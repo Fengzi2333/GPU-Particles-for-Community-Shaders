@@ -53,6 +53,7 @@ void ScreenSpaceShadows::DrawSettings()
 
 void ScreenSpaceShadows::InvalidateRaymarchShaders()
 {
+	sceneDepthFrame = UINT32_MAX; sceneDepthSource = sceneDepthOutput = nullptr;
 	if (raymarchCS) {
 		raymarchCS->Release();
 		raymarchCS = nullptr;
@@ -228,9 +229,18 @@ void ScreenSpaceShadows::DrawShadows()
 	context->CSSetConstantBuffers(1, 1, &buffer);
 }
 
+bool ScreenSpaceShadows::HasSceneDepthPublication(uint32_t frame, ID3D11ShaderResourceView* depth) const
+{
+	return loaded && globals::state && frame == globals::state->frameCount && sceneDepthFrame == frame &&
+		sceneDepthGeneration != 0 && depth && sceneDepthSource == depth && screenSpaceShadowsTexture &&
+		sceneDepthOutput == screenSpaceShadowsTexture->srv.get();
+}
+
 void ScreenSpaceShadows::Prepass()
 {
+	sceneDepthFrame = UINT32_MAX; sceneDepthSource = sceneDepthOutput = nullptr;
 	auto context = globals::d3d::context;
+	auto* depthSource = Util::GetCurrentSceneDepthSRV(false);
 
 	float white[4] = { 1, 1, 1, 1 };
 	context->ClearUnorderedAccessViewFloat(screenSpaceShadowsTexture->uav.get(), white);
@@ -242,6 +252,11 @@ void ScreenSpaceShadows::Prepass()
 
 	auto view = screenSpaceShadowsTexture->srv.get();
 	context->PSSetShaderResources(45, 1, &view);
+	if (globals::state && globals::d3d::device && SUCCEEDED(globals::d3d::device->GetDeviceRemovedReason()) &&
+		sceneDepthGeneration != UINT64_MAX) {
+		sceneDepthSource = depthSource; sceneDepthOutput = view;
+		sceneDepthFrame = globals::state->frameCount; ++sceneDepthGeneration;
+	}
 }
 
 void ScreenSpaceShadows::LoadSettings(json& o_json)
@@ -266,6 +281,7 @@ bool ScreenSpaceShadows::HasShaderDefine(RE::BSShader::Type)
 
 void ScreenSpaceShadows::SetupResources()
 {
+	sceneDepthFrame = UINT32_MAX; sceneDepthSource = sceneDepthOutput = nullptr;
 	raymarchCB = new ConstantBuffer(ConstantBufferDesc<RaymarchCB>(), "SSS::RaymarchCB");
 
 	{

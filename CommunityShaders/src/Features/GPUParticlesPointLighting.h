@@ -1,6 +1,7 @@
 #pragma once
 #include "LightLimitFix.h"
 #include "InverseSquareLighting.h"
+#include "GPUParticlesMeshIntegrationPoint.h"
 
 namespace ParticlePointDetail
 {
@@ -81,15 +82,27 @@ namespace ParticlePointDetail
 
 inline ID3D11ShaderResourceView* GPUParticles::UpdatePointLighting(ParticleLighting::Frame& frame)
 {
+	ID3D11ShaderResourceView* prepared = nullptr;
+	if (TryReuseMeshPointInputs(frame, prepared)) return prepared;
+	RevokeMeshPointInputs();
 	pointLighting.shadowCount = 0;
+	pointLighting.activeShadowMap = nullptr;
+	ribbonConsumer.pointReady = false;
+	const bool meshRequested = MeshWantsPointLighting();
+	const bool baselineInputs = LegacyWantsPointLighting();
+	const uint32_t centerCount = LegacyPointSlotCount();
+	if (centerCount == UINT32_MAX) { frame.point = {false,frame.frame,0,"invalid_mesh_point_partition"}; return nullptr; }
+	if (pointLighting.meshLedger) pointLighting.meshLedger->Poll();
 	auto& producer = globals::features::lightLimitFix;
 	auto& snapshot = producer.particleSnapshot;
 	if (!ParticleLighting::BeginPointEvaluation(frame,
-		std::any_of(emitters.begin(), emitters.end(), [](const auto& emitter) { return emitter.litAmount > 0; }),
+		std::any_of(emitters.begin(), emitters.end(), [](const auto& emitter) { return emitter.litAmount > 0; }) || meshRequested,
 		producer.loaded, snapshot.publication.Ready(frame.frame, LightLimitFix::MAX_LIGHTS),
-		bufferCapacity && snapshot.lights.size() == snapshot.publication.count && snapshot.identities.size() == snapshot.lights.size(),
-		particleBuffer && producer.lightGrid && producer.lightIndexList,
+		(bufferCapacity || ribbonConsumer.available) && snapshot.lights.size() == snapshot.publication.count && snapshot.identities.size() == snapshot.lights.size(),
+		(particleBuffer || ribbonConsumer.available) && producer.lightGrid && producer.lightIndexList,
 		globals::state && globals::state->sharedDataCB && globals::state->featureDataCB)) return nullptr;
+	const bool baselineConsumer = baselineInputs && (centerCount || ribbonConsumer.available);
+	if (!baselineConsumer && !meshRequested) { frame.point.reason = "no_surface_consumer"; return nullptr; }
 	const char* failure = "shader_failed";
 	try {
 		const bool inverseSquare = globals::features::inverseSquareLighting.loaded;
@@ -98,29 +111,60 @@ inline ID3D11ShaderResourceView* GPUParticles::UpdatePointLighting(ParticleLight
 			pointLighting.compilationAttempted = false;
 			pointLighting.inverseSquare = inverseSquare;
 		}
-		if (!pointLighting.shader && !pointLighting.compilationAttempted) {
+		if (baselineConsumer && !pointLighting.shader && !pointLighting.compilationAttempted) {
 			pointLighting.compilationAttempted = true;
 			std::vector<std::pair<const char*,const char*>> defines;
 			if(inverseSquare) defines.push_back({"INVERSE_SQUARE_LIGHTING",nullptr});
 			pointLighting.shader.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\PointLightingCS.hlsl",defines,"cs_5_0")));
 		}
-		if (!pointLighting.shader) { frame.point.reason = failure; return nullptr; }
+		if (baselineConsumer && !pointLighting.shader && !meshRequested) { frame.point.reason = failure; return nullptr; }
+		const bool baselineOwner = baselineConsumer && pointLighting.shader;
 		failure = "allocation_failed";
-		if (!pointLighting.constants) {
-			pointLighting.constants = std::make_unique<ConstantBuffer>(ConstantBufferDesc<ParticlePointDetail::Parameters>());
-			Util::SetResourceName(pointLighting.constants->CB(), "GPUParticles::PointLightingConstants");
-		}
-		if (!pointLighting.lights) pointLighting.lights = ParticlePointDetail::MakeBuffer(LightLimitFix::MAX_LIGHTS,sizeof(LightLimitFix::LightData),false,"GPUParticles::PointLights");
-		if (!pointLighting.shadows) pointLighting.shadows = ParticlePointDetail::MakeBuffer(LightLimitFix::MAX_LIGHTS,sizeof(LightLimitFix::ParticleShadow),false,"GPUParticles::PointShadows");
-		if (pointLighting.capacity != bufferCapacity || !pointLighting.results) {
-			pointLighting.results = ParticlePointDetail::MakeBuffer(bufferCapacity,sizeof(float4),true,"GPUParticles::PointResults");
-			pointLighting.capacity = bufferCapacity;
-		}
 		if (snapshot.rooms.size() > UINT32_MAX / sizeof(LightLimitFix::ParticleRoom)) { frame.point.reason = "invalid_rooms"; return nullptr; }
 		const uint32_t roomCount = static_cast<uint32_t>(snapshot.rooms.size());
-		if (!pointLighting.rooms || pointLighting.roomCapacity < roomCount) {
-			pointLighting.rooms = ParticlePointDetail::MakeBuffer(std::max(1u,roomCount),sizeof(LightLimitFix::ParticleRoom),false,"GPUParticles::PointRooms");
-			pointLighting.roomCapacity = std::max(1u,roomCount);
+		const uint32_t roomCapacity = std::max(1u,roomCount);
+		const bool growRooms = !pointLighting.rooms || pointLighting.roomCapacity < roomCapacity;
+		using GPUParticlesMesh::Integration::PointAllocationPlan;
+		PointAllocationPlan plan;
+		if (!baselineOwner) {
+			if (!pointLighting.constants) plan.Add(1,sizeof(ParticlePointDetail::Parameters));
+			if (!pointLighting.lights) plan.Add(LightLimitFix::MAX_LIGHTS,sizeof(LightLimitFix::LightData));
+			if (!pointLighting.shadows) plan.Add(LightLimitFix::MAX_LIGHTS,sizeof(LightLimitFix::ParticleShadow));
+			if (growRooms) plan.Add(roomCapacity,sizeof(LightLimitFix::ParticleRoom));
+		}
+		if (!plan.valid) { frame.point.reason = "mesh_point_representation"; return nullptr; }
+		if (plan.candidateBytes && !pointLighting.meshLedger)
+			pointLighting.meshLedger = std::make_shared<GPUParticlesMesh::Integration::PointLedger>(globals::d3d::device,globals::d3d::context);
+		auto ledger = pointLighting.meshLedger;
+		if (ledger) {
+			if (!ledger->Current(globals::d3d::device,globals::d3d::context)) throw std::runtime_error("Mesh point device identity mismatch");
+			ledger->Reserve(4); // All candidate entries reserved before any Create/Map/Dispatch.
+			if (baselineOwner) {
+				if (pointLighting.constants) ledger->ReclassifyBaseline(pointLighting.constants->CB());
+				if (pointLighting.lights) ledger->ReclassifyBaseline(pointLighting.lights->resource.get());
+				if (pointLighting.shadows) ledger->ReclassifyBaseline(pointLighting.shadows->resource.get());
+				if (!growRooms && pointLighting.rooms) ledger->ReclassifyBaseline(pointLighting.rooms->resource.get());
+			}
+		}
+		if (!AdmitMeshPointAllocation(plan.candidateBytes,baselineOwner ? 0ull : (snapshot.lights.size()+1ull)*sizeof(LightLimitFix::ParticleShadow)+512ull)) { frame.point.reason = "mesh_point_peak_budget"; return nullptr; }
+		const auto charge = [&](uint64_t bytes) { return baselineOwner ? 0ull : bytes; };
+		const auto replace = [&](std::unique_ptr<Buffer>& target,uint32_t count,uint32_t stride,const char* name) {
+			auto candidate = ParticlePointDetail::MakeBuffer(count,stride,false,name);
+			if (ledger) ledger->Replace(target ? target->resource.get() : nullptr,candidate->resource.get(),charge(uint64_t(count)*stride));
+			target = std::move(candidate);
+		};
+		if (!pointLighting.constants) {
+			auto candidate = std::make_unique<ConstantBuffer>(ConstantBufferDesc<ParticlePointDetail::Parameters>(),"GPUParticles::PointLightingConstants");
+			if (ledger) ledger->Replace(nullptr,candidate->CB(),charge(sizeof(ParticlePointDetail::Parameters)));
+			pointLighting.constants = std::move(candidate);
+		}
+		if (!pointLighting.lights) replace(pointLighting.lights,LightLimitFix::MAX_LIGHTS,sizeof(LightLimitFix::LightData),"GPUParticles::PointLights");
+		if (!pointLighting.shadows) replace(pointLighting.shadows,LightLimitFix::MAX_LIGHTS,sizeof(LightLimitFix::ParticleShadow),"GPUParticles::PointShadows");
+		if (growRooms) { replace(pointLighting.rooms,roomCapacity,sizeof(LightLimitFix::ParticleRoom),"GPUParticles::PointRooms"); pointLighting.roomCapacity = roomCapacity; }
+		// Legacy occupies a validated prefix. Mesh evaluates per-fragment lamps and never reads center RGB.
+		if (centerCount && pointLighting.shader && (pointLighting.capacity != centerCount || !pointLighting.results)) {
+			pointLighting.results = ParticlePointDetail::MakeBuffer(centerCount,sizeof(float4),true,"GPUParticles::PointResults");
+			pointLighting.capacity = centerCount;
 		}
 		std::vector<LightLimitFix::ParticleShadow> shadows;
 		ID3D11ShaderResourceView* shadowMap{};
@@ -140,7 +184,7 @@ inline ID3D11ShaderResourceView* GPUParticles::UpdatePointLighting(ParticleLight
 		if (snapshot.clusterCameraValid) std::copy_n(snapshot.clusterSize,3,parameters.cluster);
 		parameters.cluster[3] = snapshot.clusteredCount;
 		parameters.counts[0] = snapshot.publication.count; parameters.counts[1] = roomCount;
-		parameters.counts[2] = bufferCapacity; parameters.counts[3] = snapshot.publication.frame;
+		parameters.counts[2] = std::max(centerCount, ribbonConsumer.available ? ribbonConsumer.pointCount : 0u); parameters.counts[3] = snapshot.publication.frame;
 		pointLighting.constants->Update(parameters);
 		auto* context = globals::d3d::context;
 		ParticlePointDetail::ComputeState restore(context);
@@ -148,18 +192,27 @@ inline ID3D11ShaderResourceView* GPUParticles::UpdatePointLighting(ParticleLight
 		ID3D11Buffer* clusterCamera = snapshot.clusterCameraValid ? snapshot.clusterCamera.get() : nullptr;
 		context->CSSetConstantBuffers(12,1,&clusterCamera);
 		ID3D11Buffer* shared[] = { globals::state->sharedDataCB->CB(),globals::state->featureDataCB->CB() }; context->CSSetConstantBuffers(5,2,shared);
-		ID3D11ShaderResourceView* views[] = { particleBuffer->srv.get(),pointLighting.lights->srv.get(),producer.lightIndexList->srv.get(),producer.lightGrid->srv.get(),pointLighting.shadows->srv.get(),pointLighting.rooms->srv.get(),shadowMap };
+		ID3D11ShaderResourceView* views[] = { particleBuffer ? particleBuffer->srv.get() : nullptr,pointLighting.lights->srv.get(),producer.lightIndexList->srv.get(),producer.lightGrid->srv.get(),pointLighting.shadows->srv.get(),pointLighting.rooms->srv.get(),shadowMap };
 		context->CSSetShaderResources(0,7,views);
-		auto* output = pointLighting.results->uav.get(); context->CSSetUnorderedAccessViews(0,1,&output,nullptr);
+		auto* output = centerCount && pointLighting.shader && particleBuffer && pointLighting.results ? pointLighting.results->uav.get() : nullptr; context->CSSetUnorderedAccessViews(0,1,&output,nullptr);
 		auto* sampler = linearClampSampler.get(); context->CSSetSamplers(0,1,&sampler);
 		context->CSSetShader(pointLighting.shader.get(),nullptr,0);
 		globals::profiler->BeginPass("GPUParticles::PointLighting");
-		const auto dispatch = ParticleLightState::PointDispatch(bufferCapacity);
-		context->Dispatch(dispatch.x,dispatch.y,1);
+		const auto dispatch = ParticleLightState::PointDispatch(centerCount);
+		if (output) context->Dispatch(dispatch.x,dispatch.y,1);
 		globals::profiler->EndPass();
-		frame.point = { true, frame.frame, 0, "available" };
-		return pointLighting.results->srv.get();
+		// One frozen snapshot and one shadow capture feed both independent outputs.
+		// Endpoint failure is caught inside its evaluator and never revokes the main result.
+		ID3D11UnorderedAccessView* noOutput=nullptr;context->CSSetUnorderedAccessViews(0,1,&noOutput,nullptr);
+		if (baselineInputs) EvaluateRibbonPointLighting(views,constants);
+		if (FAILED(globals::d3d::device->GetDeviceRemovedReason())) throw std::runtime_error("Point upload/dispatch device removed");
+		if (meshRequested) PublishMeshPointInputs(constants,views,sampler,frame.frame);
+		pointLighting.activeShadowMap = shadowMap;
+		frame.point = { output != nullptr || ribbonConsumer.pointReady || meshRequested, frame.frame, 0, "available" };
+		return output ? pointLighting.results->srv.get() : nullptr;
 	} catch (...) {
+		RevokeMeshPointInputs();
+		pointLighting.activeShadowMap = nullptr;
 		frame.point = { false, frame.frame, 0, failure };
 		frame.localShadow = { false, frame.frame, snapshot.shadowEpoch, "point_execution_failed" };
 		pointLighting.shadowCount = 0;

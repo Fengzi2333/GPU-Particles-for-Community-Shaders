@@ -3,6 +3,9 @@
 #include "Common/Math.hlsli"
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
+#if defined(DEFERRED_SURFACE_COMPOSITION)
+#	include "Common/SurfaceComposition.hlsli"
+#endif
 
 // [Per H. Christensen, Brent Burley 2015, "Approximate Reflectance Profiles for Efficient Subsurface Scattering"]
 // https://graphics.pixar.com/library/ApproxBSSRDF/paper.pdf
@@ -107,7 +110,11 @@ float4 BurleyNormalizedSS(uint2 DTid, float2 texCoord, float sssAmount, bool hum
 		float2 sampleUV = texCoord + uvOffset;
 		float2 clampedUV = clamp(sampleUV, float2(0.0f, 0.0f), float2(1.0f, 1.0f));
 		uint2 samplePixcoord = uint2(clampedUV * SharedData::BufferDim.xy);
+#if defined(DEFERRED_SURFACE_COMPOSITION)
+		float maskSample = SurfaceComposition::SubsurfaceAmount(MaskTexture[samplePixcoord].x);
+#else
 		float maskSample = MaskTexture[samplePixcoord].x;
+#endif
 		bool mask = maskSample > 1e-5f;
 
 		if (!mask)

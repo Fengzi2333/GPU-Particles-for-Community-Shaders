@@ -108,7 +108,7 @@ emitter INI 目录本身同样按这两条候选解析（`<游戏根>\Data\SKSE\
 形状只贡献默认 `Mode` 与自己的校验，不在解析器里留 `if (Type == "Box")`。
 
 ```
-Type = Sphere | Point | Box | Cone | Cylinder | PointCloud | Mesh(预留)
+Type = Sphere | Point | Box | Cone | Cylinder | PointCloud | Mesh
 ```
 
 | 键 | 语义 |
@@ -215,8 +215,7 @@ const bool surface = (mode & both) == both ? (GPUParticles_Rand(selectionSeed) <
 - 每 emitter 在 Emit pass 绑自己的点云到 `t0`，没有点云索引/共享表；
 - 缺文件或空文件：warn + 回退球体，不会把整团粒子塌到原点。
 
-Mesh 已保留枚举值与表项（`implemented = false`），解析时 warn + 回退 Sphere；
-将来加 `.obj` 面积加权采样时，只需新增一个 sampler 与加载器，不需要改本接口。
+`ShapeType::Mesh` 已于 `1-34-0`（2026-11-29）实现并完成当前已测环境实机验收，支持离线 `.nif`/`.obj` 与场景实时推模式 `VS Stream-Out` 表面面积加权发射；详情与 INI 扩展见 [Mesh 发射形状设计](./mesh-emission.md)。
 
 ### 2.4.1 点云 vs 网格模型：差在哪，要不要做 Mesh
 
@@ -252,9 +251,10 @@ Mesh 已保留枚举值与表项（`implemented = false`），解析时 warn + �
 
 - 静态形状（火柱、烟团、图案）用点云完全够，比 Mesh 便宜一个量级；
   只有「贴合会动的蒙皮模型」才非 Mesh 不可。
-- **不实现 Mesh**，也**不给 CSV 加法线列**。`ShapeType::Mesh = 5` 与表项
-  `implemented = false` 保留着（解析到 warn + 回退 Sphere），将来加形状仍是
-  「表里一行 + 一个 sampler + 一个 `case`」。
+- **2026-10-22 历史决策（当时暂缓）**：静态形状用点云，暂不实现 Mesh，也**不给 CSV 加法线列**，保留 `ShapeType::Mesh = 5`；它不是 [`RenderMode=Mesh`](./mesh-particles.md)。
+- **后续实施与验收已落档（2026-11-29，`1-34-0`）**：见 [Mesh 发射形状设计（方案一：推模式 `VS Stream-Out` + GPU 离屏刚体缓存）](./mesh-emission.md) 与 [实机验收记录](../issues/mesh-emission.md)；Phase 2 延后项（`BSEffectShader` 捕获、遮罩权重、子网格名过滤、封闭体内部 `Volume` 采样）见该文档 §12。
+- **未来实现不得另写模型导入器。** 复用现有 [MeshLoader](../../CommunityShaders/src/Features/GPUParticlesMeshLoader.h) 的资源解析、游戏线程 `Pump`、NIF `BSModelDB::Demand`／OBJ 解析与归一化校验。发射侧消费同一代的只读 [`Asset::Data`](../../CommunityShaders/src/Features/GPUParticlesMeshAsset.h) 顶点与索引；如需仅加载几何，在共用加载器增加窄入口，不另开 NIF／OBJ 解析、路径规则或缓存。禁止跨帧持有借来的引擎节点或 VB／IB。
+- **只补采样职责。** 在载入／换代时用同一网格建立面积加权的表面采样数据，出生时用发射器的世界变换；不依赖渲染材质、透明排序、摄像机或碰撞数据。封闭体积采样与蒙皮仍是独立范围，不能用表面点假装支持。验收需证明同一资产不重复导入、不同面积三角形的频率正确、换代不继续消费旧几何，且普通 Mesh 渲染和未启用的旧 INI 不变。
 - 如果将来只想要「厚度可控、不外溢的实心壳」而**不需要**跟随骨骼，
   便宜的中间方案是给 CSV 加法线列（6 列），把各向同性球抖动换成
   「沿法线向内偏移 0..thickness」：改 CSV 解析器 + 点云缓冲 stride
@@ -291,7 +291,7 @@ C++ 与 `GPUParticles.hlsli` 逐字段一致，offset/大小由 `static_assert` 
 ## 4. 已知限制
 
 - `PointCloud` 每帧随机采样（`Sequential` 时按帧内 spawnIndex 顺序），没有跨帧持久游标；
-- `Mesh` 未实现（枚举值与表项保留，解析到 warn + 回退 Sphere；取舍见 §2.4.1）；
+- `Mesh` 形状当前支持 `Surface`（及沿法线 `Jitter` 偏移），封闭体内部 `Volume` 采样与 `BSEffectShader` 捕获列为 Phase 2 拓展项，详见 [mesh-emission.md](./mesh-emission.md)；
 - 单点云上限 1M 点，超出截断；
 - `Cone` 的 `Surface` 只覆盖侧面，不含底面；
 - 形状只影响**出生位置**，不参与速度/碰撞；

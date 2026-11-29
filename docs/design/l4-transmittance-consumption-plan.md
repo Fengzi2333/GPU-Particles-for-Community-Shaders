@@ -1,5 +1,7 @@
 # L4 场景与粒子双端消费 Implementation Plan
 
+> 状态更新（2026-11-11）：当前用户已测环境阴影视觉验收完成，回报与证据见[实机记录](../issues/l4-transmittance-shadows.md)；不扩为 GPU性能、VR 或全部恢复路径已通过。后文保留实施合同及历史离线记录。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans task-by-task. Steps use checkbox syntax. 用户于2026-11-06明确选择“一次覆盖场景各类材质＋粒子方向光”，随后要求“执行”；不再询问是否只接地面或执行方式。
 
 **Goal:** 将阶段B的真实同帧透射场接入所有适用的太阳方向光路径，保持环境光、自发光、局部光及原生不透明阴影基线。
@@ -127,8 +129,8 @@
 6. 启用现有体积雾/光柱的用户再检查各自太阳散射（agent不代改实机设置）。用户选择保留原时间降噪：运动时雾颜色的遮光允许拖尾；总开关切换、重载或场失效后应撤销相关雾历史，恢复第一帧重建，再按原权重继续降噪。此历史颜色滞后不等于消费旧透射Field。
 7. 记录暖机后生产及各受影响材质/散射pass GPU耗时和异常截图；消费者采样成本在原pass内，不只看GPUParticles生产zone。未测性能/VR不填写通过；全屏帧率不能替代分项成本记录。
 
-以上是交付后的人工验证步骤，不是已执行记录。候选运行/源码增量的独立离线包验收已通过；正式命名包仍由同一seal执行逐项核对后交付。没有新增实机结论，不代跑游戏或部署。
+以上保留为完整人工验证清单，不代表全部项目均已逐项执行。用户于 2026-11-11 确认本次阴影视觉正确，具体范围见[实机记录](../issues/l4-transmittance-shadows.md)；GPU性能、VR及未逐项回报的路径仍不扩验。agent 不代跑游戏或部署。
 
-## 当前执行状态
+## 阶段 C 初次交付的历史离线记录
 
 Task1/fix1及Task2A表面/粒子实现均已独立Spec/Quality审查通过；父真实DLL、当时48项全局shader、完整35组回归含旧注入及源码恢复核对通过，空间散射前703项精确基线已冻结。用户已选择保留原雾时间降噪并接受动态遮光拖尾。Task2B初版审查未通过，fix1已修复失败输出撤销、编译失败锁存，并补非零falloff空间参考及LightScattering线程/实际dispatch等价证据；19个源码文件与79项审查ZIP已冻结，父CRC/SHA/currentbytes和Task1/2A保护核对通过，双路独立复审与最终跨任务集成只读审查均Spec/Quality通过，无确认缺陷；父fix1 DLL日志task-2b-parent-build-fix1.log:52确认TASK_BUILD_EXIT=0，未检出error/warning行。最终门禁批次七项均完成并seal：36组回归、主DLL、prepare/AIO、i18n、diff与48项shader全部通过，源码注入完整恢复。打包脚本经真实输入缺陷修复，父28项普通/优化测试与7项负对照通过，定点独立复审通过；旧失败封印批次原样保留，修复后从36组完整重跑，不复用旧记录。候选运行包52项/源码delta137项已独立验收，931项源码输入、390项产物及7receipt与seal一致。正式文件名为GPUParticles-Update-1-18-0-L4-consumption.zip与GPUParticles-source-delta-1-18-0.zip，由同一sealed批次生成并复核后提供；源码包是相对精确pre-C基线的delta，不是独立完整fork。不代表已部署/实机/VR/性能通过。按已确认范围连续执行；阶段B质量边界继续保留。

@@ -429,6 +429,62 @@ void SubsurfaceScattering::SaveSettings(json& o_json)
 	o_json = settings;
 }
 
+bool SubsurfaceScattering::SurfaceCompositionShadersReady() const noexcept
+{
+	return !loaded || (surfaceShadersReady && surfaceHorizontal && surfaceVertical && surfaceBurley);
+}
+
+uint64_t SubsurfaceScattering::SurfaceCompositionShaderBytes() const noexcept
+{
+	constexpr uint64_t nominalObjectBytes = 4096;
+	return (surfaceHorizontal ? nominalObjectBytes : 0) + (surfaceVertical ? nominalObjectBytes : 0) +
+		(surfaceBurley ? nominalObjectBytes : 0);
+}
+
+uint64_t SubsurfaceScattering::SurfaceCompositionShaderCandidateBytes() const noexcept
+{
+	return SurfaceCompositionShadersReady() ? 0 : 3 * uint64_t{ 4096 };
+}
+
+bool SubsurfaceScattering::PrepareSurfaceCompositionShaders(std::string& error) noexcept
+{
+	try {
+		error.clear();
+		if (SurfaceCompositionShadersReady()) return true;
+		if (surfaceCompilationAttempted) {
+			error = "Source-aware SSS compilation failed; explicit cache invalidation is required";
+			return false;
+		}
+		surfaceCompilationAttempted = true;
+		const auto compile = [](const char* direction) {
+			std::vector<std::pair<const char*, const char*>> defines;
+			if (direction) defines.push_back({ direction, "" });
+			defines.push_back({ "DEFERRED_SURFACE_COMPOSITION", "1" });
+			winrt::com_ptr<ID3D11ComputeShader> shader;
+			shader.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(
+				L"Data\\Shaders\\SubsurfaceScattering\\SeparableSSSCS.hlsl", defines, "cs_5_0")));
+			return shader;
+		};
+		auto horizontal = compile("HORIZONTAL");
+		auto vertical = compile(nullptr);
+		auto burley = compile("BURLEY");
+		if (!horizontal || !vertical || !burley) {
+			error = "Source-aware SSS kernels unavailable; original GBuffer must remain active";
+			return false;
+		}
+		Util::SetResourceName(horizontal.get(), "SubsurfaceScattering::SurfaceHorizontal");
+		Util::SetResourceName(vertical.get(), "SubsurfaceScattering::SurfaceVertical");
+		Util::SetResourceName(burley.get(), "SubsurfaceScattering::SurfaceBurley");
+		surfaceHorizontal = std::move(horizontal);
+		surfaceVertical = std::move(vertical);
+		surfaceBurley = std::move(burley);
+		surfaceShadersReady = true;
+		return true;
+	} catch (const std::exception& failure) { error = failure.what(); }
+	catch (...) { error = "Source-aware SSS preparation failed"; }
+	return false;
+}
+
 void SubsurfaceScattering::ClearShaderCache()
 {
 	if (prepassSS) {
@@ -447,6 +503,18 @@ void SubsurfaceScattering::ClearShaderCache()
 		burleySS->Release();
 		burleySS = nullptr;
 	}
+	InvalidateSurfaceCompositionShaders();
+}
+
+void SubsurfaceScattering::InvalidateSurfaceCompositionShaders() noexcept
+{
+	surfaceShadersReady = false;
+	surfaceCompilationAttempted = false;
+	if (!globals::deferred || !globals::deferred->RequiresSurfaceCompositionConsumer()) {
+		surfaceHorizontal = nullptr;
+		surfaceVertical = nullptr;
+		surfaceBurley = nullptr;
+	}
 }
 
 ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderPrepass()
@@ -460,6 +528,8 @@ ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderPrepass()
 
 ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderHorizontalBlur()
 {
+	if (globals::deferred && globals::deferred->RequiresSurfaceCompositionConsumer())
+		return surfaceHorizontal.get();
 	if (!horizontalSSBlur) {
 		logger::debug("Compiling horizontalSSBlur");
 		horizontalSSBlur = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\SubsurfaceScattering\\SeparableSSSCS.hlsl", { { "HORIZONTAL", "" } }, "cs_5_0");
@@ -469,6 +539,8 @@ ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderHorizontalBlur()
 
 ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderVerticalBlur()
 {
+	if (globals::deferred && globals::deferred->RequiresSurfaceCompositionConsumer())
+		return surfaceVertical.get();
 	if (!verticalSSBlur) {
 		logger::debug("Compiling verticalSSBlur");
 		verticalSSBlur = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\SubsurfaceScattering\\SeparableSSSCS.hlsl", {}, "cs_5_0");
@@ -478,6 +550,8 @@ ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderVerticalBlur()
 
 ID3D11ComputeShader* SubsurfaceScattering::GetComputeShaderBurley()
 {
+	if (globals::deferred && globals::deferred->RequiresSurfaceCompositionConsumer())
+		return surfaceBurley.get();
 	if (!burleySS) {
 		logger::debug("Compiling burleySS");
 		burleySS = (ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\SubsurfaceScattering\\SeparableSSSCS.hlsl", { { "BURLEY", "" } }, "cs_5_0");
