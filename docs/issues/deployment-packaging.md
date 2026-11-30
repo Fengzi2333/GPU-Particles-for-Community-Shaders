@@ -208,3 +208,40 @@ Shaders\GPUParticles\{GPUParticles.hlsli, RenderVS.hlsl, RenderPS.hlsl, Simulate
 
 设计与边界回链：[Mesh 粒子设计与实机步骤](../design/mesh-particles.md#11-用户实机步骤与证据边界)。
 
+---
+
+## 15. Release Addon 打包硬规则（2026-11-29）
+
+### 15.1 事故回顾（`GPUParticles-1-34-0-Release` 配 CS 1.9.1.0）
+
+- **现象**：启动游戏后 `GPUParticles.ini 1-34-0` 虽能加载，但粒子渲染编译失败（`the feature will not draw`），同时原生物体 `Lighting.hlsl` 出现 552 个变体编译错误：
+  - `Lighting.hlsl(2239)`: `error X3004: undeclared identifier 'ShadowSampling::GetWorldShadowWithVolume'`（552 次）
+  - `GPUParticles/ParticleDirectionalLighting.hlsli(26)`: `error X3004: undeclared identifier 'ShadowSampling::GetLightingShadowWithVolume'`（2 次）
+  - `GPUParticles/ParticleSceneFog.hlsli(11)`: `error X1507: failed to open source file: 'ExponentialHeightFog/ExponentialHeightFog.hlsli'`（2 次）
+- **根因**：
+  1. **公共头文件漏打包**：`GPUParticles-1-34-0-Release.zip` 携带了 fork 修改过的 `Lighting.hlsl`，却未携带它所依赖的 fork 新增/修改公共头 `Shaders\Common\ShadowSampling.hlsli`、`GPUParticlesTransmittance.hlsli`、`GPUParticlesTransmittanceQuery.hlsli`。
+  2. **可选 feature 缺少宏门控**：`ParticleSceneFog.hlsli` 与 `MeshOpaqueFog.hlsli` 直接 `#include` / 调用了 `ExponentialHeightFog`（用户环境未安装 EHF：`ExponentialHeightFog.ini failed to load, feature disabled`），未按 `EXP_HEIGHT_FOG` 门控。
+  3. **基础 CS 版本混装**：fork 基于 CS **1.9.0**，包内 `CommunityShaders.dll` 覆盖 1.9.1 DLL 后导致 `1.9.0 DLL + 1.9.1 基础 shader + 部分 fork shader` 混跑。
+- **临时修复（已离线验证，待实机复验）**：
+  - [ParticleSceneFog.hlsli](../../CommunityShaders/features/GPUParticles/Shaders/GPUParticles/ParticleSceneFog.hlsli) 与 [MeshOpaqueFog.hlsli](../../CommunityShaders/features/GPUParticles/Shaders/GPUParticles/MeshOpaqueFog.hlsli) 补齐 `#if defined(EXP_HEIGHT_FOG)` 门控；C++ 侧 4 处编译点按 `globals::features::exponentialHeightFog.loaded` 动态传入 `EXP_HEIGHT_FOG`。
+  - [cs-build-gpuparticles-addon.bat](../../tools/cs-build-gpuparticles-addon.bat) 补齐上述 3 个 `Common` 头文件的校验与拷贝。
+  - 从干净 `--stage-only` 目录打出 `GPUParticles-1-34-0-Release-Hotfix.zip`（116 文件 / 6,100,720 B / SHA-256 `3CD65644D0D36F2267C2407FC97164089EBC7F58642D64FC891B851842F29FF5`），`cs-check-shaders.bat` 全矩阵 2153 项 `FAILED=0`。
+
+### 15.2 后续 Release 打包 4 条硬规则
+
+1. **修改/新增文件的传递完整性（防漏文件）**
+   - 包内携带的任意 shader（含 `Lighting.hlsl`、`DeferredCompositeCS.hlsl` 等）只要直接或间接 `#include` 了相对上游 `extern\CommunityShaders` 有修改或新增的文件，该文件**必须**一并打入 Release 包。
+   - 打包前必须跑一次「**包内 `#include` 闭包 vs 上游 diff**」校验：凡被引用到、相对上游有改动/新增、却既不在包内又未被对应 feature 宏门控的文件，直接阻断打包。
+   - 对 `package/Shaders/` 下其余被 fork 改过但未入包的文件（如 `DistantTree.hlsl`、`Effect.hlsl`、`ISVolumetricLightingGenerateCS.hlsl`、`Particle.hlsl`、`RunGrass.hlsl`、`Water.hlsl`），必须在发布清单中明确是否随本包分发。
+2. **可选 Feature 零硬依赖（防缺 feature 炸编译）**
+   - Addon 不捆绑其他独立 feature（`ExponentialHeightFog`、`IBL`、`Skylighting`、`VolumetricShadows` 等）。所有随包 shader **严禁**无条件 `#include` 或调用可选 feature 的符号。
+   - **双端门控**：HLSL 侧用对应宏（如 `#if defined(EXP_HEIGHT_FOG)`）包住 `#include` 与调用并在未定义时退回中性值/原版路径；C++ 侧所有 `Util::CompileShader` 调用点按 `globals::features::<name>.loaded` 动态传入该宏。
+   - 发布前必须跑通 `tools\cs-check-shaders.bat` 全矩阵并确认 `FAILED=0`。
+3. **基础 CS 版本绑定契约（防跨版本混装）**
+   - Addon 会替换 `CommunityShaders.dll` 及部分核心 shader，强绑定其基于的上游 CS 版本（当前 fork 为 **1.9.0**）。
+   - 每次 Release 须在发布说明中明确要求的基础 CS 版本；未做上游对齐前，不宣称支持跨版本（如 1.9.1）混装。
+4. **打包源洁净度与交付清单**
+   - Release ZIP 必须直接从通过 `cs-build-task.bat` + `cs-prepare-shaders.bat` + `cs-check-shaders.bat` 的 `--stage-only` 干净目录生成，**禁止**直接压缩平时测试用的 `build\ALL\gpuparticles-addon`（避免混入历史 `.zip` 或测试探针）。
+   - 每次交付须记录：ZIP 完整路径、文件总数、字节数、SHA-256，以及当前是「仅离线验证」还是「已实机验证」。
+
+

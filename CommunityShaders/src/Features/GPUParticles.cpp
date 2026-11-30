@@ -6330,6 +6330,8 @@ void GPUParticles::CreateShaders()
 	// The features are loaded before the resources are set up, so their state is final
 	// by the time the shaders are compiled.
 	std::vector<std::pair<const char*, const char*>> lightingDefines{ { "GPUPARTICLES_SCENE_VOLUMETRIC_FOG", "1" } };
+	if (globals::features::exponentialHeightFog.loaded)
+		lightingDefines.push_back({ "EXP_HEIGHT_FOG", nullptr });
 	if (globals::features::ibl.loaded)
 		lightingDefines.push_back({ "IBL", nullptr });
 	if (globals::features::screenSpaceGI.loaded)
@@ -9387,6 +9389,7 @@ void GPUParticles::Draw()
 					volumeRenderer.compilationAttempted = true;
 					try {
 						std::vector<std::pair<const char*, const char*>> defines{ { "GPUPARTICLES_SCENE_VOLUMETRIC_FOG", "1" } };
+						if (globals::features::exponentialHeightFog.loaded) defines.push_back({ "EXP_HEIGHT_FOG", nullptr });
 						if (settings.TransparentMotionVectors) defines.emplace_back("GPUPARTICLES_TRANSPARENT_MOTION", "1");
 						if (globals::features::ibl.loaded) defines.push_back({ "IBL", nullptr });
 						if (globals::features::screenSpaceGI.loaded) defines.push_back({ "SSGI", nullptr });

@@ -28,6 +28,7 @@ float3 MeshOpaqueApplyFog(float3 linearColor, float3 viewPosition, float3 camera
         fogColor=ImageBasedLighting::GetFogIBLColor(fogColor);
 #endif
     float3 color=Color::IrradianceToGamma(linearColor);
+#if defined(EXP_HEIGHT_FOG)
     if (SharedData::exponentialHeightFogSettings.enabled) {
         // Current CS EHF uses projected clip.w, not t17. It needs no depth
         // prepass or private-depth SRV; never sample the unauthorized t19 volume.
@@ -35,7 +36,9 @@ float3 MeshOpaqueApplyFog(float3 linearColor, float3 viewPosition, float3 camera
         if (!ExponentialHeightFog::ShouldDisableVanillaFog()) color=lerp(color,fogColor,fogFactor);
         // Preserve CS opaque caller semantics, including the API's weighted RGB.
         color=lerp(color,exponentialFog.rgb,exponentialFog.w);
-    } else {
+    } else
+#endif
+    {
         color=lerp(color,fogColor,fogFactor);
     }
     return Color::IrradianceToLinear(color);

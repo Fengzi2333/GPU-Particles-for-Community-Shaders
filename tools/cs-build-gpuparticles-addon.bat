@@ -46,6 +46,9 @@ if not exist "%SRC%\Shaders\Common\SurfaceComposition.hlsli" goto MISSING_SOURCE
 if not exist "%SRC%\Shaders\Common\SurfaceCompositionBridge.hlsl" goto MISSING_SOURCE
 if not exist "%SRC%\Shaders\Common\LightingVertexInterface.hlsli" goto MISSING_SOURCE
 if not exist "%SRC%\Shaders\Common\LocalLightReceiver.hlsli" goto MISSING_SOURCE
+if not exist "%SRC%\Shaders\Common\ShadowSampling.hlsli" goto MISSING_SOURCE
+if not exist "%SRC%\Shaders\Common\GPUParticlesTransmittance.hlsli" goto MISSING_SOURCE
+if not exist "%SRC%\Shaders\Common\GPUParticlesTransmittanceQuery.hlsli" goto MISSING_SOURCE
 rem The particle point shader and native consumers must see the same cluster helper.
 for %%F in (Common.hlsli LightLimitFix.hlsli ClusterCullingCS.hlsl) do (
     fc /b "%SRC%\Shaders\LightLimitFix\%%F" "%~dp0..\CommunityShaders\features\Light Limit Fix\Shaders\LightLimitFix\%%F" >nul
@@ -67,7 +70,7 @@ if errorlevel 8 goto FAILED
 robocopy "%SRC%\Shaders\LightLimitFix" "%STAGE%\Shaders\LightLimitFix" Common.hlsli LightLimitFix.hlsli ClusterCullingCS.hlsl /R:1 /W:1 /NFL /NDL /NP /NJH /NJS >> "%LOG%" 2>&1
 if errorlevel 8 goto FAILED
 rem Native surface source and consumer adapters must match the DLL; default paths remain protected by the gate.
-robocopy "%SRC%\Shaders\Common" "%STAGE%\Shaders\Common" SurfaceMetallicRoughness.hlsli SurfaceComposition.hlsli SurfaceCompositionBridge.hlsl LightingVertexInterface.hlsli LocalLightReceiver.hlsli /R:1 /W:1 /NFL /NDL /NP /NJH /NJS >> "%LOG%" 2>&1
+robocopy "%SRC%\Shaders\Common" "%STAGE%\Shaders\Common" SurfaceMetallicRoughness.hlsli SurfaceComposition.hlsli SurfaceCompositionBridge.hlsl LightingVertexInterface.hlsli LocalLightReceiver.hlsli ShadowSampling.hlsli GPUParticlesTransmittance.hlsli GPUParticlesTransmittanceQuery.hlsli /R:1 /W:1 /NFL /NDL /NP /NJH /NJS >> "%LOG%" 2>&1
 if errorlevel 8 goto FAILED
 robocopy "%SRC%\Shaders" "%STAGE%\Shaders" Lighting.hlsl DeferredCompositeCS.hlsl /R:1 /W:1 /NFL /NDL /NP /NJH /NJS >> "%LOG%" 2>&1
 if errorlevel 8 goto FAILED

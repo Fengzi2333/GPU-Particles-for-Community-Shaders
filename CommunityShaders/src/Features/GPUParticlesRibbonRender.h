@@ -29,6 +29,7 @@ void GPUParticles::PrepareRibbonConsumerResources()
   candidate.crossVertex=compileVertex({{"GPUPARTICLES_RIBBON_RENDER","1"},{"GPUPARTICLES_SORTED_LIST","1"},{"GPUPARTICLES_CROSS_BILLBOARD","1"}});
   GPUParticlesReloadTrace::Mark("PrepareRibbonConsumerResources.compile.crossVertex.after");
   std::vector<std::pair<const char*,const char*>> lighting{{"GPUPARTICLES_RIBBON_RENDER","1"},{"GPUPARTICLES_SCENE_VOLUMETRIC_FOG","1"}};
+  if(globals::features::exponentialHeightFog.loaded)lighting.push_back({"EXP_HEIGHT_FOG",nullptr});
   if(globals::features::ibl.loaded)lighting.push_back({"IBL",nullptr});
   if(globals::features::screenSpaceGI.loaded)lighting.push_back({"SSGI",nullptr});
   if(globals::features::volumetricShadows.loaded)lighting.push_back({"VOLUMETRIC_SHADOWS",nullptr});

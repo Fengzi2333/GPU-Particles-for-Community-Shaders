@@ -391,6 +391,7 @@ void GPUParticles::PrepareMeshResources()
         for (bool ribbon : {false,true}) {
             if (ribbon && std::none_of(neededKinds.begin(),neededKinds.end(),[](uint32_t kind){return (kind&2)!=0;})) continue;
             uint32_t key = 0; std::vector<std::pair<const char*,const char*>> defines{{"GPUPARTICLES_SCENE_VOLUMETRIC_FOG","1"}};
+            if (globals::features::exponentialHeightFog.loaded) defines.push_back({"EXP_HEIGHT_FOG",nullptr});
             if (settings.TransparentMotionVectors) defines.push_back({"GPUPARTICLES_TRANSPARENT_MOTION","1"});
             const auto feature = [&](bool enabled,const char* name,uint32_t bit) {if(enabled){key|=bit;defines.push_back({name,nullptr});}};
             feature(ribbon,"GPUPARTICLES_RIBBON_RENDER",1);
