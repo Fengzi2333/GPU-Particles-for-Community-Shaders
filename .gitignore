@@ -544,5 +544,4 @@ build/
 /_*.md
 /_*.txt
 /_*.ps1
-*summary*
-
+/NewMod-summary_*
