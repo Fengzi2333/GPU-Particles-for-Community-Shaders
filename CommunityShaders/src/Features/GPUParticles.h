@@ -16,6 +16,11 @@ struct GPUParticlesMeshMainRuntime;
 namespace GPUParticlesMesh::Integration { class PointLedger; }
 namespace GPUParticlesSunShadow { struct Runtime; }
 #include "GPUParticlesFrameLifecycle.h"
+#include "GPUParticlesAPI.h"
+#include "GPUParticlesRuntimeKernel.h"
+#include "GPUParticlesBinderCore.h"
+#include "GPUParticlesDynamicAtlas.h"
+#include "GPUParticlesBatching.h"
 #include "GPUParticlesMaterial.h"
 #include "GPUParticlesVolumeRenderer.h"
 #include "GPUParticlesTransmittance.h"
@@ -30,6 +35,7 @@ namespace GPUParticlesSunShadow { struct Runtime; }
 #include <filesystem>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 /**
@@ -291,6 +297,35 @@ public:
 		float3 padding;
 	};
 	STATIC_ASSERT_ALIGNAS_16(ParticleData);
+
+	static constexpr uint32_t kDefaultDynamicSuperblocks = 256u;
+	static constexpr uint32_t kMaxDynamicInstances = 256u;
+
+	struct alignas(16) ClearSlabData
+	{
+		uint32_t slotBase = 0;
+		uint32_t quota = 0;
+		uint32_t deadCountIndex = 0;
+		uint32_t resetDeadCount = 0;
+	};
+	static_assert(sizeof(ClearSlabData) == 16);
+
+	struct alignas(16) EmitBatchedCBData
+	{
+		uint32_t totalSpawns = 0;
+		uint32_t prefixCount = 0;
+		uint32_t frameIndex = 0;
+		uint32_t padding = 0;
+	};
+	static_assert(sizeof(EmitBatchedCBData) == 16);
+
+	struct alignas(16) SimulateBatchedCBData
+	{
+		float deltaTime = 0.0f;
+		uint32_t activeChunkCount = 0;
+		uint32_t padding[2]{};
+	};
+	static_assert(sizeof(SimulateBatchedCBData) == 16);
 
 	/** @brief Per frame constants. Mirrors the PerFrameCB block in SimulateCS.hlsl. */
 	struct PerFrameData
@@ -2042,6 +2077,26 @@ public:
 	 * meaningful; only the binding and the following are gone.
 	 */
 	void ReleaseShadowAnchorFollow();
+	void OnSceneReset();
+	void OnMainMenuOpened();
+	void GameLoaded() override;
+	void LoadBindings();
+	void UpdateBinderForFrame(float a_simDt, bool a_paused);
+	void OnBinderClear();
+	void OnBinderObjectLoaded(RE::TESObjectREFR* a_ref, bool a_loaded);
+	void OnBinderAnimEvent(uint32_t a_rawHandle, std::string_view a_eventTag, bool a_isPlayer);
+	bool IsControlPlaneReady() const noexcept;
+	uint64_t ApiSpawnInstance(const GPUParticlesSpawnDesc* a_desc) noexcept;
+	bool ApiSetDynamicOverrides(uint64_t a_token, const GPUParticlesDynamicOverrides* a_overrides) noexcept;
+	bool ApiTriggerBurst(uint64_t a_token, uint32_t a_count) noexcept;
+	bool ApiStopInstance(uint64_t a_token, bool a_drain) noexcept;
+	bool PapyrusPlayOneShot(std::string_view a_preset, RE::TESObjectREFR* a_target, std::string_view a_nodeName, float a_duration);
+	bool PapyrusPlayOneShotAtPosition(std::string_view a_preset, float a_x, float a_y, float a_z, float a_duration);
+	bool PapyrusAttach(std::string_view a_preset, RE::TESObjectREFR* a_target, std::string_view a_nodeName, std::string_view a_tag);
+	bool PapyrusDetach(RE::TESObjectREFR* a_target, std::string_view a_tag, bool a_drain);
+	bool PapyrusTriggerBurst(RE::TESObjectREFR* a_target, std::string_view a_tag, int32_t a_count);
+	static const GPUParticlesAPI_v1* GetAPI() noexcept;
+	static bool RegisterPapyrusFunctions(RE::BSScript::IVirtualMachine* a_vm);
 
 private:
 	void RetireMeshSunShadowDiagnostics() noexcept;
@@ -3024,6 +3079,46 @@ private:
 	winrt::com_ptr<ID3D11ComputeShader> simulateCS;
 	/** @brief EmitCS.hlsl, refills the slots the simulation retired this frame. */
 	winrt::com_ptr<ID3D11ComputeShader> emitCS;
+	winrt::com_ptr<ID3D11ComputeShader> clearSlabCS;
+	eastl::unique_ptr<ConstantBuffer> clearSlabCB;
+	winrt::com_ptr<ID3D11ComputeShader> emitBatchedCS;
+	winrt::com_ptr<ID3D11ComputeShader> simulateBatchedCS;
+	winrt::com_ptr<ID3D11VertexShader> renderVSBatchedSlabs;
+	eastl::unique_ptr<ConstantBuffer> emitBatchedCB;
+	eastl::unique_ptr<ConstantBuffer> simulateBatchedCB;
+	eastl::unique_ptr<StructuredBuffer> dynamicSimDataBuffer;
+	eastl::unique_ptr<StructuredBuffer> dynamicEmitPrefixBuffer;
+	eastl::unique_ptr<StructuredBuffer> dynamicActiveSlabsBuffer;
+	eastl::unique_ptr<StructuredBuffer> dynamicRenderDataBuffer;
+	uint32_t dynamicSimDataCapacity = 0;
+	uint32_t dynamicEmitPrefixCapacity = 0;
+	uint32_t dynamicActiveSlabsCapacity = 0;
+	uint32_t dynamicRenderDataCapacity = 0;
+	std::vector<GPUParticlesBatch::InstanceSimData> dynamicSimDataScratch;
+	std::vector<GPUParticlesBatch::EmitPrefixEntry> dynamicEmitPrefixScratch;
+	std::vector<GPUParticlesBatch::ActiveSlabChunk> dynamicActiveSlabsScratch;
+	std::vector<EmitterRenderData> dynamicRenderDataScratch;
+	uint32_t dynamicTotalFastSpawns = 0;
+	GPUParticlesKernel::RuntimeKernel runtimeKernel{ kMaxDynamicInstances };
+	GPUParticlesAtlas::DynamicAtlasAllocator dynamicAtlas;
+	mutable std::mutex binderMutex;
+	std::vector<GPUParticlesBinder::BindingRule> binderRules;
+	GPUParticlesBinder::BindingScheduler binderScheduler;
+	std::unordered_set<GPUParticlesKernel::ActiveEffectKey, GPUParticlesKernel::ActiveEffectKeyHash> binderTrackedEffects;
+	std::unordered_set<std::string> binderActiveEnvTags;
+	std::unordered_set<std::string> binderActiveQuestTags;
+	std::atomic<bool> binderRehydrateRequested{ false };
+	float binderPollAccumulator = 0.0f;
+	bool binderAnimSinkAttached = false;
+	uint32_t dynamicSlotBase = 0;
+	uint32_t dynamicSuperblocks = 0;
+	uint32_t dynamicDeadCountBase = 0;
+	void ExecuteClearSlab(ID3D11DeviceContext* a_context, uint32_t a_slotBase, uint32_t a_quota, uint32_t a_deadCountIndex, bool a_resetDeadCount);
+	uint32_t ComputeStaticTotalSlots() const;
+	uint32_t ComputeDynamicSuperblocks(uint32_t a_staticSlots) const;
+	bool ResolveDynamicHostPosition(const GPUParticlesKernel::InstanceRecord& a_rec, float3& a_outPos) const;
+	void PrepareAndRunDynamicBatchedUpdate(ID3D11DeviceContext* a_context, float a_simDt, bool a_paused, const std::vector<GPUParticlesKernel::PendingSlabClear>& a_clears, bool a_fullWipe);
+	void DrawDynamicBatchedAdditive(ID3D11DeviceContext* a_context);
 	GPUParticlesMeshEmission::Runtime meshEmission;
 	GPUParticlesMeshSceneCapture::Manager meshSceneCapture;
 	std::vector<std::shared_ptr<GPUParticlesMeshEmission::Surface>> meshEmissionSurfaces;

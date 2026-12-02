@@ -192,7 +192,7 @@
   ③ 碰撞 → ④ 真体积渲染。
   **第 ① 项当前范围已完成**：接收光照、接收阴影与 `Emissive` 自发光已于 2026-10-29 经用户实机验收（1-13-4），见[验收记录](./issues/camera-space-saga.md#实机验收2026-10-29)。
   不再将 F2 或本轮光照异常列为当前阻塞；后续实现项由用户另行决定，不因本次落档自动启动。独立扩展边界见[光照设计](./design/particle-lighting.md)。
-- [ ] **Papyrus API（仅开发者层，后置）**：保留为后续接口任务，当前不优先实施。
+- [x] **运行期实例化内核与三层控制面（`1-36-0`）** —— ✅ **Phase A / A+ / B / C 已实现并于 2026-12-03 完成当前已测环境实机验收**：详见 [design/runtime-control-plane.md](./design/runtime-control-plane.md)（两级 Slab 主池 256×4096 + 单条规则 `"allowLargeQuota"`、四通道动态图集与解析快路径合批、版本化 C++ SKSE API `GPUParticlesAPI.h`、5 个托管 Papyrus 函数 `GPUParticles.psc`、零脚本 JSON 规则引擎 `Bindings/*.json` 及热重载清场；保留 VR、跨 DLL 第三方实机消费、全规则矩阵与性能未扩验）。
 - [x] 确定配置文件格式与 schema → **已定 INI**（原 JSON/INI 议题关闭）。
 - [x] 写文档：MVP 骨架蓝图（见 [design/mvp-blueprint.md](./design/mvp-blueprint.md)）。
 - [x] **落地 MVP 代码**：`GPUParticles` Feature 骨架 + "配置 → 模拟 → billboard" 最短闭环。

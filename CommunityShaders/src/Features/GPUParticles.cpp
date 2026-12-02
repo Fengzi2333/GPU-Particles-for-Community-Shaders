@@ -854,6 +854,36 @@ void GPUParticles::LoadEmitters(bool a_reloadAssets)
 
 	logger::info("[GPU Particles] Loaded {} emitter(s) from '{}', occupying {} pool slot(s)", emitters.size(), emitterDirectory.string(), nextSlot);
 
+	{
+		std::vector<GPUParticlesKernel::ArchetypeSummary> summaries;
+		summaries.reserve(emitters.size());
+		for (const auto& emitter : emitters) {
+			GPUParticlesKernel::ArchetypeSummary summary{};
+			summary.name = emitter.name;
+			summary.requestedQuota = emitter.maxParticles;
+			summary.quantizedQuota = GPUParticlesKernel::TwoLevelSlabAllocator::QuantizeQuota(emitter.maxParticles, false);
+			if (emitter.maxParticles > GPUParticlesKernel::TwoLevelSlabAllocator::kSuperblockSlots) {
+				logger::warn("[GPU Particles] Emitter '{}' MaxParticles={} exceeds 4096; dynamic bindings auto-clamp to 4096 by default (set \"allowLargeQuota\": true on a binding rule to allocate contiguous Superblocks)",
+					emitter.name, emitter.maxParticles);
+			}
+			summary.lifeMax = emitter.lifeMax;
+			summary.ribbonLifetime = emitter.ribbon.lifetime;
+			summary.needsAsyncAsset = (emitter.renderMode == RenderMode::Volume || emitter.renderMode == RenderMode::Mesh);
+			if (emitter.renderMode == RenderMode::CrossBillboard)
+				summary.subpoolDemand.crossSlots = emitter.maxParticles;
+			else if (emitter.renderMode == RenderMode::Ribbon)
+				summary.subpoolDemand.ribbonStreams = 1u;
+			else if (emitter.renderMode == RenderMode::Mesh)
+				summary.subpoolDemand.meshInstances = 1u;
+			if (emitter.contact.mode != GPUParticlesContact::Mode::Off)
+				summary.subpoolDemand.surfaceBounceSlots = emitter.maxParticles;
+			summaries.push_back(std::move(summary));
+		}
+		runtimeKernel.OnReloadEmitters(std::make_shared<const GPUParticlesKernel::ArchetypeRegistry>(std::move(summaries)));
+		if (a_reloadAssets)
+			LoadBindings();
+	}
+
 	// Re-resolve the panel's node attachments against the definitions that were just built.
 	// LoadEmitters() reconstructs every definition (capacity change, Reload Emitters, settings
 	// reload), so without this an attached emitter would silently fall back to the INI/player
@@ -2638,10 +2668,8 @@ uint32_t GPUParticles::UpdateBurst(EmitterDefinition& a_definition, float a_delt
  */
 uint32_t GPUParticles::ComputeTotalSlots() const
 {
-	uint32_t total = 0;
-	for (const auto& emitter : emitters)
-		if (emitter.quota != 0) total = std::max(total, emitter.slotBase + emitter.quota);
-	return total;
+	const uint32_t staticSlots = ComputeStaticTotalSlots();
+	return staticSlots + ComputeDynamicSuperblocks(staticSlots) * GPUParticlesKernel::TwoLevelSlabAllocator::kSuperblockSlots;
 }
 
 
@@ -3180,6 +3208,37 @@ void GPUParticles::DrawSettings()
 		GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Simulate and draw the loaded emitters.");
+
+	if (ImGui::CollapsingHeader("Runtime Control Plane")) {
+		ImGui::Text("ControlPlane=%s  Active/Draining=%u  FreeSuperblocks=%u/%u",
+			IsControlPlaneReady() ? "Ready" : "NotReady",
+			runtimeKernel.ActiveOrDrainingCount(),
+			runtimeKernel.Slabs().FreeSuperblockCount(),
+			runtimeKernel.Slabs().SuperblockCount());
+		{
+			std::lock_guard lock(binderMutex);
+			ImGui::Text("Binder: Rules=%zu  Dormant=%zu  Active=%zu",
+				binderRules.size(), binderScheduler.DormantCount(), binderScheduler.ActiveCount());
+		}
+		if (ImGui::Button("Reload Bindings")) {
+			LoadBindings();
+		}
+		if (!emitters.empty()) {
+			const auto& presetName = emitters.front().name;
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			if (ImGui::Button("PlayOneShot @ Player") && player) {
+				PapyrusPlayOneShot(presetName, player, "", 1.5f);
+			}
+			ImGui::SameLine();
+			if (ImGui::Button("Attach 'test_fx' @ Player") && player) {
+				PapyrusAttach(presetName, player, "", "test_fx");
+			}
+			ImGui::SameLine();
+			if (ImGui::Button("Detach 'test_fx'") && player) {
+				PapyrusDetach(player, "test_fx", true);
+			}
+		}
+	}
 
 	ImGui::SliderFloat("Scale", &settings.Scale, 0.1f, 4.0f, "%.2f");
 	if (ImGui::IsItemHovered())
@@ -5679,8 +5738,36 @@ void GPUParticles::OnSceneMeshDrawIndexed(ID3D11DeviceContext* a_context, void (
 	anchorProbePS = nullptr;
 }
 
+namespace
+{
+	class GPUParticlesMenuEventHandler final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+	{
+	public:
+		static void Register()
+		{
+			static GPUParticlesMenuEventHandler singleton;
+			static bool registered = false;
+			if (registered)
+				return;
+			if (auto* ui = globals::game::ui) {
+				ui->GetEventSource<RE::MenuOpenCloseEvent>()->AddEventSink(&singleton);
+				registered = true;
+			}
+		}
+
+		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+		{
+			if (a_event && a_event->opening && a_event->menuName == RE::MainMenu::MENU_NAME) {
+				globals::features::gpuParticles.OnMainMenuOpened();
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+}
+
 void GPUParticles::DataLoaded()
 {
+	GPUParticlesMenuEventHandler::Register();
 	(void)GPUParticlesNativeInputs::Inputs::Get().Install();
 	meshDataLoaded = true;
 	LoadEmitters(true);
@@ -5695,6 +5782,8 @@ void GPUParticles::DataLoaded()
 #include "GPUParticlesSunShadowRuntime.h"
 #include "GPUParticlesContactRuntime.h"
 #include "GPUParticlesScreenSpaceBounce.h"
+#include "GPUParticlesControlPlane.h"
+#include "GPUParticlesBinderRuntime.h"
 
 void GPUParticles::CreateParticleBuffer()
 {
@@ -5718,10 +5807,13 @@ void GPUParticles::CreateParticleBuffer()
 	// Read once per recreation so the buffers and their views agree on the size, and
 	// so a settings or emitter change cannot leave them out of step part way through
 	// the function.
-	const uint32_t totalSlots = ComputeTotalSlots();
+	const uint32_t staticSlots = ComputeStaticTotalSlots();
+	const uint32_t dynBlocks = ComputeDynamicSuperblocks(staticSlots);
+	const uint32_t totalSlots = staticSlots + dynBlocks * GPUParticlesKernel::TwoLevelSlabAllocator::kSuperblockSlots;
 	if (nativeContactSlots == 0) RetireNativeContact();
-	// One freelist head per emitter, see docs/particle-emission-pool.md section 3.4.
-	const uint32_t emitterCount = std::max<uint32_t>(1u, static_cast<uint32_t>(emitters.size()));
+	// One freelist head per emitter, plus dynamic instance heads.
+	const uint32_t staticEmitterCount = std::max<uint32_t>(1u, static_cast<uint32_t>(emitters.size()));
+	const uint32_t emitterCount = staticEmitterCount + (dynBlocks > 0 ? kMaxDynamicInstances : 0u);
 
 	if (totalSlots == 0) {
 		// Nothing to simulate: the emitter list is empty, or every emitter was
@@ -5735,6 +5827,10 @@ void GPUParticles::CreateParticleBuffer()
 		particleProbeStaging = nullptr;
 		bufferCapacity = 0;
 		bufferEmitterCount = static_cast<uint32_t>(emitters.size());
+		dynamicSlotBase = 0;
+		dynamicSuperblocks = 0;
+		dynamicDeadCountBase = emitterCount;
+		runtimeKernel.ConfigurePool(dynamicSlotBase, dynamicSuperblocks, dynamicDeadCountBase);
 		CreateCrossResources(); // Also releases all optional Cross objects when C=0.
 		particlePoolRebuildPending = false;
 		return;
@@ -5816,6 +5912,8 @@ void GPUParticles::CreateParticleBuffer()
 	eastl::vector<uint32_t> initialDeadCount(emitterCount, 0);
 	for (size_t i = 0; i < emitters.size(); i++)
 		initialDeadCount[i] = emitters[i].quota;
+	for (uint32_t slot = 0; slot < totalSlots - staticSlots; ++slot)
+		initialDeadList[staticSlots + slot] = slot & (GPUParticlesKernel::TwoLevelSlabAllocator::kSuperblockSlots - 1u);
 
 	D3D11_SUBRESOURCE_DATA deadCountData{};
 	deadCountData.pSysMem = initialDeadCount.data();
@@ -5913,7 +6011,11 @@ void GPUParticles::CreateParticleBuffer()
 	// The freelist head buffer has one entry per emitter, so its size is tracked
 	// separately from the slot count: an emitter added without the total changing still
 	// needs a head of its own.
-	bufferEmitterCount = emitterCount;
+	bufferEmitterCount = static_cast<uint32_t>(emitters.size());
+	dynamicSlotBase = staticSlots;
+	dynamicSuperblocks = dynBlocks;
+	dynamicDeadCountBase = staticEmitterCount;
+	runtimeKernel.ConfigurePool(dynamicSlotBase, dynamicSuperblocks, dynamicDeadCountBase);
 	CreateCrossResources();
 	if (meshRuntime && meshRuntime->mainAdditionalBytes) {
 		meshRuntime->matchedMain[0].copy_from(particleBuffer->resource.get());
@@ -6313,6 +6415,8 @@ void GPUParticles::CreateShaders()
 	// literally the same code that draws the unsorted list (docs/design/depth-sorting.md).
 	const std::vector<std::pair<const char*, const char*>> sortedDefines{ { "GPUPARTICLES_SORTED_LIST", "1" } };
 	renderVSSorted.attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderVS.hlsl", sortedDefines, "vs_5_0")));
+	const std::vector<std::pair<const char*, const char*>> batchedDefines{ { "GPUPARTICLES_BATCHED_SLABS", "1" } };
+	renderVSBatchedSlabs.attach(static_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\RenderVS.hlsl", batchedDefines, "vs_5_0")));
 
 	// The scene lighting. The SSGI feature, the volumetric shadow feature and the
 	// skylighting feature each contribute one term, and each is compiled in only when
@@ -6589,13 +6693,31 @@ void GPUParticles::CreateUpdateShaders()
 	try {
 	simulateCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SimulateCS.hlsl", {}, "cs_5_0")));
 	emitCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\EmitCS.hlsl", {}, "cs_5_0")));
+	clearSlabCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\ClearSlabCS.hlsl", {}, "cs_5_0")));
+	emitBatchedCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\EmitBatchedCS.hlsl", {}, "cs_5_0")));
+	simulateBatchedCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SimulateBatchedCS.hlsl", {}, "cs_5_0")));
+	if (!clearSlabCB) {
+		clearSlabCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<ClearSlabData>(), "GPUParticles::ClearSlabCB");
+	}
+	if (!emitBatchedCB) {
+		emitBatchedCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<EmitBatchedCBData>(), "GPUParticles::EmitBatchedCB");
+	}
+	if (!simulateBatchedCB) {
+		simulateBatchedCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<SimulateBatchedCBData>(), "GPUParticles::SimulateBatchedCB");
+	}
 	} catch (const std::exception& e) {
 		simulateCS = nullptr;
 		emitCS = nullptr;
+		clearSlabCS = nullptr;
+		emitBatchedCS = nullptr;
+		simulateBatchedCS = nullptr;
 		logger::error("[GPU Particles] Update shader compilation failed ({}); retry requires invalidation", e.what());
 	} catch (...) {
 		simulateCS = nullptr;
 		emitCS = nullptr;
+		clearSlabCS = nullptr;
+		emitBatchedCS = nullptr;
+		simulateBatchedCS = nullptr;
 	}
 }
 
@@ -7664,8 +7786,13 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 		const bool paused = globals::game::ui && globals::game::ui->GameIsPaused();
 		if (paused) GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 		if (nativeContact) ObserveNativeContactPause(paused);
+		const float simDt = paused ? 0.0f : (globals::game::deltaTime ? *globals::game::deltaTime : 0.0f);
+		UpdateBinderForFrame(simDt, paused);
+		std::vector<GPUParticlesKernel::PendingSlabClear> pendingKernelClears;
+		bool needKernelFullWipe = false;
+		runtimeKernel.ConsumeAndAdvance(simDt, paused, pendingKernelClears, needKernelFullWipe);
 		updateTiming = {};
-		updateTiming.deltaTimeAndTime = float2(paused ? 0.0f : (globals::game::deltaTime ? *globals::game::deltaTime : 0.0f), 0.0f);
+		updateTiming.deltaTimeAndTime = float2(simDt, 0.0f);
 		updateTiming.frameIndex = frameIndex++;
 		perFrameCB->Update(updateTiming);
 		PrepareMeshFrame();
@@ -7691,6 +7818,7 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 			if ((!paused || revokePausedContact) && particleBuffer && deadListBuffer && deadCountBuffer) {
 				GPUParticlesFrame::UpdateBindings bindings(globals::d3d::context,
 					{ particleBuffer->resource.get(), deadListBuffer->resource.get(), deadCountBuffer->resource.get(), crossStateBuffer ? crossStateBuffer->resource.get() : nullptr });
+				PrepareAndRunDynamicBatchedUpdate(globals::d3d::context, simDt, paused, pendingKernelClears, needKernelFullWipe);
 				if (paused) {
 					if (!PrepareNativeContactFrame(0.0f, true)) throw std::runtime_error("paused native collision range cannot be revoked");
 				} else {
@@ -7713,6 +7841,40 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 		frameLifecycle.Fail();
 		InvalidateRibbon(false);
 	}
+}
+
+void GPUParticles::OnSceneReset()
+{
+	OnBinderClear();
+	runtimeKernel.OnSceneReset();
+}
+
+void GPUParticles::OnMainMenuOpened()
+{
+	OnBinderClear();
+	runtimeKernel.OnMainMenuOpened();
+}
+
+void GPUParticles::ExecuteClearSlab(ID3D11DeviceContext* a_context, uint32_t a_slotBase, uint32_t a_quota, uint32_t a_deadCountIndex, bool a_resetDeadCount)
+{
+	if (!a_context || !clearSlabCS || !clearSlabCB || !particleBuffer || !deadListBuffer || !deadCountBuffer || a_quota == 0)
+		return;
+	ClearSlabData cbData{};
+	cbData.slotBase = a_slotBase;
+	cbData.quota = a_quota;
+	cbData.deadCountIndex = a_deadCountIndex;
+	cbData.resetDeadCount = a_resetDeadCount ? 1u : 0u;
+	clearSlabCB->Update(cbData);
+
+	ID3D11Buffer* cbs[1] = { clearSlabCB->CB() };
+	ID3D11UnorderedAccessView* uavs[3] = { particleBuffer->uav.get(), deadListBuffer->uav.get(), deadCountBuffer->uav.get() };
+	a_context->CSSetShader(clearSlabCS.get(), nullptr, 0);
+	a_context->CSSetConstantBuffers(0, 1, cbs);
+	a_context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+	a_context->Dispatch((a_quota + kThreadGroupSize - 1u) / kThreadGroupSize, 1u, 1u);
+
+	ID3D11UnorderedAccessView* nullUavs[3] = { nullptr, nullptr, nullptr };
+	a_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
 }
 
 bool GPUParticles::QueryFrameState(uint32_t a_frame, bool a_requireEarly, FrameState& a_result) const
@@ -9280,6 +9442,12 @@ void GPUParticles::Draw()
 			uint32_t instances = quota;
 			if (crossGeometry && !BindCrossDraw(quota, definition.cross.planeCount, instances)) continue;
 			if (spriteDepthDecision.drawSprites) context->DrawInstanced(4, instances, 0, 0);
+		}
+		if (spriteDepthDecision.drawSprites) {
+			context->OMSetBlendState(additiveDrawBlend, nullptr, 0xFFFFFFFF);
+			context->PSSetShader(clipProbeActive ? renderPSProbe.get() : renderPS.get(), nullptr, 0);
+			context->OMSetDepthStencilState(settings.DepthOcclusion && mainDSV ? occludeDepthStates[depthFuncIndex].get() : noDepthState, 0);
+			DrawDynamicBatchedAdditive(context);
 		}
 
 		// Then the alpha groups, one sorted draw per effective depth state. Additive

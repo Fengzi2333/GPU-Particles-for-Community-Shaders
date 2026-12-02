@@ -263,6 +263,8 @@ color *= fade;
 
 **配置优先 + Papyrus 屏蔽到开发者层**（详见 §9）：
 
+> **2026-12-02 控制面演进定案**：运行期实例化内核、声明式规则绑定（`Bindings\*.json`）、版本化 C++ SKSE Messaging API（`GPUParticlesAPI.h`）以及降级后的托管式 Papyrus 薄触发器（`GPUParticles.psc`）已完整重构并定案于 [runtime-control-plane.md](./runtime-control-plane.md)（待实现）；本节保留现有静态 `Emitters\*.ini` 原型格式说明。
+
 - 面向内容作者 / 普通用户：**纯 INI 配置**声明 emitter（位置 / 参数 / 外观 / 触发条件），零代码；
 - 面向开发者 / 高级作者：底层 Papyrus API 或直接 C++，不对外宣传。
 

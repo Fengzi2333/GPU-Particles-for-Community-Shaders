@@ -1,4 +1,5 @@
 #include "Deferred.h"
+#include "Features/GPUParticles.h"
 #include "Features/GPUParticlesContactPipeline.h"
 #include "Features/Upscaling.h"
 #include "FrameAnnotations.h"
@@ -142,6 +143,7 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 	case SKSE::MessagingInterface::kPreLoadGame:
 	case SKSE::MessagingInterface::kNewGame:
 		GPUParticlesContact::RevokeScene();
+		globals::features::gpuParticles.OnSceneReset();
 		break;
 	case SKSE::MessagingInterface::kPostLoadGame:
 		{
@@ -162,6 +164,19 @@ bool Load()
 
 	auto messaging = SKSE::GetMessagingInterface();
 	messaging->RegisterListener("SKSE", MessageHandler);
+	messaging->RegisterListener(nullptr, [](SKSE::MessagingInterface::Message* a_msg) {
+		if (!a_msg || a_msg->type != GPUPARTICLES_MSG_QUERY_INTERFACE || !a_msg->data ||
+			a_msg->dataLen < sizeof(GPUParticlesQueryInterfacePayload))
+			return;
+		auto* payload = static_cast<GPUParticlesQueryInterfacePayload*>(a_msg->data);
+		if (payload->structSize >= sizeof(GPUParticlesQueryInterfacePayload) &&
+			payload->requestedVersion == GPUPARTICLES_API_VERSION) {
+			payload->outApi = GPUParticles::GetAPI();
+		}
+	});
+	if (auto* papyrus = SKSE::GetPapyrusInterface()) {
+		papyrus->Register(GPUParticles::RegisterPapyrusFunctions);
+	}
 
 	globals::OnInit();
 	globals::ReInit();

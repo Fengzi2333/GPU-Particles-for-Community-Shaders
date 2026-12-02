@@ -1,0 +1,50 @@
+{
+  "rules": [
+    {
+      "id": "brazier_fire",
+      "kind": "ModelForm",
+      "preset": "fire_pillar",
+      "priority": "NearbyProp",
+      "modelPaths": ["brazier", "firepit"],
+      "activateDistance": 2400.0,
+      "deactivateDistance": 3000.0,
+      "allowLargeQuota": false
+    },
+    {
+      "id": "flame_cloak_effect",
+      "kind": "MagicEffect",
+      "preset": "fire_pillar",
+      "priority": "ActiveMagic",
+      "keywords": ["magiccloakfire"],
+      "playerOnly": false
+    },
+    {
+      "id": "weapon_swing_trail",
+      "kind": "AnimEvent",
+      "preset": "fire_pillar",
+      "priority": "CombatOneShotPlayer",
+      "animEvents": ["WeaponSwing"],
+      "nodeName": "Weapon",
+      "durationSeconds": 0.4,
+      "burstCount": 24,
+      "playerOnly": true
+    },
+    {
+      "id": "dungeon_ambient_fog",
+      "kind": "Environment",
+      "preset": "fire_pillar",
+      "priority": "DistantAmbient",
+      "interiorOnly": true
+    },
+    {
+      "id": "ritual_quest_beam",
+      "kind": "QuestState",
+      "preset": "fire_pillar",
+      "priority": "NearbyProp",
+      "questEditorId": "MQ101",
+      "stageMin": 10,
+      "stageMax": 200,
+      "worldPos": [0.0, 0.0, 0.0]
+    }
+  ]
+}

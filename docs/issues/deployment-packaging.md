@@ -244,4 +244,27 @@ Shaders\GPUParticles\{GPUParticles.hlsli, RenderVS.hlsl, RenderPS.hlsl, Simulate
    - Release ZIP 必须直接从通过 `cs-build-task.bat` + `cs-prepare-shaders.bat` + `cs-check-shaders.bat` 的 `--stage-only` 干净目录生成，**禁止**直接压缩平时测试用的 `build\ALL\gpuparticles-addon`（避免混入历史 `.zip` 或测试探针）。
    - 每次交付须记录：ZIP 完整路径、文件总数、字节数、SHA-256，以及当前是「仅离线验证」还是「已实机验证」。
 
+---
+
+## 16. MO2 USVFS 下着色器字节码缓存失效（weakly_canonical 穿透虚拟目录）
+
+- **时间**：2026-12-02
+- **现象**：用户每次重启游戏都会重新触发大面积 shader 编译。实机 `CommunityShaders.log` 显示磁盘缓存元数据校验本身正常（`Using dependency-validated disk cache (metadata unchanged)`），`BloodSplatter` / `Sky` / `ScreenSpaceGI` / `Skylighting` / `IBL` / `Upscaling` 等正常 `HIT`，但以下两类 shader 每次启动都无法读/写缓存：
+  - **`unavailable`**：126 个 `Lighting:Pixel`、全部 16 个 `GPUParticles\*.hlsl`，以及 `VolumetricShadows\DownsampleShadowCS.hlsl`、`LightLimitFix\ClusterCullingCS.hlsl`。
+  - **`compiled-without-persistence`**：30 个 `DistantTree` / `Grass` / `Particle` / `Effect` 与 `LightLimitFix\ClusterBuildingCS.hlsl`。
+- **根因**：[ShaderBytecodeCache.h](../../CommunityShaders/src/Utils/ShaderBytecodeCache.h) 的 `Detail::Canonical()` 调用了 `std::filesystem::weakly_canonical(std::filesystem::absolute(path))`。Windows 上 `weakly_canonical` 底层会调用 `GetFinalPathNameByHandleW` 解析真实物理路径，**直接穿透 MO2 的 USVFS 虚拟文件系统**：
+  - `includeRoot`（`Data\Shaders`）解析到 Stock Game 或基础 CS mod 的物理目录；
+  - 而位于独立 MO2 mod 文件夹（如 GPUParticles 增量包、`VolumetricShadows`、`LightLimitFix`）中的 `.hlsl` / `.hlsli` 被还原为 `...\mods\<ModName>\Shaders\...`。
+  - 随后的 `Detail::Within(path, root)` 逐段对比前缀失败并抛出异常：主 `.hlsl` 在独立 mod 文件夹时触发 `unavailable`（整文件跳过缓存）；基础目录内的 `.hlsl` `#include` 独立 mod 文件夹的头文件（如增量包覆盖的 `ShadowSampling.hlsli`）时将 `TrackingInclude::cacheable` 置为 `false`，触发 `compiled-without-persistence`（能编译但不落盘）。
+- **修复**：
+  1. [ShaderBytecodeCache.h](../../CommunityShaders/src/Utils/ShaderBytecodeCache.h) 中 `Detail::Canonical()` 改为词法规范化 `std::filesystem::absolute(path).lexically_normal()`（若路径非根目录且末尾带分隔符则取 `parent_path()`），在保留防 `..` 穿越能力的同时不穿透 USVFS 虚拟路径。
+  2. `Detail::CompilerIdentity()` 针对系统 DLL（`d3dcompiler_47.dll`）保留 `std::filesystem::weakly_canonical(file.path)`，保证磁盘已有缓存 key 的大小写兼容（`C:/Windows/System32/d3dcompiler_47.dll`）。
+  3. [shader_bytecode_cache_probe.cpp](../../tools/gpuparticles-regression/shader_bytecode_cache_probe.cpp) 新增 `redirected-mod-overlay` 回归用例，通过 NTFS Junction（`mklink /J`）把外部目录挂载进 `includeRoot\mod_overlay`，验证跨目录主 `.hlsl` 与跨目录 `#include` 均能正常落盘并二次命中（`hit`），同时原有的 `../external.hlsli` 越界用例仍被拒绝持久化。
+- **离线验证与交付**：
+  - `tools\gpuparticles-regression\run_shader_bytecode_cache_probe.ps1 -Run usvfs-fix-1`：`ASSERTIONS=982, ASSERTION_FAILURES=0, RUNNER_FAILURES=0`（`PASS`）。
+  - `tools\gpuparticles-regression\run_main_shader_cache_probe.ps1 -Run usvfs-fix-1`：`ASSERTIONS=1070, ASSERTION_FAILURES=0, RUNNER_FAILURES=0`（`PASS`）。
+  - `tools\cs-build-task.bat`：`TASK_BUILD_EXIT=0`，`Release\CommunityShaders.dll` 与 `aio\SKSE\Plugins\CommunityShaders.dll` SHA-256 一致（`47F7003D9532135451C02F4D46AE90DD64E7E48DB0645D82C43B9A3DEBF9D74A`）。
+  - 增量交付包：`CommunityShaders\build\ALL\GPUParticles-1-36-0-ShaderCache-USVFS-Fix-Delta.zip`（仅含 `SKSE/Plugins/CommunityShaders.dll`，`5,937,628` 字节，SHA-256 `9166D626E66C178F8F430DE6FF491B10F02354262592DE02139D54BDFDA09411`），覆盖在 `1-36-0`（Phase C 增量包）之上。
+  - **已实机验证通过**（2026-12-02 用户实机确认「shader 缓存：通过」）。该修复已合入最终 `1-36-0` 落档 DLL 增量包 `GPUParticles-1-36-0-BinderAllowLargeQuota-Delta.zip`（SHA-256 `E0A0B43791B010B4CEC417E6345E2E3FF6723EDC6C08E3E27F1E485754F01770`）。
+
 

@@ -1,0 +1,616 @@
+#pragma once
+
+#include <cstring>
+
+namespace GPUParticlesControlPlane
+{
+	inline uint32_t RefToRawHandle(RE::TESObjectREFR* a_ref) noexcept
+	{
+		if (!a_ref)
+			return 0u;
+		const auto handle = a_ref->CreateRefHandle();
+		return handle.native_handle();
+	}
+
+	inline RE::NiPointer<RE::TESObjectREFR> RawHandleToRef(uint32_t a_rawHandle) noexcept
+	{
+		if (a_rawHandle == 0u)
+			return nullptr;
+		static_assert(sizeof(RE::ObjectRefHandle) == sizeof(uint32_t));
+		RE::ObjectRefHandle handle{};
+		std::memcpy(&handle, &a_rawHandle, sizeof(uint32_t));
+		return handle.get();
+	}
+
+	inline bool ApiIsReady() noexcept
+	{
+		return globals::features::gpuParticles.IsControlPlaneReady();
+	}
+
+	inline uint64_t ApiSpawn(const GPUParticlesSpawnDesc* a_desc) noexcept
+	{
+		return globals::features::gpuParticles.ApiSpawnInstance(a_desc);
+	}
+
+	inline bool ApiOverrides(uint64_t a_token, const GPUParticlesDynamicOverrides* a_overrides) noexcept
+	{
+		return globals::features::gpuParticles.ApiSetDynamicOverrides(a_token, a_overrides);
+	}
+
+	inline bool ApiBurst(uint64_t a_token, uint32_t a_count) noexcept
+	{
+		return globals::features::gpuParticles.ApiTriggerBurst(a_token, a_count);
+	}
+
+	inline bool ApiStop(uint64_t a_token, bool a_drain) noexcept
+	{
+		return globals::features::gpuParticles.ApiStopInstance(a_token, a_drain);
+	}
+
+	inline bool PapyrusPlayOneShotFn(RE::StaticFunctionTag*, RE::BSFixedString a_preset, RE::TESObjectREFR* a_target, RE::BSFixedString a_nodeName, float a_duration)
+	{
+		return globals::features::gpuParticles.PapyrusPlayOneShot(
+			a_preset.c_str() ? a_preset.c_str() : "",
+			a_target,
+			a_nodeName.c_str() ? a_nodeName.c_str() : "",
+			a_duration);
+	}
+
+	inline bool PapyrusPlayOneShotAtPositionFn(RE::StaticFunctionTag*, RE::BSFixedString a_preset, float a_x, float a_y, float a_z, float a_duration)
+	{
+		return globals::features::gpuParticles.PapyrusPlayOneShotAtPosition(
+			a_preset.c_str() ? a_preset.c_str() : "",
+			a_x, a_y, a_z, a_duration);
+	}
+
+	inline bool PapyrusAttachFn(RE::StaticFunctionTag*, RE::BSFixedString a_preset, RE::TESObjectREFR* a_target, RE::BSFixedString a_nodeName, RE::BSFixedString a_tag)
+	{
+		return globals::features::gpuParticles.PapyrusAttach(
+			a_preset.c_str() ? a_preset.c_str() : "",
+			a_target,
+			a_nodeName.c_str() ? a_nodeName.c_str() : "",
+			a_tag.c_str() ? a_tag.c_str() : "");
+	}
+
+	inline bool PapyrusDetachFn(RE::StaticFunctionTag*, RE::TESObjectREFR* a_target, RE::BSFixedString a_tag, bool a_drain)
+	{
+		return globals::features::gpuParticles.PapyrusDetach(
+			a_target,
+			a_tag.c_str() ? a_tag.c_str() : "",
+			a_drain);
+	}
+
+	inline bool PapyrusTriggerBurstFn(RE::StaticFunctionTag*, RE::TESObjectREFR* a_target, RE::BSFixedString a_tag, int32_t a_count)
+	{
+		return globals::features::gpuParticles.PapyrusTriggerBurst(
+			a_target,
+			a_tag.c_str() ? a_tag.c_str() : "",
+			a_count);
+	}
+}
+
+uint32_t GPUParticles::ComputeStaticTotalSlots() const
+{
+	uint32_t total = 0;
+	for (const auto& emitter : emitters)
+		if (emitter.quota != 0)
+			total = std::max(total, emitter.slotBase + emitter.quota);
+	return total;
+}
+
+uint32_t GPUParticles::ComputeDynamicSuperblocks(uint32_t a_staticSlots) const
+{
+	const uint32_t capacity = GetParticleCapacity();
+	if (capacity < GPUParticlesKernel::TwoLevelSlabAllocator::kSuperblockSlots)
+		return 0u;
+	// Reserve up to kDefaultDynamicSuperblocks (16,384 slots = 1 MiB) while staying within kMaxParticleCapacity.
+	const uint32_t maxExtra = (kMaxParticleCapacity > a_staticSlots) ? (kMaxParticleCapacity - a_staticSlots) / GPUParticlesKernel::TwoLevelSlabAllocator::kSuperblockSlots : 0u;
+	return std::min(kDefaultDynamicSuperblocks, maxExtra);
+}
+
+bool GPUParticles::IsControlPlaneReady() const noexcept
+{
+	return loaded && settings.Enabled && dynamicSuperblocks > 0 && runtimeKernel.Archetypes().Snapshot()->Size() > 0;
+}
+
+uint64_t GPUParticles::ApiSpawnInstance(const GPUParticlesSpawnDesc* a_desc) noexcept
+{
+	try {
+		if (!IsControlPlaneReady() || !a_desc || a_desc->structSize < sizeof(GPUParticlesSpawnDesc) || !a_desc->presetName || a_desc->presetName[0] == '\0')
+			return GPUPARTICLES_INVALID_TOKEN;
+
+		GPUParticlesKernel::SpawnRequest req{};
+		req.presetName = a_desc->presetName;
+		switch (a_desc->hostKind) {
+		case GPUPARTICLES_HOST_OBJECT_REF:
+			req.hostKind = GPUParticlesKernel::HostKind::ObjectRefHandle;
+			break;
+		case GPUPARTICLES_HOST_OBJECT_NODE:
+			req.hostKind = GPUParticlesKernel::HostKind::ObjectRefNode;
+			break;
+		case GPUPARTICLES_HOST_ACTIVE_EFFECT:
+			req.hostKind = GPUParticlesKernel::HostKind::ActiveEffectTriple;
+			break;
+		default:
+			req.hostKind = GPUParticlesKernel::HostKind::WorldPosition;
+			break;
+		}
+		req.targetHandle = a_desc->targetRefHandle;
+		if (a_desc->nodeName && a_desc->nodeName[0] != '\0') {
+			req.nodeName = a_desc->nodeName;
+			req.nodeNameHash = GPUParticlesKernel::HashTag(req.nodeName);
+		}
+		req.effectKey = { a_desc->targetRefHandle, a_desc->effectUniqueId, a_desc->effectFormId };
+		if (a_desc->tag && a_desc->tag[0] != '\0') {
+			req.hasTag = true;
+			req.tagKey = { a_desc->targetRefHandle, GPUParticlesKernel::HashTag(a_desc->tag) };
+		}
+		req.worldPos[0] = a_desc->worldPos[0];
+		req.worldPos[1] = a_desc->worldPos[1];
+		req.worldPos[2] = a_desc->worldPos[2];
+		req.durationSeconds = a_desc->durationSeconds;
+		return runtimeKernel.SpawnInstanceSync(req);
+	} catch (...) {
+		return GPUPARTICLES_INVALID_TOKEN;
+	}
+}
+
+bool GPUParticles::ApiSetDynamicOverrides(uint64_t a_token, const GPUParticlesDynamicOverrides* a_overrides) noexcept
+{
+	try {
+		if (!IsControlPlaneReady() || !a_overrides || a_overrides->structSize < sizeof(GPUParticlesDynamicOverrides))
+			return false;
+		GPUParticlesKernel::DynamicOverrides ov{};
+		ov.rateScale = a_overrides->rateScale;
+		for (int i = 0; i < 4; ++i)
+			ov.colorTint[i] = a_overrides->colorTint[i];
+		ov.emissiveScale = a_overrides->emissiveScale;
+		for (int i = 0; i < 3; ++i)
+			ov.worldPos[i] = a_overrides->worldPos[i];
+		ov.hasWorldPos = (a_overrides->hasWorldPos != 0);
+		ov.active = (a_overrides->active != 0);
+		return runtimeKernel.EnqueueOverrides(a_token, ov);
+	} catch (...) {
+		return false;
+	}
+}
+
+bool GPUParticles::ApiTriggerBurst(uint64_t a_token, uint32_t a_count) noexcept
+{
+	try {
+		if (!IsControlPlaneReady())
+			return false;
+		return runtimeKernel.EnqueueBurst(a_token, a_count);
+	} catch (...) {
+		return false;
+	}
+}
+
+bool GPUParticles::ApiStopInstance(uint64_t a_token, bool a_drain) noexcept
+{
+	try {
+		if (!IsControlPlaneReady())
+			return false;
+		return runtimeKernel.EnqueueStop(a_token, a_drain);
+	} catch (...) {
+		return false;
+	}
+}
+
+bool GPUParticles::PapyrusPlayOneShot(std::string_view a_preset, RE::TESObjectREFR* a_target, std::string_view a_nodeName, float a_duration)
+{
+	if (!IsControlPlaneReady() || a_preset.empty() || !a_target)
+		return false;
+	const std::string presetStr(a_preset);
+	const std::string nodeStr(a_nodeName);
+	GPUParticlesSpawnDesc desc{};
+	desc.structSize = sizeof(desc);
+	desc.presetName = presetStr.c_str();
+	desc.hostKind = nodeStr.empty() ? GPUParticlesHostKind::GPUPARTICLES_HOST_OBJECT_REF : GPUParticlesHostKind::GPUPARTICLES_HOST_OBJECT_NODE;
+	desc.targetRefHandle = GPUParticlesControlPlane::RefToRawHandle(a_target);
+	desc.nodeName = nodeStr.empty() ? nullptr : nodeStr.c_str();
+	desc.durationSeconds = (a_duration > 0.0f) ? a_duration : 0.25f;
+	const uint64_t token = ApiSpawnInstance(&desc);
+	if (token == GPUPARTICLES_INVALID_TOKEN)
+		return false;
+	if (const auto* arch = runtimeKernel.Archetypes().Snapshot()->Find(presetStr)) {
+		if (arch->requestedQuota > 0) {
+			const uint32_t burstCount = std::min(arch->requestedQuota, 64u);
+			ApiTriggerBurst(token, burstCount);
+		}
+	}
+	return true;
+}
+
+bool GPUParticles::PapyrusPlayOneShotAtPosition(std::string_view a_preset, float a_x, float a_y, float a_z, float a_duration)
+{
+	if (!IsControlPlaneReady() || a_preset.empty())
+		return false;
+	const std::string presetStr(a_preset);
+	GPUParticlesSpawnDesc desc{};
+	desc.structSize = sizeof(desc);
+	desc.presetName = presetStr.c_str();
+	desc.hostKind = GPUParticlesHostKind::GPUPARTICLES_HOST_WORLD_POSITION;
+	desc.worldPos[0] = a_x;
+	desc.worldPos[1] = a_y;
+	desc.worldPos[2] = a_z;
+	desc.durationSeconds = (a_duration > 0.0f) ? a_duration : 0.25f;
+	const uint64_t token = ApiSpawnInstance(&desc);
+	if (token == GPUPARTICLES_INVALID_TOKEN)
+		return false;
+	if (const auto* arch = runtimeKernel.Archetypes().Snapshot()->Find(presetStr)) {
+		if (arch->requestedQuota > 0) {
+			ApiTriggerBurst(token, std::min(arch->requestedQuota, 64u));
+		}
+	}
+	return true;
+}
+
+bool GPUParticles::PapyrusAttach(std::string_view a_preset, RE::TESObjectREFR* a_target, std::string_view a_nodeName, std::string_view a_tag)
+{
+	if (!IsControlPlaneReady() || a_preset.empty() || !a_target || a_tag.empty())
+		return false;
+	const std::string presetStr(a_preset);
+	const std::string nodeStr(a_nodeName);
+	const std::string tagStr(a_tag);
+	GPUParticlesSpawnDesc desc{};
+	desc.structSize = sizeof(desc);
+	desc.presetName = presetStr.c_str();
+	desc.hostKind = nodeStr.empty() ? GPUParticlesHostKind::GPUPARTICLES_HOST_OBJECT_REF : GPUParticlesHostKind::GPUPARTICLES_HOST_OBJECT_NODE;
+	desc.targetRefHandle = GPUParticlesControlPlane::RefToRawHandle(a_target);
+	desc.nodeName = nodeStr.empty() ? nullptr : nodeStr.c_str();
+	desc.tag = tagStr.c_str();
+	desc.durationSeconds = -1.0f;
+	return ApiSpawnInstance(&desc) != GPUPARTICLES_INVALID_TOKEN;
+}
+
+bool GPUParticles::PapyrusDetach(RE::TESObjectREFR* a_target, std::string_view a_tag, bool a_drain)
+{
+	if (!IsControlPlaneReady() || !a_target || a_tag.empty())
+		return false;
+	const GPUParticlesKernel::TagKey key{
+		GPUParticlesControlPlane::RefToRawHandle(a_target),
+		GPUParticlesKernel::HashTag(a_tag) };
+	runtimeKernel.EnqueueStopByTag(key, a_drain);
+	return true;
+}
+
+bool GPUParticles::PapyrusTriggerBurst(RE::TESObjectREFR* a_target, std::string_view a_tag, int32_t a_count)
+{
+	if (!IsControlPlaneReady() || !a_target || a_tag.empty())
+		return false;
+	const GPUParticlesKernel::TagKey key{
+		GPUParticlesControlPlane::RefToRawHandle(a_target),
+		GPUParticlesKernel::HashTag(a_tag) };
+	const uint32_t targetRaw = key.targetHandle;
+	for (const auto& rec : runtimeKernel.Instances()) {
+		if (rec.state == GPUParticlesKernel::InstanceState::Active && rec.hasTag &&
+			rec.tagKey.targetHandle == targetRaw && rec.tagKey.tagHash == key.tagHash) {
+			uint32_t count = a_count > 0 ? static_cast<uint32_t>(a_count) : 32u;
+			return runtimeKernel.EnqueueBurst(rec.token, count);
+		}
+	}
+	return false;
+}
+
+const GPUParticlesAPI_v1* GPUParticles::GetAPI() noexcept
+{
+	static const GPUParticlesAPI_v1 kApi{
+		GPUPARTICLES_API_VERSION,
+		sizeof(GPUParticlesAPI_v1),
+		&GPUParticlesControlPlane::ApiIsReady,
+		&GPUParticlesControlPlane::ApiSpawn,
+		&GPUParticlesControlPlane::ApiOverrides,
+		&GPUParticlesControlPlane::ApiBurst,
+		&GPUParticlesControlPlane::ApiStop
+	};
+	return &kApi;
+}
+
+bool GPUParticles::RegisterPapyrusFunctions(RE::BSScript::IVirtualMachine* a_vm)
+{
+	if (!a_vm)
+		return false;
+	a_vm->RegisterFunction("PlayOneShot", "GPUParticles", GPUParticlesControlPlane::PapyrusPlayOneShotFn);
+	a_vm->RegisterFunction("PlayOneShotAtPosition", "GPUParticles", GPUParticlesControlPlane::PapyrusPlayOneShotAtPositionFn);
+	a_vm->RegisterFunction("Attach", "GPUParticles", GPUParticlesControlPlane::PapyrusAttachFn);
+	a_vm->RegisterFunction("Detach", "GPUParticles", GPUParticlesControlPlane::PapyrusDetachFn);
+	a_vm->RegisterFunction("TriggerBurst", "GPUParticles", GPUParticlesControlPlane::PapyrusTriggerBurstFn);
+	logger::info("[GPU Particles] Registered 5 Papyrus native global functions on script 'GPUParticles'");
+	return true;
+}
+
+bool GPUParticles::ResolveDynamicHostPosition(const GPUParticlesKernel::InstanceRecord& a_rec, float3& a_outPos) const
+{
+	if (a_rec.hostKind == GPUParticlesKernel::HostKind::WorldPosition || a_rec.overrides.hasWorldPos) {
+		a_outPos = float3(a_rec.overrides.worldPos[0], a_rec.overrides.worldPos[1], a_rec.overrides.worldPos[2]);
+		return true;
+	}
+	auto ref = GPUParticlesControlPlane::RawHandleToRef(a_rec.targetHandle);
+	if (!ref)
+		return false;
+
+	if (a_rec.hostKind == GPUParticlesKernel::HostKind::ObjectRefNode && !a_rec.nodeName.empty()) {
+		RE::NiAVObject* root = nullptr;
+		if (auto* player = RE::PlayerCharacter::GetSingleton(); ref.get() == player) {
+			// Symmetric 1P/3P skeleton resolution (1-33-4).
+			const bool thirdPerson = player->Is3rdPersonVisible();
+			root = player->Get3D(!thirdPerson);
+			if (!root)
+				root = player->Get3D(thirdPerson);
+		} else {
+			root = ref->Get3D();
+		}
+		if (root) {
+			if (auto* node = root->GetObjectByName(a_rec.nodeName)) {
+				const auto& p = node->world.translate;
+				a_outPos = float3(p.x, p.y, p.z);
+				return true;
+			}
+		}
+	}
+
+	const auto p = ref->GetPosition();
+	a_outPos = float3(p.x, p.y, p.z);
+	return true;
+}
+
+void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
+	ID3D11DeviceContext* a_context,
+	float a_simDt,
+	bool a_paused,
+	const std::vector<GPUParticlesKernel::PendingSlabClear>& a_clears,
+	bool a_fullWipe)
+{
+	if (!a_context || !particleBuffer || !deadListBuffer || !deadCountBuffer)
+		return;
+
+	if (clearSlabCS && clearSlabCB) {
+		if (a_fullWipe && dynamicSuperblocks > 0) {
+			ExecuteClearSlab(a_context, dynamicSlotBase,
+				dynamicSuperblocks * GPUParticlesKernel::TwoLevelSlabAllocator::kSuperblockSlots,
+				dynamicDeadCountBase, false);
+		}
+		for (const auto& clear : a_clears) {
+			ExecuteClearSlab(a_context, clear.slotBase, clear.quota, clear.deadCountIndex, clear.resetDeadCount);
+		}
+	}
+
+	dynamicSimDataScratch.clear();
+	dynamicEmitPrefixScratch.clear();
+	dynamicActiveSlabsScratch.clear();
+	dynamicRenderDataScratch.clear();
+	dynamicTotalFastSpawns = 0;
+
+	if (dynamicSuperblocks == 0 || runtimeKernel.ActiveOrDrainingCount() == 0)
+		return;
+
+	// Build dense slot-indexed InstanceSimData & EmitterRenderData arrays for live instances.
+	const auto& instances = runtimeKernel.Instances();
+	const uint32_t instanceCapacity = static_cast<uint32_t>(instances.size());
+	dynamicSimDataScratch.resize(instanceCapacity);
+	dynamicRenderDataScratch.resize(instanceCapacity);
+
+	std::vector<GPUParticlesKernel::PendingSlabClear> hostLostClears;
+	auto& mutableInstances = runtimeKernel.MutableInstances();
+
+	for (uint32_t slot = 0; slot < instanceCapacity; ++slot) {
+		auto& rec = mutableInstances[slot];
+		if (rec.state != GPUParticlesKernel::InstanceState::Active && rec.state != GPUParticlesKernel::InstanceState::Draining)
+			continue;
+
+		float3 worldPos{};
+		if (!ResolveDynamicHostPosition(rec, worldPos)) {
+			if (rec.state == GPUParticlesKernel::InstanceState::Active) {
+				runtimeKernel.MarkHostLost(rec.token, hostLostClears);
+			}
+			if (rec.hasLastWorldPos) {
+				worldPos = float3(rec.lastWorldPos[0], rec.lastWorldPos[1], rec.lastWorldPos[2]);
+			} else {
+				continue;
+			}
+		}
+
+		const float3 prevPos = rec.hasLastWorldPos ? float3(rec.lastWorldPos[0], rec.lastWorldPos[1], rec.lastWorldPos[2]) : worldPos;
+		rec.lastWorldPos[0] = worldPos.x;
+		rec.lastWorldPos[1] = worldPos.y;
+		rec.lastWorldPos[2] = worldPos.z;
+		rec.hasLastWorldPos = true;
+
+		// Find matching EmitterDefinition for appearance/shape parameters.
+		const EmitterDefinition* def = nullptr;
+		for (const auto& e : emitters) {
+			if (e.name == rec.presetName) {
+				def = &e;
+				break;
+			}
+		}
+		if (!def)
+			continue;
+
+		uint32_t spawnCount = 0;
+		if (rec.state == GPUParticlesKernel::InstanceState::Active && rec.overrides.active && !a_paused && a_simDt > 0.0f) {
+			const float effectiveRate = std::max(0.0f, def->spawnRate * rec.overrides.rateScale);
+			rec.spawnAccumulator += effectiveRate * a_simDt;
+			const uint32_t rateSpawns = static_cast<uint32_t>(rec.spawnAccumulator);
+			rec.spawnAccumulator -= static_cast<float>(rateSpawns);
+			spawnCount = std::min(rateSpawns, def->maxSpawnPerFrame) + rec.pendingBurstCount;
+			rec.pendingBurstCount = 0;
+			spawnCount = std::min(spawnCount, rec.slab.quota);
+		}
+
+		auto& sim = dynamicSimDataScratch[slot];
+		sim.positionAndRadius[0] = worldPos.x;
+		sim.positionAndRadius[1] = worldPos.y;
+		sim.positionAndRadius[2] = worldPos.z;
+		sim.positionAndRadius[3] = def->radius;
+		sim.prevPositionAndSpread[0] = prevPos.x;
+		sim.prevPositionAndSpread[1] = prevPos.y;
+		sim.prevPositionAndSpread[2] = prevPos.z;
+		sim.prevPositionAndSpread[3] = def->spread;
+		sim.directionAndSpeedMin[0] = def->direction.x;
+		sim.directionAndSpeedMin[1] = def->direction.y;
+		sim.directionAndSpeedMin[2] = def->direction.z;
+		sim.directionAndSpeedMin[3] = def->speedMin;
+		sim.gravityAndSpeedMax[0] = def->gravity.x;
+		sim.gravityAndSpeedMax[1] = def->gravity.y;
+		sim.gravityAndSpeedMax[2] = def->gravity.z;
+		sim.gravityAndSpeedMax[3] = def->speedMax;
+		sim.lifeAndShapeBias[0] = def->lifeMin;
+		sim.lifeAndShapeBias[1] = def->lifeMax;
+		sim.lifeAndShapeBias[2] = def->shape.surfaceBias;
+		sim.lifeAndShapeBias[3] = def->shape.height;
+		sim.halfExtentsAndJitter[0] = def->shape.halfExtents.x;
+		sim.halfExtentsAndJitter[1] = def->shape.halfExtents.y;
+		sim.halfExtentsAndJitter[2] = def->shape.halfExtents.z;
+		sim.halfExtentsAndJitter[3] = def->shape.jitter;
+		sim.slotParams[0] = rec.slab.slotBase;
+		sim.slotParams[1] = rec.slab.quota;
+		sim.slotParams[2] = slot;
+		sim.slotParams[3] = dynamicDeadCountBase + slot;
+		sim.shapeParams[0] = static_cast<uint32_t>(def->shape.type);
+		sim.shapeParams[1] = def->shape.mode;
+		sim.shapeParams[2] = spawnCount;
+		sim.overrides[0] = rec.overrides.rateScale;
+		sim.overrides[1] = rec.overrides.emissiveScale;
+		sim.overrides[2] = (rec.state == GPUParticlesKernel::InstanceState::Active && rec.overrides.active) ? 1.0f : 0.0f;
+
+		auto& rd = dynamicRenderDataScratch[slot];
+		for (uint32_t k = 0; k < 4; ++k) {
+			rd.sizeKeys[k] = float4(def->sizeKeys[k] * settings.Scale, 0.0f, 0.0f, 0.0f);
+			rd.colorKeys[k] = float4(
+				def->colorKeys[k].x * rec.overrides.colorTint[0],
+				def->colorKeys[k].y * rec.overrides.colorTint[1],
+				def->colorKeys[k].z * rec.overrides.colorTint[2],
+				def->colorKeys[k].w * rec.overrides.colorTint[3]);
+		}
+		rd.position = float4(worldPos.x, worldPos.y, worldPos.z, 0.0f);
+		rd.softParams = float4(def->softness, def->softenNearFade, 0.0f, 0.0f);
+		rd.slotParams = uint4(def->textureIndex, slot, rec.slab.slotBase, rec.slab.quota);
+		rd.uvScale = float4(def->uvScale.x, def->uvScale.y, 0.0f, 0.0f);
+		rd.materialBaseOpacity = float4(def->material.baseColor[0], def->material.baseColor[1], def->material.baseColor[2], def->material.opacity);
+		rd.materialEmission = float4(def->material.emissionColor[0], def->material.emissionColor[1], def->material.emissionColor[2],
+			def->material.emissionStrength * rec.overrides.emissiveScale);
+		rd.materialParams = float4(def->material.opticalDepth,
+			static_cast<float>(GPUParticlesMaterial::SourceFlags(def->material, def->textureIndex != kNoTexture)), 0.0f, 0.0f);
+		rd.materialTextureIndices = uint4(def->materialTextureIndices[0], def->materialTextureIndices[1],
+			def->materialTextureIndices[2], def->materialTextureIndices[3]);
+	}
+
+	if (clearSlabCS && clearSlabCB) {
+		for (const auto& clear : hostLostClears) {
+			ExecuteClearSlab(a_context, clear.slotBase, clear.quota, clear.deadCountIndex, clear.resetDeadCount);
+		}
+	}
+
+	std::vector<uint32_t> dedicatedSlots;
+	dynamicTotalFastSpawns = GPUParticlesBatch::BatchFrameBuilder::BuildEmitPrefixTable(
+		dynamicSimDataScratch, dynamicEmitPrefixScratch, dedicatedSlots);
+	GPUParticlesBatch::BatchFrameBuilder::BuildActiveSlabTable(
+		dynamicSimDataScratch, dynamicActiveSlabsScratch);
+
+	if (dynamicActiveSlabsScratch.empty())
+		return;
+
+	auto ensureDynamicBuffer = [](eastl::unique_ptr<StructuredBuffer>& a_buf, uint32_t& a_cap, uint32_t a_needed, UINT a_stride, const char* a_name) {
+		if (a_needed == 0)
+			return false;
+		if (!a_buf || a_cap < a_needed) {
+			const uint32_t newCap = std::max(a_needed, std::max(64u, a_cap * 2u));
+			D3D11_BUFFER_DESC desc{};
+			desc.Usage = D3D11_USAGE_DYNAMIC;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+			desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+			desc.StructureByteStride = a_stride;
+			desc.ByteWidth = newCap * a_stride;
+			a_buf = eastl::make_unique<StructuredBuffer>(desc, newCap, a_name);
+			a_buf->CreateSRV();
+			a_cap = newCap;
+		}
+		return a_buf && a_buf->SRV();
+	};
+
+	try {
+		if (!ensureDynamicBuffer(dynamicSimDataBuffer, dynamicSimDataCapacity, instanceCapacity, sizeof(GPUParticlesBatch::InstanceSimData), "GPUParticles::DynamicSimData"))
+			return;
+		dynamicSimDataBuffer->Update(dynamicSimDataScratch.data(), dynamicSimDataScratch.size() * sizeof(GPUParticlesBatch::InstanceSimData));
+
+		if (!ensureDynamicBuffer(dynamicActiveSlabsBuffer, dynamicActiveSlabsCapacity, static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), sizeof(GPUParticlesBatch::ActiveSlabChunk), "GPUParticles::DynamicActiveSlabs"))
+			return;
+		dynamicActiveSlabsBuffer->Update(dynamicActiveSlabsScratch.data(), dynamicActiveSlabsScratch.size() * sizeof(GPUParticlesBatch::ActiveSlabChunk));
+
+		if (!ensureDynamicBuffer(dynamicRenderDataBuffer, dynamicRenderDataCapacity, instanceCapacity, sizeof(EmitterRenderData), "GPUParticles::DynamicRenderData"))
+			return;
+		dynamicRenderDataBuffer->Update(dynamicRenderDataScratch.data(), dynamicRenderDataScratch.size() * sizeof(EmitterRenderData));
+
+		if (dynamicTotalFastSpawns > 0 && !dynamicEmitPrefixScratch.empty()) {
+			if (ensureDynamicBuffer(dynamicEmitPrefixBuffer, dynamicEmitPrefixCapacity, static_cast<uint32_t>(dynamicEmitPrefixScratch.size()), sizeof(GPUParticlesBatch::EmitPrefixEntry), "GPUParticles::DynamicEmitPrefix")) {
+				dynamicEmitPrefixBuffer->Update(dynamicEmitPrefixScratch.data(), dynamicEmitPrefixScratch.size() * sizeof(GPUParticlesBatch::EmitPrefixEntry));
+			}
+		}
+	} catch (const std::exception& e) {
+		logger::warn("[GPU Particles] Dynamic batch buffer upload failed: {}", e.what());
+		dynamicActiveSlabsScratch.clear();
+		return;
+	}
+
+	if (a_paused || a_simDt <= 0.0f)
+		return;
+
+	ID3D11UnorderedAccessView* uavs[3] = { particleBuffer->uav.get(), deadListBuffer->uav.get(), deadCountBuffer->uav.get() };
+	a_context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+
+	if (dynamicTotalFastSpawns > 0 && emitBatchedCS && emitBatchedCB && dynamicEmitPrefixBuffer && dynamicEmitPrefixBuffer->SRV()) {
+		EmitBatchedCBData emitCb{ dynamicTotalFastSpawns, static_cast<uint32_t>(dynamicEmitPrefixScratch.size()), updateTiming.frameIndex, 0u };
+		emitBatchedCB->Update(emitCb);
+		ID3D11Buffer* cbs[1] = { emitBatchedCB->CB() };
+		ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->SRV(), dynamicEmitPrefixBuffer->SRV() };
+		a_context->CSSetShader(emitBatchedCS.get(), nullptr, 0);
+		a_context->CSSetConstantBuffers(0, 1, cbs);
+		a_context->CSSetShaderResources(0, 2, srvs);
+		a_context->Dispatch((dynamicTotalFastSpawns + kThreadGroupSize - 1u) / kThreadGroupSize, 1u, 1u);
+	}
+
+	if (simulateBatchedCS && simulateBatchedCB) {
+		SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), { 0u, 0u } };
+		simulateBatchedCB->Update(simCb);
+		ID3D11Buffer* cbs[1] = { simulateBatchedCB->CB() };
+		ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->SRV(), dynamicActiveSlabsBuffer->SRV() };
+		a_context->CSSetShader(simulateBatchedCS.get(), nullptr, 0);
+		a_context->CSSetConstantBuffers(0, 1, cbs);
+		a_context->CSSetShaderResources(0, 2, srvs);
+		a_context->Dispatch(static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), 1u, 1u);
+	}
+
+	ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+	ID3D11UnorderedAccessView* nullUavs[3] = { nullptr, nullptr, nullptr };
+	a_context->CSSetShaderResources(0, 2, nullSrvs);
+	a_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+}
+
+void GPUParticles::DrawDynamicBatchedAdditive(ID3D11DeviceContext* a_context)
+{
+	if (!a_context || dynamicActiveSlabsScratch.empty() || !renderVSBatchedSlabs || !renderPS ||
+		!particleBuffer || !dynamicActiveSlabsBuffer || !dynamicActiveSlabsBuffer->SRV() ||
+		!dynamicRenderDataBuffer || !dynamicRenderDataBuffer->SRV())
+		return;
+
+	ID3D11ShaderResourceView* prevPsRenderData = emitterRenderDataBuffer ? emitterRenderDataBuffer->SRV() : nullptr;
+	ID3D11ShaderResourceView* dynPsRenderData[] = { dynamicRenderDataBuffer->SRV() };
+	a_context->PSSetShaderResources(1, 1, dynPsRenderData);
+
+	a_context->VSSetShader(renderVSBatchedSlabs.get(), nullptr, 0);
+	ID3D11ShaderResourceView* vsViews[3] = {
+		particleBuffer->srv.get(),
+		dynamicActiveSlabsBuffer->SRV(),
+		dynamicRenderDataBuffer->SRV() };
+	a_context->VSSetShaderResources(0, 3, vsViews);
+
+	const uint32_t totalInstances = static_cast<uint32_t>(dynamicActiveSlabsScratch.size()) * GPUParticlesBatch::kSlabChunkSize;
+	a_context->DrawInstanced(4, totalInstances, 0, 0);
+
+	ID3D11ShaderResourceView* nullVsViews[3] = { nullptr, nullptr, nullptr };
+	a_context->VSSetShaderResources(0, 3, nullVsViews);
+	a_context->PSSetShaderResources(1, 1, &prevPsRenderData);
+}

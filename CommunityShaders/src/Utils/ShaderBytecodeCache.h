@@ -51,7 +51,16 @@ namespace Util::ShaderBytecodeCache
 
 		inline std::filesystem::path Canonical(const std::filesystem::path& path)
 		{
-			return std::filesystem::weakly_canonical(std::filesystem::absolute(path));
+			// Do NOT call std::filesystem::weakly_canonical here: on Windows it invokes
+			// GetFinalPathNameByHandleW, which penetrates MO2 USVFS and resolves files
+			// from separate mod folders to physical paths outside Data\Shaders, causing
+			// Within() to reject them ("unavailable" / "compiled-without-persistence").
+			// Lexical normalization resolves '.' and '..' against the logical absolute
+			// path, preserving traversal protection while staying inside the USVFS view.
+			auto normalized = std::filesystem::absolute(path).lexically_normal();
+			if (normalized.has_relative_path() && normalized.filename().empty())
+				normalized = normalized.parent_path();
+			return normalized;
 		}
 
 		struct HashAlgorithm
@@ -157,7 +166,7 @@ namespace Util::ShaderBytecodeCache
 				path.resize(count);
 				LockedInput file;
 				file.Open(path);
-				return PathText(file.path) + ":" + Hash(file.bytes.data(), file.bytes.size());
+				return PathText(std::filesystem::weakly_canonical(file.path)) + ":" + Hash(file.bytes.data(), file.bytes.size());
 			}();
 			return identity;
 		}

@@ -16,30 +16,13 @@ StructuredBuffer<ParticleData> particles : register(t0);
 StructuredBuffer<float4> GPUParticles_PointResults : register(t3);
 
 #if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_VISIBLE_LIST)
-// The list of slots this draw reads, indexed by SV_InstanceID. The entries are global
-// pool slots.
-//
-// Two producers, one shape, so the draw differs only in which buffer is bound here:
-//   GPUPARTICLES_SORTED_LIST   the depth sorted list the sort passes build
-//                               (docs/design/depth-sorting.md), used by the alpha and
-//                               premultiplied emitters, which need the sprites in back
-//                               to front order.
-//   GPUPARTICLES_VISIBLE_LIST  the compacted survivor list CullCS.hlsl builds. That
-//                               path is disabled (docs/design/culling-indirect.md
-//                               section 20.16) and is kept for a possible restore.
-//
-// The C++ side compiles this file with the define that matches the pass it runs, so
-// the list buffer itself is always bound at t1.
 StructuredBuffer<uint> GPUParticles_ParticleList : register(t1);
+#elif defined(GPUPARTICLES_BATCHED_SLABS)
+StructuredBuffer<uint2> GPUParticles_ActiveSlabs : register(t1);
 #endif
 
-#if defined(GPUPARTICLES_SORTED_LIST)
-// The per emitter data of every emitter that takes part in the grouped draw.
-//
-// The grouped draw renders several emitters at once, so there is no per emitter
-// constant buffer to read: the particle knows which emitter it belongs to, and the
-// emitter's curves are looked up here. The per emitter path (the additive one, and
-// the disabled cull path) keeps using the constant buffer below.
+#if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_BATCHED_SLABS)
+// The per emitter / instance render data of every participant in the grouped draw.
 StructuredBuffer<EmitterRenderData> emitterRenderData : register(t2);
 #endif
 #endif // !GPUPARTICLES_TRANSMITTANCE_SURFACE_VS
@@ -231,6 +214,9 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	if (instanceID >= listCount) return empty;
 #endif
 	uint slotIndex = GPUParticles_ParticleList[instanceID];
+#elif defined(GPUPARTICLES_BATCHED_SLABS)
+	uint2 slabEntry = GPUParticles_ActiveSlabs[instanceID >> 6u];
+	uint slotIndex = slabEntry.x + (instanceID & 63u);
 #else
 	uint slotIndex = emitter.slotBase + instanceID;
 #endif
@@ -243,7 +229,7 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	ParticleData particle = particles[slotIndex];
 
 	float t = saturate(particle.life / max(particle.maxLife, 1e-5));
-#if defined(GPUPARTICLES_SORTED_LIST)
+#if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_BATCHED_SLABS)
 	// The grouped draw has no per emitter constant buffer: the emitter's curves and
 	// its origin come out of the render data, indexed by the particle's emitter.
 	EmitterRenderData renderData = emitterRenderData[particle.emitterIndex];

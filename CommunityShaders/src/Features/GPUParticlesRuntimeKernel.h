@@ -1,0 +1,1076 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace GPUParticlesKernel
+{
+	using InstanceToken = uint64_t;
+	inline constexpr InstanceToken kInvalidToken = 0;
+
+	inline constexpr uint32_t TokenSlot(InstanceToken a_token) noexcept
+	{
+		return static_cast<uint32_t>(a_token & 0xFFFFFFFFull);
+	}
+
+	inline constexpr uint32_t TokenGeneration(InstanceToken a_token) noexcept
+	{
+		return static_cast<uint32_t>(a_token >> 32);
+	}
+
+	inline constexpr InstanceToken MakeToken(uint32_t a_generation, uint32_t a_slot) noexcept
+	{
+		return (static_cast<uint64_t>(a_generation) << 32) | static_cast<uint64_t>(a_slot);
+	}
+
+	struct SubpoolDemand
+	{
+		uint32_t crossSlots = 0;
+		uint32_t ribbonStreams = 0;
+		uint32_t meshInstances = 0;
+		uint32_t surfaceBounceSlots = 0;
+		uint32_t sceneMeshCaptureTargets = 0;
+		uint32_t sceneLights = 0;
+	};
+
+	struct SubpoolLimits
+	{
+		uint32_t crossSlots = 0;
+		uint32_t ribbonStreams = 0;
+		uint32_t meshInstances = 0;
+		uint32_t surfaceBounceSlots = 0;
+		uint32_t sceneMeshCaptureTargets = 8;
+		uint32_t sceneLights = 64;
+	};
+
+	struct SubpoolReservation
+	{
+		SubpoolDemand used{};
+		bool active = false;
+	};
+
+	class SubpoolArena
+	{
+	public:
+		void Configure(const SubpoolLimits& a_limits) noexcept
+		{
+			limits_ = a_limits;
+			used_ = {};
+		}
+
+		void Reset() noexcept
+		{
+			used_ = {};
+		}
+
+		bool TryReserve(const SubpoolDemand& a_demand, SubpoolReservation& a_out) noexcept
+		{
+			if (used_.crossSlots + a_demand.crossSlots > limits_.crossSlots ||
+				used_.ribbonStreams + a_demand.ribbonStreams > limits_.ribbonStreams ||
+				used_.meshInstances + a_demand.meshInstances > limits_.meshInstances ||
+				used_.surfaceBounceSlots + a_demand.surfaceBounceSlots > limits_.surfaceBounceSlots ||
+				used_.sceneMeshCaptureTargets + a_demand.sceneMeshCaptureTargets > limits_.sceneMeshCaptureTargets ||
+				used_.sceneLights + a_demand.sceneLights > limits_.sceneLights) {
+				return false;
+			}
+			used_.crossSlots += a_demand.crossSlots;
+			used_.ribbonStreams += a_demand.ribbonStreams;
+			used_.meshInstances += a_demand.meshInstances;
+			used_.surfaceBounceSlots += a_demand.surfaceBounceSlots;
+			used_.sceneMeshCaptureTargets += a_demand.sceneMeshCaptureTargets;
+			used_.sceneLights += a_demand.sceneLights;
+			a_out.used = a_demand;
+			a_out.active = true;
+			return true;
+		}
+
+		void Release(SubpoolReservation& a_res) noexcept
+		{
+			if (!a_res.active)
+				return;
+			used_.crossSlots -= std::min(used_.crossSlots, a_res.used.crossSlots);
+			used_.ribbonStreams -= std::min(used_.ribbonStreams, a_res.used.ribbonStreams);
+			used_.meshInstances -= std::min(used_.meshInstances, a_res.used.meshInstances);
+			used_.surfaceBounceSlots -= std::min(used_.surfaceBounceSlots, a_res.used.surfaceBounceSlots);
+			used_.sceneMeshCaptureTargets -= std::min(used_.sceneMeshCaptureTargets, a_res.used.sceneMeshCaptureTargets);
+			used_.sceneLights -= std::min(used_.sceneLights, a_res.used.sceneLights);
+			a_res = {};
+		}
+
+		const SubpoolDemand& Used() const noexcept { return used_; }
+		const SubpoolLimits& Limits() const noexcept { return limits_; }
+
+	private:
+		SubpoolLimits limits_{};
+		SubpoolDemand used_{};
+	};
+
+	struct SlabAllocation
+	{
+		uint32_t slotBase = 0;
+		uint32_t quota = 0;
+		uint32_t superblockIndex = 0;
+		uint32_t superblockCount = 1;
+		uint32_t subIndex = 0;
+		bool valid = false;
+	};
+
+	class TwoLevelSlabAllocator
+	{
+	public:
+		static constexpr uint32_t kSuperblockSlots = 4096u;
+		static constexpr std::array<uint32_t, 4> kSizeClasses = { 64u, 256u, 1024u, 4096u };
+
+		static constexpr uint32_t QuantizeQuota(uint32_t a_requested, bool a_allowMultiSuperblock = false) noexcept
+		{
+			if (a_requested == 0)
+				return 0;
+			if (a_requested <= kSuperblockSlots) {
+				for (uint32_t sc : kSizeClasses) {
+					if (a_requested <= sc)
+						return sc;
+				}
+				return kSuperblockSlots;
+			}
+			if (!a_allowMultiSuperblock)
+				return kSuperblockSlots;
+			if (a_requested > (UINT32_MAX - kSuperblockSlots))
+				return 0;
+			const uint32_t blocks = (a_requested + kSuperblockSlots - 1u) / kSuperblockSlots;
+			return blocks * kSuperblockSlots;
+		}
+
+		static constexpr uint32_t ClassIndex(uint32_t a_sizeClass) noexcept
+		{
+			switch (a_sizeClass) {
+			case 64u:
+				return 0;
+			case 256u:
+				return 1;
+			case 1024u:
+				return 2;
+			case 4096u:
+				return 3;
+			default:
+				return 0;
+			}
+		}
+
+		void Configure(uint32_t a_baseSlot, uint32_t a_superblockCount)
+		{
+			baseSlot_ = a_baseSlot;
+			superblocks_.resize(a_superblockCount);
+			Reset();
+		}
+
+		void Reset()
+		{
+			freeSuperblocks_.clear();
+			for (auto& partial : partialByClass_)
+				partial.clear();
+
+			for (uint32_t i = 0; i < static_cast<uint32_t>(superblocks_.size()); ++i) {
+				auto& sb = superblocks_[i];
+				sb.baseSlot = baseSlot_ + i * kSuperblockSlots;
+				sb.sizeClass = 0;
+				sb.freeMask = 0;
+				sb.allocatedCount = 0;
+				sb.inPartialList = false;
+			}
+			// Push in reverse so index 0 is popped first.
+			for (uint32_t i = static_cast<uint32_t>(superblocks_.size()); i > 0; --i) {
+				freeSuperblocks_.push_back(i - 1);
+			}
+		}
+
+		bool Allocate(uint32_t a_requestedSlots, SlabAllocation& a_out, bool a_allowMultiSuperblock = false)
+		{
+			a_out = {};
+			const uint32_t sizeClass = QuantizeQuota(a_requestedSlots, a_allowMultiSuperblock);
+			if (sizeClass == 0)
+				return false;
+
+			if (sizeClass > kSuperblockSlots) {
+				const uint32_t blocks = sizeClass / kSuperblockSlots;
+				if (blocks == 0 || blocks > superblocks_.size())
+					return false;
+				uint32_t runStart = UINT32_MAX;
+				uint32_t runLen = 0;
+				for (uint32_t i = 0; i < static_cast<uint32_t>(superblocks_.size()); ++i) {
+					if (superblocks_[i].sizeClass == 0) {
+						if (runLen == 0)
+							runStart = i;
+						if (++runLen == blocks)
+							break;
+					} else {
+						runStart = UINT32_MAX;
+						runLen = 0;
+					}
+				}
+				if (runLen < blocks || runStart == UINT32_MAX)
+					return false;
+				for (uint32_t k = 0; k < blocks; ++k) {
+					auto& sb = superblocks_[runStart + k];
+					sb.sizeClass = kSuperblockSlots;
+					sb.freeMask = 0;
+					sb.allocatedCount = 1;
+					sb.inPartialList = false;
+				}
+				a_out.slotBase = superblocks_[runStart].baseSlot;
+				a_out.quota = sizeClass;
+				a_out.superblockIndex = runStart;
+				a_out.superblockCount = blocks;
+				a_out.subIndex = 0;
+				a_out.valid = true;
+				return true;
+			}
+
+			const uint32_t clsIdx = ClassIndex(sizeClass);
+			uint32_t sbIdx = UINT32_MAX;
+
+			auto& partials = partialByClass_[clsIdx];
+			while (!partials.empty()) {
+				const uint32_t candidate = partials.back();
+				if (superblocks_[candidate].sizeClass == sizeClass && superblocks_[candidate].freeMask != 0) {
+					sbIdx = candidate;
+					break;
+				}
+				superblocks_[candidate].inPartialList = false;
+				partials.pop_back();
+			}
+
+			if (sbIdx == UINT32_MAX) {
+				while (!freeSuperblocks_.empty()) {
+					const uint32_t candidate = freeSuperblocks_.back();
+					freeSuperblocks_.pop_back();
+					if (superblocks_[candidate].sizeClass == 0) {
+						sbIdx = candidate;
+						break;
+					}
+				}
+				if (sbIdx == UINT32_MAX)
+					return false;
+				auto& sb = superblocks_[sbIdx];
+				sb.sizeClass = sizeClass;
+				const uint32_t subCount = kSuperblockSlots / sizeClass;
+				sb.freeMask = (subCount >= 64u) ? ~0ull : ((1ull << subCount) - 1ull);
+				sb.allocatedCount = 0;
+				sb.inPartialList = true;
+				partials.push_back(sbIdx);
+			}
+
+			auto& sb = superblocks_[sbIdx];
+			const uint32_t subIdx = static_cast<uint32_t>(std::countr_zero(sb.freeMask));
+			sb.freeMask &= ~(1ull << subIdx);
+			++sb.allocatedCount;
+
+			if (sb.freeMask == 0 && !partials.empty() && partials.back() == sbIdx) {
+				sb.inPartialList = false;
+				partials.pop_back();
+			}
+
+			a_out.slotBase = sb.baseSlot + subIdx * sizeClass;
+			a_out.quota = sizeClass;
+			a_out.superblockIndex = sbIdx;
+			a_out.superblockCount = 1u;
+			a_out.subIndex = subIdx;
+			a_out.valid = true;
+			return true;
+		}
+
+		void Free(SlabAllocation& a_alloc)
+		{
+			if (!a_alloc.valid || a_alloc.superblockIndex >= superblocks_.size())
+				return;
+			if (a_alloc.superblockCount > 1u) {
+				if (a_alloc.superblockIndex + a_alloc.superblockCount > superblocks_.size()) {
+					a_alloc = {};
+					return;
+				}
+				for (uint32_t k = 0; k < a_alloc.superblockCount; ++k) {
+					const uint32_t idx = a_alloc.superblockIndex + k;
+					auto& sb = superblocks_[idx];
+					sb.sizeClass = 0;
+					sb.freeMask = 0;
+					sb.allocatedCount = 0;
+					sb.inPartialList = false;
+					freeSuperblocks_.push_back(idx);
+				}
+				a_alloc = {};
+				return;
+			}
+			auto& sb = superblocks_[a_alloc.superblockIndex];
+			if (sb.sizeClass != a_alloc.quota || a_alloc.subIndex >= 64u)
+				return;
+
+			const uint64_t bit = 1ull << a_alloc.subIndex;
+			if ((sb.freeMask & bit) != 0) {
+				a_alloc = {};
+				return;
+			}
+
+			const bool wasFull = (sb.freeMask == 0);
+			sb.freeMask |= bit;
+			if (sb.allocatedCount > 0)
+				--sb.allocatedCount;
+
+			if (sb.allocatedCount == 0) {
+				const uint32_t clsIdx = ClassIndex(sb.sizeClass);
+				auto& partials = partialByClass_[clsIdx];
+				if (sb.inPartialList) {
+					auto it = std::find(partials.begin(), partials.end(), a_alloc.superblockIndex);
+					if (it != partials.end()) {
+						*it = partials.back();
+						partials.pop_back();
+					}
+					sb.inPartialList = false;
+				}
+				sb.sizeClass = 0;
+				sb.freeMask = 0;
+				freeSuperblocks_.push_back(a_alloc.superblockIndex);
+			} else if (wasFull && !sb.inPartialList) {
+				const uint32_t clsIdx = ClassIndex(sb.sizeClass);
+				sb.inPartialList = true;
+				partialByClass_[clsIdx].push_back(a_alloc.superblockIndex);
+			}
+			a_alloc = {};
+		}
+
+		uint32_t SuperblockCount() const noexcept { return static_cast<uint32_t>(superblocks_.size()); }
+		uint32_t FreeSuperblockCount() const noexcept
+		{
+			uint32_t count = 0;
+			for (const auto& sb : superblocks_) {
+				if (sb.sizeClass == 0)
+					++count;
+			}
+			return count;
+		}
+
+	private:
+		struct Superblock
+		{
+			uint32_t baseSlot = 0;
+			uint32_t sizeClass = 0;
+			uint64_t freeMask = 0;
+			uint32_t allocatedCount = 0;
+			bool inPartialList = false;
+		};
+
+		uint32_t baseSlot_ = 0;
+		std::vector<Superblock> superblocks_;
+		std::vector<uint32_t> freeSuperblocks_;
+		std::array<std::vector<uint32_t>, 4> partialByClass_{};
+	};
+
+	struct ArchetypeSummary
+	{
+		std::string name;
+		uint32_t requestedQuota = 0;
+		uint32_t quantizedQuota = 0;
+		float lifeMax = 1.0f;
+		float ribbonLifetime = 0.0f;
+		bool needsAsyncAsset = false;
+		SubpoolDemand subpoolDemand{};
+	};
+
+	class ArchetypeRegistry
+	{
+	public:
+		explicit ArchetypeRegistry(std::vector<ArchetypeSummary> a_items) :
+			items_(std::move(a_items))
+		{
+			nameToIndex_.reserve(items_.size());
+			for (uint32_t i = 0; i < static_cast<uint32_t>(items_.size()); ++i) {
+				nameToIndex_[items_[i].name] = i;
+			}
+		}
+
+		const ArchetypeSummary* Find(std::string_view a_name) const noexcept
+		{
+			const auto it = nameToIndex_.find(std::string(a_name));
+			if (it == nameToIndex_.end())
+				return nullptr;
+			return &items_[it->second];
+		}
+
+		size_t Size() const noexcept { return items_.size(); }
+
+	private:
+		std::vector<ArchetypeSummary> items_;
+		std::unordered_map<std::string, uint32_t> nameToIndex_;
+	};
+
+	class ArchetypeStore
+	{
+	public:
+		ArchetypeStore() :
+			registry_(std::make_shared<const ArchetypeRegistry>(std::vector<ArchetypeSummary>{}))
+		{}
+
+		std::shared_ptr<const ArchetypeRegistry> Snapshot() const
+		{
+			std::shared_lock lock(mutex_);
+			return registry_;
+		}
+
+		void Replace(std::shared_ptr<const ArchetypeRegistry> a_next)
+		{
+			if (!a_next)
+				a_next = std::make_shared<const ArchetypeRegistry>(std::vector<ArchetypeSummary>{});
+			std::unique_lock lock(mutex_);
+			registry_ = std::move(a_next);
+		}
+
+	private:
+		mutable std::shared_mutex mutex_;
+		std::shared_ptr<const ArchetypeRegistry> registry_;
+	};
+
+	enum class HostKind : uint8_t
+	{
+		WorldPosition = 0,
+		ObjectRefHandle,
+		ObjectRefNode,
+		ActiveEffectTriple
+	};
+
+	struct ActiveEffectKey
+	{
+		uint32_t actorHandle = 0;
+		uint16_t uniqueId = 0;
+		uint32_t effectFormId = 0;
+
+		bool operator==(const ActiveEffectKey& a_other) const noexcept
+		{
+			return actorHandle == a_other.actorHandle &&
+				   uniqueId == a_other.uniqueId &&
+				   effectFormId == a_other.effectFormId;
+		}
+	};
+
+	struct ActiveEffectKeyHash
+	{
+		size_t operator()(const ActiveEffectKey& a_key) const noexcept
+		{
+			uint64_t h = static_cast<uint64_t>(a_key.actorHandle) * 0x9E3779B97F4A7C15ull;
+			h ^= static_cast<uint64_t>(a_key.uniqueId) * 0xBF58476D1CE4E5B9ull;
+			h ^= static_cast<uint64_t>(a_key.effectFormId) * 0x94D049BB133111EBull;
+			return static_cast<size_t>(h ^ (h >> 30));
+		}
+	};
+
+	inline constexpr uint64_t HashTag(std::string_view a_str) noexcept
+	{
+		uint64_t h = 14695981039346656037ull;
+		for (unsigned char c : a_str) {
+			h ^= static_cast<uint64_t>(c);
+			h *= 1099511628211ull;
+		}
+		return h;
+	}
+
+	struct TagKey
+	{
+		uint32_t targetHandle = 0;
+		uint64_t tagHash = 0;
+
+		bool operator==(const TagKey& a_other) const noexcept
+		{
+			return targetHandle == a_other.targetHandle && tagHash == a_other.tagHash;
+		}
+	};
+
+	struct TagKeyHash
+	{
+		size_t operator()(const TagKey& a_key) const noexcept
+		{
+			uint64_t h = static_cast<uint64_t>(a_key.targetHandle) * 0x9E3779B97F4A7C15ull;
+			h ^= a_key.tagHash;
+			return static_cast<size_t>(h ^ (h >> 30));
+		}
+	};
+
+	enum class InstanceState : uint8_t
+	{
+		Free = 0,
+		PendingAsset,
+		Active,
+		Draining,
+		Reaped
+	};
+
+	class TokenTable
+	{
+	public:
+		explicit TokenTable(uint32_t a_maxInstances = 1024u)
+		{
+			Configure(a_maxInstances);
+		}
+
+		void Configure(uint32_t a_maxInstances)
+		{
+			std::lock_guard lock(mutex_);
+			entries_.assign(a_maxInstances, Entry{});
+			freeSlots_.clear();
+			freeSlots_.reserve(a_maxInstances);
+			for (uint32_t i = a_maxInstances; i > 0; --i) {
+				freeSlots_.push_back(i - 1);
+			}
+		}
+
+		InstanceToken AllocateTokenSync()
+		{
+			std::lock_guard lock(mutex_);
+			if (freeSlots_.empty())
+				return kInvalidToken;
+			const uint32_t slot = freeSlots_.back();
+			freeSlots_.pop_back();
+			auto& entry = entries_[slot];
+			if (entry.generation == 0)
+				entry.generation = 1;
+			entry.allocated = true;
+			return MakeToken(entry.generation, slot);
+		}
+
+		bool IsTokenValid(InstanceToken a_token) const
+		{
+			if (a_token == kInvalidToken)
+				return false;
+			const uint32_t slot = TokenSlot(a_token);
+			const uint32_t gen = TokenGeneration(a_token);
+			std::lock_guard lock(mutex_);
+			if (slot >= entries_.size())
+				return false;
+			return entries_[slot].allocated && entries_[slot].generation == gen;
+		}
+
+		void RetireSlot(uint32_t a_slot)
+		{
+			std::lock_guard lock(mutex_);
+			if (a_slot >= entries_.size())
+				return;
+			auto& entry = entries_[a_slot];
+			if (!entry.allocated)
+				return;
+			entry.allocated = false;
+			++entry.generation;
+			if (entry.generation == 0)
+				entry.generation = 1;
+			freeSlots_.push_back(a_slot);
+		}
+
+		void InvalidateAll()
+		{
+			std::lock_guard lock(mutex_);
+			freeSlots_.clear();
+			freeSlots_.reserve(entries_.size());
+			for (auto& entry : entries_) {
+				entry.allocated = false;
+				++entry.generation;
+				if (entry.generation == 0)
+					entry.generation = 1;
+			}
+			for (uint32_t i = static_cast<uint32_t>(entries_.size()); i > 0; --i) {
+				freeSlots_.push_back(i - 1);
+			}
+		}
+
+		uint32_t Capacity() const noexcept { return static_cast<uint32_t>(entries_.size()); }
+
+	private:
+		struct Entry
+		{
+			uint32_t generation = 1;
+			bool allocated = false;
+		};
+
+		mutable std::mutex mutex_;
+		std::vector<Entry> entries_;
+		std::vector<uint32_t> freeSlots_;
+	};
+
+	struct DynamicOverrides
+	{
+		float rateScale = 1.0f;
+		float colorTint[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		float emissiveScale = 1.0f;
+		float worldPos[3] = { 0.0f, 0.0f, 0.0f };
+		bool hasWorldPos = false;
+		bool active = true;
+	};
+
+	struct SpawnRequest
+	{
+		std::string presetName;
+		HostKind hostKind = HostKind::WorldPosition;
+		uint32_t targetHandle = 0;
+		uint64_t nodeNameHash = 0;
+		std::string nodeName;
+		ActiveEffectKey effectKey{};
+		bool hasTag = false;
+		TagKey tagKey{};
+		float worldPos[3] = { 0.0f, 0.0f, 0.0f };
+		float durationSeconds = -1.0f;
+		bool allowLargeQuota = false;
+	};
+
+	enum class CommandKind : uint8_t
+	{
+		InitInstance = 0,
+		SetDynamicOverrides,
+		TriggerBurst,
+		StopInstance,
+		StopByOwnerKey,
+		StopByTag
+	};
+
+	struct Command
+	{
+		CommandKind kind = CommandKind::InitInstance;
+		InstanceToken token = kInvalidToken;
+		SpawnRequest spawn{};
+		DynamicOverrides overrides{};
+		uint32_t burstCount = 0;
+		bool drain = true;
+		ActiveEffectKey ownerKey{};
+		TagKey tagKey{};
+	};
+
+	class CommandQueue
+	{
+	public:
+		void Enqueue(Command&& a_cmd)
+		{
+			std::lock_guard lock(mutex_);
+			queue_.push_back(std::move(a_cmd));
+		}
+
+		void DrainInto(std::vector<Command>& a_out)
+		{
+			a_out.clear();
+			std::lock_guard lock(mutex_);
+			a_out.swap(queue_);
+		}
+
+		void Clear()
+		{
+			std::lock_guard lock(mutex_);
+			queue_.clear();
+		}
+
+	private:
+		std::mutex mutex_;
+		std::vector<Command> queue_;
+	};
+
+	struct PendingSlabClear
+	{
+		uint32_t slotBase = 0;
+		uint32_t quota = 0;
+		uint32_t deadCountIndex = 0;
+		bool resetDeadCount = true;
+	};
+
+	struct InstanceRecord
+	{
+		InstanceToken token = kInvalidToken;
+		InstanceState state = InstanceState::Free;
+		std::string presetName;
+		HostKind hostKind = HostKind::WorldPosition;
+		uint32_t targetHandle = 0;
+		uint64_t nodeNameHash = 0;
+		std::string nodeName;
+		ActiveEffectKey effectKey{};
+		bool hasTag = false;
+		TagKey tagKey{};
+		SlabAllocation slab{};
+		SubpoolReservation subpool{};
+		DynamicOverrides overrides{};
+		uint32_t pendingBurstCount = 0;
+		float ttlRemaining = -1.0f;
+		float drainRemaining = 0.0f;
+		float lifeMax = 1.0f;
+		float ribbonLifetime = 0.0f;
+		float spawnAccumulator = 0.0f;
+		float lastWorldPos[3] = { 0.0f, 0.0f, 0.0f };
+		bool hasLastWorldPos = false;
+	};
+
+	class RuntimeKernel
+	{
+	public:
+		explicit RuntimeKernel(uint32_t a_maxInstances = 1024u) :
+			tokens_(a_maxInstances),
+			instances_(a_maxInstances)
+		{}
+
+		void ConfigurePool(uint32_t a_dynamicSlotBase, uint32_t a_superblockCount, uint32_t a_deadCountBase, const SubpoolLimits& a_subpoolLimits = {})
+		{
+			dynamicSlotBase_ = a_dynamicSlotBase;
+			dynamicDeadCountBase_ = a_deadCountBase;
+			slabAllocator_.Configure(a_dynamicSlotBase, a_superblockCount);
+			subpoolArena_.Configure(a_subpoolLimits);
+		}
+
+		ArchetypeStore& Archetypes() noexcept { return archetypes_; }
+		const ArchetypeStore& Archetypes() const noexcept { return archetypes_; }
+
+		InstanceToken SpawnInstanceSync(const SpawnRequest& a_req)
+		{
+			const auto registry = archetypes_.Snapshot();
+			const auto* archetype = registry->Find(a_req.presetName);
+			if (!archetype || TwoLevelSlabAllocator::QuantizeQuota(archetype->requestedQuota, a_req.allowLargeQuota) == 0)
+				return kInvalidToken;
+
+			const InstanceToken token = tokens_.AllocateTokenSync();
+			if (token == kInvalidToken)
+				return kInvalidToken;
+
+			Command cmd{};
+			cmd.kind = CommandKind::InitInstance;
+			cmd.token = token;
+			cmd.spawn = a_req;
+			queue_.Enqueue(std::move(cmd));
+			return token;
+		}
+
+		bool EnqueueOverrides(InstanceToken a_token, const DynamicOverrides& a_overrides)
+		{
+			if (!tokens_.IsTokenValid(a_token))
+				return false;
+			Command cmd{};
+			cmd.kind = CommandKind::SetDynamicOverrides;
+			cmd.token = a_token;
+			cmd.overrides = a_overrides;
+			queue_.Enqueue(std::move(cmd));
+			return true;
+		}
+
+		bool EnqueueBurst(InstanceToken a_token, uint32_t a_count)
+		{
+			if (!tokens_.IsTokenValid(a_token))
+				return false;
+			Command cmd{};
+			cmd.kind = CommandKind::TriggerBurst;
+			cmd.token = a_token;
+			cmd.burstCount = a_count;
+			queue_.Enqueue(std::move(cmd));
+			return true;
+		}
+
+		bool EnqueueStop(InstanceToken a_token, bool a_drain = true)
+		{
+			if (!tokens_.IsTokenValid(a_token))
+				return false;
+			Command cmd{};
+			cmd.kind = CommandKind::StopInstance;
+			cmd.token = a_token;
+			cmd.drain = a_drain;
+			queue_.Enqueue(std::move(cmd));
+			return true;
+		}
+
+		void EnqueueStopByOwnerKey(const ActiveEffectKey& a_ownerKey, bool a_drain = true)
+		{
+			Command cmd{};
+			cmd.kind = CommandKind::StopByOwnerKey;
+			cmd.ownerKey = a_ownerKey;
+			cmd.drain = a_drain;
+			queue_.Enqueue(std::move(cmd));
+		}
+
+		void EnqueueStopByTag(const TagKey& a_tagKey, bool a_drain = true)
+		{
+			Command cmd{};
+			cmd.kind = CommandKind::StopByTag;
+			cmd.tagKey = a_tagKey;
+			cmd.drain = a_drain;
+			queue_.Enqueue(std::move(cmd));
+		}
+
+		void OnMainMenuOpened()
+		{
+			ResetDynamicStateAndMarkWipe();
+		}
+
+		void OnSceneReset()
+		{
+			ResetDynamicStateAndMarkWipe();
+		}
+
+		void OnReloadEmitters(std::shared_ptr<const ArchetypeRegistry> a_newRegistry)
+		{
+			archetypes_.Replace(std::move(a_newRegistry));
+			ResetDynamicStateAndMarkWipe();
+		}
+
+		void ConsumeAndAdvance(float a_simDt, bool a_paused, std::vector<PendingSlabClear>& a_outClears, bool& a_outFullWipe)
+		{
+			a_outClears.clear();
+			a_outFullWipe = pendingGpuPoolWipe_.exchange(false, std::memory_order_acq_rel);
+
+			const auto registry = archetypes_.Snapshot();
+			queue_.DrainInto(scratchCommands_);
+
+			for (const auto& cmd : scratchCommands_) {
+				switch (cmd.kind) {
+				case CommandKind::InitInstance:
+					HandleInitInstance(cmd, *registry, a_outClears);
+					break;
+				case CommandKind::SetDynamicOverrides:
+					if (auto* rec = FindActiveRecord(cmd.token)) {
+						rec->overrides = cmd.overrides;
+					}
+					break;
+				case CommandKind::TriggerBurst:
+					if (auto* rec = FindActiveRecord(cmd.token)) {
+						rec->pendingBurstCount += cmd.burstCount;
+					}
+					break;
+				case CommandKind::StopInstance:
+					if (auto* rec = FindActiveRecord(cmd.token)) {
+						TransitionToStop(*rec, cmd.drain, a_outClears);
+					}
+					break;
+				case CommandKind::StopByOwnerKey:
+					if (const auto it = ownerIndex_.find(cmd.ownerKey); it != ownerIndex_.end()) {
+						auto& rec = instances_[it->second];
+						if (rec.state != InstanceState::Free && rec.state != InstanceState::Reaped) {
+							TransitionToStop(rec, cmd.drain, a_outClears);
+						}
+					}
+					break;
+				case CommandKind::StopByTag:
+					if (const auto it = tagIndex_.find(cmd.tagKey); it != tagIndex_.end()) {
+						auto& rec = instances_[it->second];
+						if (rec.state != InstanceState::Free && rec.state != InstanceState::Reaped) {
+							TransitionToStop(rec, cmd.drain, a_outClears);
+						}
+					}
+					break;
+				}
+			}
+
+			if (a_paused || a_simDt <= 0.0f)
+				return;
+
+			for (auto& rec : instances_) {
+				if (rec.state == InstanceState::Active && rec.ttlRemaining > 0.0f) {
+					rec.ttlRemaining -= a_simDt;
+					if (rec.ttlRemaining <= 0.0f) {
+						TransitionToStop(rec, true, a_outClears);
+					}
+				}
+				if (rec.state == InstanceState::Draining) {
+					rec.drainRemaining -= a_simDt;
+					if (rec.drainRemaining <= 0.0f) {
+						ReapRecord(rec, a_outClears);
+					}
+				}
+			}
+		}
+
+		const InstanceRecord* GetRecord(InstanceToken a_token) const noexcept
+		{
+			if (a_token == kInvalidToken)
+				return nullptr;
+			const uint32_t slot = TokenSlot(a_token);
+			if (slot >= instances_.size())
+				return nullptr;
+			const auto& rec = instances_[slot];
+			if (rec.state == InstanceState::Free || rec.token != a_token)
+				return nullptr;
+			return &rec;
+		}
+
+		const TwoLevelSlabAllocator& Slabs() const noexcept { return slabAllocator_; }
+		const SubpoolArena& Subpools() const noexcept { return subpoolArena_; }
+		bool PendingGpuPoolWipe() const noexcept { return pendingGpuPoolWipe_.load(std::memory_order_acquire); }
+		std::vector<InstanceRecord>& MutableInstances() noexcept { return instances_; }
+		const std::vector<InstanceRecord>& Instances() const noexcept { return instances_; }
+
+		void MarkHostLost(InstanceToken a_token, std::vector<PendingSlabClear>& a_outClears)
+		{
+			if (auto* rec = FindActiveRecord(a_token)) {
+				TransitionToStop(*rec, true, a_outClears);
+			}
+		}
+
+		uint32_t ActiveOrDrainingCount() const noexcept
+		{
+			uint32_t count = 0;
+			for (const auto& rec : instances_) {
+				if (rec.state == InstanceState::PendingAsset || rec.state == InstanceState::Active || rec.state == InstanceState::Draining)
+					++count;
+			}
+			return count;
+		}
+
+	private:
+		void ResetDynamicStateAndMarkWipe()
+		{
+			queue_.Clear();
+			tokens_.InvalidateAll();
+			slabAllocator_.Reset();
+			subpoolArena_.Reset();
+			tagIndex_.clear();
+			ownerIndex_.clear();
+			for (auto& rec : instances_) {
+				rec = {};
+			}
+			pendingGpuPoolWipe_.store(true, std::memory_order_release);
+		}
+
+		InstanceRecord* FindActiveRecord(InstanceToken a_token) noexcept
+		{
+			if (a_token == kInvalidToken)
+				return nullptr;
+			const uint32_t slot = TokenSlot(a_token);
+			if (slot >= instances_.size())
+				return nullptr;
+			auto& rec = instances_[slot];
+			if (rec.state == InstanceState::Free || rec.state == InstanceState::Reaped || rec.token != a_token)
+				return nullptr;
+			return &rec;
+		}
+
+		void HandleInitInstance(const Command& a_cmd, const ArchetypeRegistry& a_registry, std::vector<PendingSlabClear>& a_outClears)
+		{
+			if (!tokens_.IsTokenValid(a_cmd.token))
+				return;
+			const uint32_t slot = TokenSlot(a_cmd.token);
+			const auto* archetype = a_registry.Find(a_cmd.spawn.presetName);
+			if (!archetype || slot >= instances_.size()) {
+				tokens_.RetireSlot(slot);
+				return;
+			}
+
+			// Idempotent tag overwrite: stop previous instance before allocating the new one.
+			if (a_cmd.spawn.hasTag) {
+				if (const auto it = tagIndex_.find(a_cmd.spawn.tagKey); it != tagIndex_.end()) {
+					auto& oldRec = instances_[it->second];
+					if (oldRec.state != InstanceState::Free && oldRec.state != InstanceState::Reaped) {
+						TransitionToStop(oldRec, false, a_outClears);
+					}
+				}
+			}
+
+			SlabAllocation slab{};
+			if (!slabAllocator_.Allocate(archetype->requestedQuota, slab, a_cmd.spawn.allowLargeQuota)) {
+				tokens_.RetireSlot(slot);
+				return;
+			}
+
+			SubpoolReservation subpool{};
+			if (!subpoolArena_.TryReserve(archetype->subpoolDemand, subpool)) {
+				slabAllocator_.Free(slab);
+				tokens_.RetireSlot(slot);
+				return;
+			}
+
+			auto& rec = instances_[slot];
+			rec = {};
+			rec.token = a_cmd.token;
+			rec.state = archetype->needsAsyncAsset ? InstanceState::PendingAsset : InstanceState::Active;
+			rec.presetName = a_cmd.spawn.presetName;
+			rec.hostKind = a_cmd.spawn.hostKind;
+			rec.targetHandle = a_cmd.spawn.targetHandle;
+			rec.nodeNameHash = a_cmd.spawn.nodeNameHash;
+			rec.nodeName = a_cmd.spawn.nodeName;
+			rec.effectKey = a_cmd.spawn.effectKey;
+			rec.hasTag = a_cmd.spawn.hasTag;
+			rec.tagKey = a_cmd.spawn.tagKey;
+			rec.slab = slab;
+			rec.subpool = subpool;
+			rec.overrides.worldPos[0] = a_cmd.spawn.worldPos[0];
+			rec.overrides.worldPos[1] = a_cmd.spawn.worldPos[1];
+			rec.overrides.worldPos[2] = a_cmd.spawn.worldPos[2];
+			rec.overrides.hasWorldPos = (a_cmd.spawn.hostKind == HostKind::WorldPosition);
+			rec.ttlRemaining = a_cmd.spawn.durationSeconds;
+			rec.lifeMax = archetype->lifeMax;
+			rec.ribbonLifetime = archetype->ribbonLifetime;
+
+			if (rec.hasTag)
+				tagIndex_[rec.tagKey] = slot;
+			if (rec.hostKind == HostKind::ActiveEffectTriple)
+				ownerIndex_[rec.effectKey] = slot;
+
+			a_outClears.push_back(PendingSlabClear{
+				slab.slotBase,
+				slab.quota,
+				dynamicDeadCountBase_ + slot,
+				true });
+		}
+
+		void TransitionToStop(InstanceRecord& a_rec, bool a_drain, std::vector<PendingSlabClear>& a_outClears)
+		{
+			if (a_rec.state == InstanceState::Free || a_rec.state == InstanceState::Reaped)
+				return;
+
+			// Detach tag / owner indexes immediately so a new instance can reuse the key cleanly.
+			if (a_rec.hasTag) {
+				if (const auto it = tagIndex_.find(a_rec.tagKey); it != tagIndex_.end() && instances_[it->second].token == a_rec.token)
+					tagIndex_.erase(it);
+				a_rec.hasTag = false;
+			}
+			if (a_rec.hostKind == HostKind::ActiveEffectTriple) {
+				if (const auto it = ownerIndex_.find(a_rec.effectKey); it != ownerIndex_.end() && instances_[it->second].token == a_rec.token)
+					ownerIndex_.erase(it);
+			}
+
+			if (!a_drain) {
+				ReapRecord(a_rec, a_outClears);
+				return;
+			}
+
+			if (a_rec.state != InstanceState::Draining) {
+				a_rec.state = InstanceState::Draining;
+				a_rec.drainRemaining = std::max(0.0f, std::max(a_rec.lifeMax, a_rec.ribbonLifetime));
+				a_rec.overrides.active = false;
+			}
+		}
+
+		void ReapRecord(InstanceRecord& a_rec, std::vector<PendingSlabClear>& a_outClears)
+		{
+			if (a_rec.state == InstanceState::Free)
+				return;
+			const uint32_t slot = TokenSlot(a_rec.token);
+			if (a_rec.slab.valid) {
+				a_outClears.push_back(PendingSlabClear{
+					a_rec.slab.slotBase,
+					a_rec.slab.quota,
+					dynamicDeadCountBase_ + slot,
+					true });
+				slabAllocator_.Free(a_rec.slab);
+			}
+			subpoolArena_.Release(a_rec.subpool);
+			a_rec = {};
+			tokens_.RetireSlot(slot);
+		}
+
+		uint32_t dynamicSlotBase_ = 0;
+		uint32_t dynamicDeadCountBase_ = 0;
+		ArchetypeStore archetypes_;
+		TwoLevelSlabAllocator slabAllocator_;
+		SubpoolArena subpoolArena_;
+		TokenTable tokens_;
+		CommandQueue queue_;
+		std::vector<InstanceRecord> instances_;
+		std::vector<Command> scratchCommands_;
+		std::unordered_map<TagKey, uint32_t, TagKeyHash> tagIndex_;
+		std::unordered_map<ActiveEffectKey, uint32_t, ActiveEffectKeyHash> ownerIndex_;
+		std::atomic<bool> pendingGpuPoolWipe_{ false };
+	};
+}

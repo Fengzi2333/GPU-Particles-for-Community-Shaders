@@ -26,7 +26,7 @@ if errorlevel 1 goto MISSING_SOURCE
 fc /b "%SRC%\SKSE\Plugins\CommunityShaders.dll" "%~dp0..\CommunityShaders\build\ALL\Release\CommunityShaders.dll" >nul
 if errorlevel 1 goto MISSING_SOURCE
 rem Every reused-scene consumer must come from the same prepared shader tree.
-for %%F in (NativeContactPublishCS.hlsl EmitCS.hlsl LightInjectCS.hlsl MeshNativeReceiver.hlsli PointLighting.hlsli ParticleScreenSpaceBounceCS.hlsl ParticleSceneFog.hlsli ParticleMotion.hlsli RenderVS.hlsl RenderPS.hlsl RibbonRender.hlsli MeshRender.hlsli MeshRenderVS.hlsl MeshRenderPS.hlsl VolumeVS.hlsl VolumeBoxVS.hlsl VolumePS.hlsl VolumeFroxelCommon.hlsli VolumeFroxelInjectCS.hlsl VolumeFroxelLightCS.hlsl VolumeFroxelIntegrateCS.hlsl VolumeFroxelApplyPS.hlsl MotionVectorDebugPS.hlsl MeshRenderGeometry.hlsli MeshSunShadowVS.hlsl MeshSunShadowProbeCS.hlsl MeshShadowGeometry.hlsli TransmittanceSurface.hlsli TransmittanceSurfaceVS.hlsl TransmittanceSurfaceGS.hlsl TransmittanceSurfacePS.hlsl MeshEmissionAreaCS.hlsl MeshEmissionScanCS.hlsl MeshEmissionSmoothCS.hlsl MeshEmissionCaptureVS.hlsl) do (
+for %%F in (NativeContactPublishCS.hlsl EmitCS.hlsl ClearSlabCS.hlsl BatchCommon.hlsli EmitBatchedCS.hlsl SimulateBatchedCS.hlsl LightInjectCS.hlsl MeshNativeReceiver.hlsli PointLighting.hlsli ParticleScreenSpaceBounceCS.hlsl ParticleSceneFog.hlsli ParticleMotion.hlsli RenderVS.hlsl RenderPS.hlsl RibbonRender.hlsli MeshRender.hlsli MeshRenderVS.hlsl MeshRenderPS.hlsl VolumeVS.hlsl VolumeBoxVS.hlsl VolumePS.hlsl VolumeFroxelCommon.hlsli VolumeFroxelInjectCS.hlsl VolumeFroxelLightCS.hlsl VolumeFroxelIntegrateCS.hlsl VolumeFroxelApplyPS.hlsl MotionVectorDebugPS.hlsl MeshRenderGeometry.hlsli MeshSunShadowVS.hlsl MeshSunShadowProbeCS.hlsl MeshShadowGeometry.hlsli TransmittanceSurface.hlsli TransmittanceSurfaceVS.hlsl TransmittanceSurfaceGS.hlsl TransmittanceSurfacePS.hlsl MeshEmissionAreaCS.hlsl MeshEmissionScanCS.hlsl MeshEmissionSmoothCS.hlsl MeshEmissionCaptureVS.hlsl) do (
     fc /b "%SRC%\Shaders\GPUParticles\%%F" "%~dp0..\CommunityShaders\features\GPUParticles\Shaders\GPUParticles\%%F" >nul
     if errorlevel 1 goto MISSING_SOURCE
 )
@@ -82,6 +82,12 @@ rem Existing particle shadow helper and optional ESRAM downsample contract.
 robocopy "%SRC%\Shaders\VolumetricShadows" "%STAGE%\Shaders\VolumetricShadows" VolumetricShadows.hlsli DownsampleShadowCS.hlsl /R:1 /W:1 /NFL /NDL /NP /NJH /NJS >> "%LOG%" 2>&1
 if errorlevel 8 goto FAILED
 robocopy "%SRC%\SKSE\Plugins\GPUParticles" "%STAGE%\SKSE\Plugins\GPUParticles" /E /R:1 /W:1 /NFL /NDL /NP /NJH /NJS >> "%LOG%" 2>&1
+if errorlevel 8 goto FAILED
+if not exist "%~dp0..\CommunityShaders\package\Scripts\Source\GPUParticles.psc" goto MISSING_SOURCE
+robocopy "%~dp0..\CommunityShaders\package\Scripts\Source" "%STAGE%\Scripts\Source" GPUParticles.psc /R:1 /W:1 /NFL /NDL /NP /NJH /NJS >> "%LOG%" 2>&1
+if errorlevel 8 goto FAILED
+if not exist "%~dp0..\CommunityShaders\package\SKSE\Plugins\GPUParticles\Bindings\examples.json.example" goto MISSING_SOURCE
+robocopy "%~dp0..\CommunityShaders\package\SKSE\Plugins\GPUParticles\Bindings" "%STAGE%\SKSE\Plugins\GPUParticles\Bindings" /E /R:1 /W:1 /NFL /NDL /NP /NJH /NJS >> "%LOG%" 2>&1
 if errorlevel 8 goto FAILED
 robocopy "%SRC%\SKSE\Plugins\CommunityShaders\Translations" "%STAGE%\SKSE\Plugins\CommunityShaders\Translations" en.json /R:1 /W:1 /NFL /NDL /NP /NJH /NJS >> "%LOG%" 2>&1
 if errorlevel 8 goto FAILED

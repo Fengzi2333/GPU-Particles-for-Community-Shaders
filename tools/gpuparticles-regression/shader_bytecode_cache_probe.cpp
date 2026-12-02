@@ -870,6 +870,41 @@ struct Harness
                 expect(cacheFiles(request.cache).empty(), name + ".legacy-include-compiles-without-persistence");
             }
         });
+        group("redirected-mod-overlay", [&] {
+            auto request = fixture("redirected-mod-overlay");
+            const fs::path externalMod = request.includeRoot.parent_path() / "external-mod-shaders";
+            const fs::path junction = request.includeRoot / "mod_overlay";
+            writeInput(externalMod / "overlay_shader.hlsl", ShaderSource);
+            writeInput(externalMod / "overlay_branch.hlsli", "#include \"shared.hlsli\"\n#define BRANCH_VALUE 7\n");
+            struct JunctionGuard
+            {
+                fs::path link;
+                ~JunctionGuard()
+                {
+                    std::error_code ec;
+                    fs::remove(link, ec);
+                }
+            } guard{ junction };
+            const std::wstring cmd = L"cmd /c mklink /J \"" + junction.wstring() + L"\" \"" + externalMod.wstring() + L"\" >nul 2>&1";
+            require(_wsystem(cmd.c_str()) == 0, "mklink /J failed for redirected-mod-overlay");
+
+            auto modShader = request;
+            modShader.source = junction / "overlay_shader.hlsl";
+            const auto cold = cached(modShader, "redirected-shader-cold");
+            miss(cold, "redirected-shader-cold", true);
+            compare(modShader, cold, "redirected-shader-cold", 51);
+            const auto warm = cached(modShader, "redirected-shader-warm");
+            hit(warm, "redirected-shader-warm");
+            compare(modShader, warm, "redirected-shader-warm", 51);
+
+            editInput(request.source, "tree/branch.hlsli", "mod_overlay/overlay_branch.hlsli", false);
+            const auto coldInc = cached(request, "redirected-include-cold");
+            miss(coldInc, "redirected-include-cold", true);
+            compare(request, coldInc, "redirected-include-cold", 51);
+            const auto warmInc = cached(request, "redirected-include-warm");
+            hit(warmInc, "redirected-include-warm");
+            compare(request, warmInc, "redirected-include-warm", 51);
+        });
         group("thread-concurrent", [&] { concurrentThreads(); });
         group("stable-source-publication", [&] { stablePublication(false); });
         group("stable-include-publication", [&] { stablePublication(true); });
