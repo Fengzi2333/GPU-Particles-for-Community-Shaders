@@ -62,6 +62,8 @@ MeshRenderOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_Instance
         return MeshCopyLegacy(LegacyVertexMain(corner,reference.x*RibbonDraw.y));
     }
 #endif
+    bool isCrossPrimitive = GPUParticles_IsCrossPrimitive(slot);
+    if (isCrossPrimitive) slot = GPUParticles_UnpackCrossSlot(slot);
     particles.GetDimensions(count,stride);
     if (slot>=count) return empty;
     ParticleData particle=particles[slot];
@@ -71,8 +73,12 @@ MeshRenderOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_Instance
     if (draw.w==0) {
         uint legacyInstance=reference.x;
 #ifdef GPUPARTICLES_CROSS_BILLBOARD
-        if (GPUParticles_DrawGeometry.x==0 || reference.x>0xFFFFFFFFu/GPUParticles_DrawGeometry.x) return empty;
-        legacyInstance=reference.x*GPUParticles_DrawGeometry.x+plane;
+        if (isCrossPrimitive) {
+            if (plane!=0) return empty;
+        } else {
+            if (GPUParticles_DrawGeometry.x==0 || reference.x>0xFFFFFFFFu/GPUParticles_DrawGeometry.x) return empty;
+            legacyInstance=reference.x*GPUParticles_DrawGeometry.x+plane;
+        }
 #elif defined(GPUPARTICLES_RIBBON_RENDER)
         if (RibbonDraw.y==0 || reference.x>0xFFFFFFFFu/RibbonDraw.y) return empty;
         legacyInstance=reference.x*RibbonDraw.y+plane;

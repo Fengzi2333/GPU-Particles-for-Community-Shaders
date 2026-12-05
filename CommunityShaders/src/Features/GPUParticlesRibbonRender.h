@@ -12,8 +12,7 @@ void GPUParticles::PrepareRibbonConsumerResources()
  ribbonConsumer.attempted=true;ribbonConsumer.generation=published.resourceGeneration;
  try {
   RibbonConsumer candidate;candidate.attempted=true;candidate.generation=published.resourceGeneration;
-  uint32_t endpoints=0;
-  for(const auto& flow:ribbonRuntime.flows)endpoints+=flow.data.ranges.y+(flow.data.mode.x==0?1u:0u);
+  const uint32_t endpoints=ribbonRuntime.endpointCount;
   candidate.pointCount=endpoints;
   for(const auto& definition:emitters)if(definition.renderMode!=RenderMode::Volume && (definition.renderMode==RenderMode::Ribbon?definition.ribbonDense<ribbonRuntime.flows.size():definition.quota!=0))++candidate.constantCount;
   if(ribbonRuntime.allocatedBytes+16ull*endpoints+208ull*ribbonRuntime.flows.size()+304ull*candidate.constantCount>256ull*1024*1024)throw std::overflow_error("Ribbon consumer preparation exceeds 256MiB");
@@ -66,22 +65,17 @@ void GPUParticles::PrepareRibbonConsumerResources()
 bool GPUParticles::PrepareRibbonDraws()
 {
  GPUParticlesReloadTrace::Scope trace("PrepareRibbonDraws");
- ribbonConsumer.ready=false;
  RibbonFrameState published;
- if(!ribbonConsumer.available || !globals::state || !QueryRibbonFrameState(globals::state->frameCount,published) || ribbonConsumer.generation!=published.resourceGeneration)return false;
- // Keep the healthy native plan alive until every optional CPU/GPU preparation succeeds.
- // Restoring it is a noexcept vector move, even when a mixed-plan allocation throws.
- auto nativeGroups=std::move(renderGroups);
+ if(!ribbonConsumer.available || !globals::state || !QueryRibbonFrameState(globals::state->frameCount,published) || ribbonConsumer.generation!=published.resourceGeneration){ribbonConsumer.ready=false;return false;}
+ ribbonConsumer.ready=true;
  try {
-  // Plan all entries before marking any legacy emitter consumed. BuildRenderGroups uses this admission.
-  ribbonConsumer.ready=true;BuildRenderGroups();
   for(const auto& group:renderGroups)if(group.hasRibbon && uint64_t(group.totalEntries)*group.planeBudget>16777216ull)throw std::overflow_error("Ribbon group instance budget");
   const uint64_t count=ribbonRuntime.flows.size();
   const uint64_t drawLimit=count+renderGroups.size();
   uint64_t crossDrawCount=0;for(const auto& group:renderGroups)if(group.hasRibbon&&group.hasCross)++crossDrawCount;
   uint32_t required=0;for(const auto& group:renderGroups)required=std::max(required,group.totalEntries);
   uint64_t baseRequired=0;
-  for(const auto& group:renderGroups){uint64_t oldEntries=0;for(auto index:group.emitters)if(emitters[index].renderMode!=RenderMode::Ribbon)oldEntries+=emitters[index].quota;baseRequired=std::max(baseRequired,oldEntries);}
+  for(const auto& group:renderGroups){uint64_t oldEntries=0;for(auto index:group.emitters)if(emitters[index].renderMode!=RenderMode::Ribbon)oldEntries+=EmitterSortEntryCount(emitters[index]);baseRequired=std::max(baseRequired,oldEntries);}
   const uint64_t additionalSort=12ull*(required>baseRequired?required-baseRequired:0);
   // Includes all named consumer CBs, point output, sort growth and transaction overlap.
   const uint64_t consumerBytes=16ull*ribbonConsumer.pointCount+208ull*count+32ull*drawLimit+16ull*crossDrawCount+304ull*ribbonConsumer.constantCount+additionalSort;
@@ -94,10 +88,12 @@ bool GPUParticles::PrepareRibbonDraws()
    GPUParticlesReloadTrace::Mark("PrepareRibbonDraws.emitterUpdateCB.after",index);
   }
   for(size_t dense=0;dense<ribbonRuntime.flows.size();++dense){const auto& data=ribbonRuntime.flows[dense].data;
+   if(dense>=ribbonRuntime.staticFlowCount && !ribbonRuntime.dynamicBindings[dense-ribbonRuntime.staticFlowCount].active)continue;
+   const uint32_t entryBase=(dense<ribbonRuntime.staticFlowCount)?emitters[data.render.w].groupEntryBase:ribbonRuntime.dynamicBindings[dense-ribbonRuntime.staticFlowCount].groupEntryBase;
    GPUParticlesReloadTrace::Mark("PrepareRibbonDraws.configurationUpdateCB.before",dense);
    ribbonConsumer.configurations[dense]->Update(data);
    GPUParticlesReloadTrace::Mark("PrepareRibbonDraws.configurationUpdateCB.after",dense);
-   RibbonSortOutput output{emitters[data.render.w].groupEntryBase,data.render.y,data.ranges.y*data.render.z,static_cast<uint32_t>(dense)};
+   RibbonSortOutput output{entryBase,data.render.y,data.ranges.y*data.render.z,static_cast<uint32_t>(dense)};
    GPUParticlesReloadTrace::Mark("PrepareRibbonDraws.outputUpdateCB.before",dense);
    ribbonConsumer.outputs[dense]->Update(output);
    GPUParticlesReloadTrace::Mark("PrepareRibbonDraws.outputUpdateCB.after",dense);
@@ -118,7 +114,17 @@ bool GPUParticles::PrepareRibbonDraws()
     GPUParticlesReloadTrace::Mark("PrepareRibbonDraws.crossUpdateCB.after",dense);
    }else plan.crossConstants.reset();
   };
-  for(const auto& flow:ribbonRuntime.flows){const auto& definition=emitters[flow.data.render.w];if(definition.blendMode==BlendMode::Additive)prepareDraw(flow.data.ranges.y*flow.data.render.z,1,definition.ribbonDense,false);}
+  for(size_t dense=0;dense<ribbonRuntime.flows.size();++dense){
+   const auto& flow=ribbonRuntime.flows[dense];
+   if(dense<ribbonRuntime.staticFlowCount){
+    const auto& definition=emitters[flow.data.render.w];
+    if(definition.blendMode==BlendMode::Additive)prepareDraw(flow.data.ranges.y*flow.data.render.z,1,definition.ribbonDense,false);
+   }else{
+    const auto& b=ribbonRuntime.dynamicBindings[dense-ribbonRuntime.staticFlowCount];
+    if(b.active && b.presetEmitterIndex<emitters.size() && emitters[b.presetEmitterIndex].blendMode==BlendMode::Additive)
+     prepareDraw(flow.data.ranges.y*flow.data.render.z,1,static_cast<uint32_t>(dense),false);
+   }
+  }
   for(const auto& group:renderGroups)if(group.hasRibbon)prepareDraw(group.totalEntries,group.planeBudget,UINT32_MAX,group.hasCross);
   ribbonConsumer.draws.resize(cursor);
   // Existing CreateSortResources already commits all five resources only after creation succeeds.
@@ -132,8 +138,8 @@ bool GPUParticles::PrepareRibbonDraws()
   return true;
  }catch(const std::exception& error){logger::error("[GPU Particles] Ribbon draw preparation failed: {}; old shapes retained",error.what());}
  catch(...){logger::error("[GPU Particles] Ribbon draw preparation failed; old shapes retained");}
- ribbonConsumer.ready=false;ribbonConsumer.available=false;renderGroups=std::move(nativeGroups);
- for(auto& group:renderGroups){uint32_t base=0;for(auto index:group.emitters){emitters[index].groupEntryBase=base;base+=emitters[index].quota;}}
+ ribbonConsumer.ready=false;ribbonConsumer.available=false;
+ BuildRenderGroups();
  return false;
 }
 

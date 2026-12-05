@@ -6,6 +6,53 @@
 namespace GPUParticlesBatch
 {
 	inline constexpr uint32_t kSlabChunkSize = 64u;
+	inline constexpr uint32_t kSlabMetaPageSlots = 64u;
+	inline constexpr uint32_t kSlabMetaNoSidecar = 0xFFFFFFFFu;
+	inline constexpr uint32_t kSlabMetaFlagActive = 1u << 0;
+	inline constexpr uint32_t kSlabMetaFlagDraining = 1u << 1;
+	inline constexpr uint32_t kSlabMetaFlagOcclude = 1u << 2;
+
+	struct alignas(16) SlabMetaEntry
+	{
+		uint32_t instanceId = 0xFFFFFFFFu;
+		uint32_t sidecarSlabBase = kSlabMetaNoSidecar;
+		uint32_t renderMode = 0;
+		uint32_t flags = 0;
+	};
+	static_assert(sizeof(SlabMetaEntry) == 16);
+
+	struct alignas(16) SortWorkSpan
+	{
+		uint32_t entryStart = 0;
+		uint32_t entryEnd = 0;
+		uint32_t slotBase = 0;
+		uint32_t maxParticles = 0;
+		uint32_t crossPlanes = 0;
+		uint32_t pad0 = 0;
+		uint32_t pad1 = 0;
+		uint32_t pad2 = 0;
+	};
+	static_assert(sizeof(SortWorkSpan) == 32);
+
+	struct DynamicRenderParticipant
+	{
+		uint32_t slot = 0;
+		uint32_t globalInstanceId = 0;
+		uint32_t slotBase = 0;
+		uint32_t quota = 0;
+		uint32_t renderMode = 0;
+		uint32_t crossPlanes = 0;
+		uint32_t sidecarSlabBase = kSlabMetaNoSidecar;
+		uint32_t presetEmitterIndex = 0xFFFFFFFFu;
+		uint32_t meshTriangles = 0;
+		uint32_t ribbonDense = 0xFFFFFFFFu;
+		uint32_t ribbonEntries = 0;
+		uint8_t sidecarKind = 0;
+		bool occlude = true;
+		bool draining = false;
+		bool isOpaque = false;
+		float litAmount = 0.0f;
+	};
 
 	struct alignas(16) InstanceSimData
 	{
@@ -18,7 +65,7 @@ namespace GPUParticlesBatch
 		float nativeBirthVelocity[4]{};     // xyz = velocity, w = validFlag
 		uint32_t slotParams[4]{};           // x = slotBase, y = quota, z = instanceSlot, w = deadCountIndex
 		uint32_t shapeParams[4]{};          // x = shapeType, y = shapeMode, z = spawnCount, w = reserved
-		float overrides[4]{};               // x = rateScale, y = emissiveScale, z = activeFlag, w = reserved
+		float overrides[4]{};               // x = rateScale, y = emissiveScale, z = activeFlag, w = effectiveSizeJitterRange (0 = off, 0.25 = 0.75..1.25)
 	};
 	static_assert(sizeof(InstanceSimData) == 160);
 

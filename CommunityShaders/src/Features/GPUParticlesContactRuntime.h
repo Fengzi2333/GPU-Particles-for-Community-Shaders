@@ -323,7 +323,8 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 		.radius = emitter.radius, .height = emitter.shapeHeight, .scale = ToContact(emitter.shapeScale), .jitter = emitter.shapeJitter, .surfaceBias = emitter.surfaceBias,
 		.spread = emitter.spread, .speedMin = emitter.speedMinMax.x, .speedMax = emitter.speedMinMax.y,
 		.lifeMin = emitter.lifeMin, .lifeMax = emitter.lifeMax, .points = definition.shape.contactPoints,
-		.inheritedVelocity = { inheritedVelocity.x, inheritedVelocity.y, inheritedVelocity.z } };
+		.inheritedVelocity = { inheritedVelocity.x, inheritedVelocity.y, inheritedVelocity.z },
+		.sizeJitter = definition.sizeJitter, .sizeJitterRange = definition.sizeJitterRange };
 	input.gravity = ToContact(emitter.gravity);
 	uint32_t birthIndex = 0;
 	for (uint32_t i = 0; i < quota; ++i) {

@@ -355,6 +355,33 @@ bool GPUParticles::ResolveDynamicHostPosition(const GPUParticlesKernel::Instance
 	return true;
 }
 
+bool GPUParticles::IsUnifiedBatchedStaticEmitter(uint32_t a_emitterIndex) const noexcept
+{
+	if (a_emitterIndex >= emitters.size())
+		return false;
+	const auto& def = emitters[a_emitterIndex];
+	if (def.quota == 0u ||
+		!GPUParticlesBatch::IsAnalyticFastPath(static_cast<uint32_t>(def.shape.type)) ||
+		def.contactBase != UINT32_MAX ||
+		def.contact.mode != GPUParticlesContact::Mode::Off ||
+		def.sourceVelocityScale != 0.0f ||
+		def.attachRotateDirection ||
+		def.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None) {
+		return false;
+	}
+	if (def.renderMode == RenderMode::Billboard)
+		return true;
+	if (def.renderMode == RenderMode::CrossBillboard)
+		return CrossReady();
+	if (def.renderMode == RenderMode::Mesh) {
+		return def.blendMode != BlendMode::Opaque &&
+			MeshReady(a_emitterIndex) &&
+			meshRuntime && meshRuntime->committed && meshRuntime->states &&
+			meshRuntime->states->Ready(meshMainGeneration, updateTiming.frameIndex);
+	}
+	return false;
+}
+
 void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 	ID3D11DeviceContext* a_context,
 	float a_simDt,
@@ -372,7 +399,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 				dynamicDeadCountBase, false);
 		}
 		for (const auto& clear : a_clears) {
-			ExecuteClearSlab(a_context, clear.slotBase, clear.quota, clear.deadCountIndex, clear.resetDeadCount);
+			ExecuteClearSlab(a_context, clear.slotBase, clear.quota, clear.deadCountIndex, clear.resetDeadCount, clear.logicalQuota);
 		}
 	}
 
@@ -380,24 +407,130 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 	dynamicEmitPrefixScratch.clear();
 	dynamicActiveSlabsScratch.clear();
 	dynamicRenderDataScratch.clear();
+	dynamicRenderParticipants.clear();
 	dynamicTotalFastSpawns = 0;
+	staticUpdatedByUnifiedBatch.assign(emitters.size(), 0u);
 
-	if (dynamicSuperblocks == 0 || runtimeKernel.ActiveOrDrainingCount() == 0)
+	bool hasPinnedStatic = false;
+	if (!a_paused && a_simDt > 0.0f) {
+		for (uint32_t ei = 0; ei < static_cast<uint32_t>(emitters.size()); ++ei) {
+			if (IsUnifiedBatchedStaticEmitter(ei)) {
+				hasPinnedStatic = true;
+				break;
+			}
+		}
+	}
+	const bool hasDynamicLive = (dynamicSuperblocks > 0 && runtimeKernel.ActiveOrDrainingCount() > 0);
+	if (!hasPinnedStatic && !hasDynamicLive)
 		return;
 
-	// Build dense slot-indexed InstanceSimData & EmitterRenderData arrays for live instances.
+	// Build unified InstanceSimData table: [0..staticCount-1] pinned static + [staticCount..simTableCapacity-1] dynamic.
+	const uint32_t staticCount = static_cast<uint32_t>(emitters.size());
 	const auto& instances = runtimeKernel.Instances();
-	const uint32_t instanceCapacity = static_cast<uint32_t>(instances.size());
-	dynamicSimDataScratch.resize(instanceCapacity);
-	dynamicRenderDataScratch.resize(instanceCapacity);
+	const uint32_t instanceCapacity = (dynamicSuperblocks > 0) ? static_cast<uint32_t>(instances.size()) : 0u;
+	const uint32_t simTableCapacity = staticCount + instanceCapacity;
+	dynamicSimDataScratch.resize(simTableCapacity);
+	if (hasDynamicLive)
+		dynamicRenderDataScratch.resize(instanceCapacity);
+
+	if (hasPinnedStatic) {
+		for (uint32_t ei = 0; ei < staticCount; ++ei) {
+			if (!IsUnifiedBatchedStaticEmitter(ei))
+				continue;
+			auto& def = emitters[ei];
+			const float3 worldPos = ResolveWorldOrigin(def);
+			if (!def.emitterInitialized) {
+				def.previousWorldPosition = worldPos;
+				def.emitterInitialized = true;
+			}
+			const float3 prevPos = def.previousWorldPosition;
+			const float travelDistance = (worldPos - prevPos).Length();
+			const float surfaceArea = def.spawnRateArea > 0.0f ? ResolveEmissionSurfaceArea(def, ei) : 0.0f;
+			const uint64_t manualBurst = static_cast<uint64_t>(def.pendingManualBursts) * static_cast<uint64_t>(def.burstCount);
+			def.pendingManualBursts = 0;
+			GPUParticlesKernel::EmissionClockState clock{ def.emissionAccumulator, def.burstTimer, def.burstsFired };
+			const uint32_t spawnCount = AdvanceEmissionSchedule(
+				def, clock, a_simDt, travelDistance, surfaceArea, 1.0f, def.quota, manualBurst).totalSpawnCount;
+			def.emissionAccumulator = clock.accumulator;
+			def.burstTimer = clock.burstTimer;
+			def.burstsFired = clock.burstsFired;
+			def.lastSpawnCount = spawnCount;
+			def.previousWorldPosition = worldPos;
+
+			auto& sim = dynamicSimDataScratch[ei];
+			sim.positionAndRadius[0] = worldPos.x;
+			sim.positionAndRadius[1] = worldPos.y;
+			sim.positionAndRadius[2] = worldPos.z;
+			sim.positionAndRadius[3] = def.radius;
+			sim.prevPositionAndSpread[0] = prevPos.x;
+			sim.prevPositionAndSpread[1] = prevPos.y;
+			sim.prevPositionAndSpread[2] = prevPos.z;
+			sim.prevPositionAndSpread[3] = def.spread;
+			sim.directionAndSpeedMin[0] = def.direction.x;
+			sim.directionAndSpeedMin[1] = def.direction.y;
+			sim.directionAndSpeedMin[2] = def.direction.z;
+			sim.directionAndSpeedMin[3] = def.speedMin;
+			sim.gravityAndSpeedMax[0] = def.gravity.x;
+			sim.gravityAndSpeedMax[1] = def.gravity.y;
+			sim.gravityAndSpeedMax[2] = def.gravity.z;
+			sim.gravityAndSpeedMax[3] = def.speedMax;
+			sim.lifeAndShapeBias[0] = def.lifeMin;
+			sim.lifeAndShapeBias[1] = def.lifeMax;
+			sim.lifeAndShapeBias[2] = def.shape.surfaceBias;
+			sim.lifeAndShapeBias[3] = def.shape.height;
+			sim.halfExtentsAndJitter[0] = def.shape.halfExtents.x;
+			sim.halfExtentsAndJitter[1] = def.shape.halfExtents.y;
+			sim.halfExtentsAndJitter[2] = def.shape.halfExtents.z;
+			sim.halfExtentsAndJitter[3] = def.shape.jitter;
+			sim.slotParams[0] = def.slotBase;
+			sim.slotParams[1] = def.quota;
+			sim.slotParams[2] = ei;
+			sim.slotParams[3] = ei;
+			sim.shapeParams[0] = static_cast<uint32_t>(def.shape.type);
+			sim.shapeParams[1] = def.shape.mode;
+			sim.shapeParams[2] = spawnCount;
+			sim.shapeParams[3] = ei;
+			sim.overrides[0] = 1.0f;
+			sim.overrides[1] = 1.0f;
+			sim.overrides[2] = 1.0f;
+			sim.overrides[3] = def.sizeJitter ? std::clamp(def.sizeJitterRange, 0.0f, 0.99f) : 0.0f;
+
+			staticUpdatedByUnifiedBatch[ei] = 1u;
+		}
+	}
 
 	std::vector<GPUParticlesKernel::PendingSlabClear> hostLostClears;
 	auto& mutableInstances = runtimeKernel.MutableInstances();
 
-	for (uint32_t slot = 0; slot < instanceCapacity; ++slot) {
+	if (hasDynamicLive) {
+		for (uint32_t slot = 0; slot < instanceCapacity; ++slot) {
 		auto& rec = mutableInstances[slot];
-		if (rec.state != GPUParticlesKernel::InstanceState::Active && rec.state != GPUParticlesKernel::InstanceState::Draining)
+		if (rec.state != GPUParticlesKernel::InstanceState::Active &&
+			rec.state != GPUParticlesKernel::InstanceState::Draining &&
+			rec.state != GPUParticlesKernel::InstanceState::PendingAsset)
 			continue;
+
+		// Find matching EmitterDefinition for appearance/shape parameters.
+		const EmitterDefinition* def = nullptr;
+		uint32_t presetIndex = 0xFFFFFFFFu;
+		for (uint32_t ei = 0; ei < static_cast<uint32_t>(emitters.size()); ++ei) {
+			if (emitters[ei].name == rec.presetName) {
+				def = &emitters[ei];
+				presetIndex = ei;
+				break;
+			}
+		}
+		if (!def)
+			continue;
+
+		if (rec.state == GPUParticlesKernel::InstanceState::PendingAsset) {
+			if ((def->renderMode == RenderMode::Mesh && MeshReady(presetIndex)) ||
+				def->renderMode == RenderMode::Volume) {
+				runtimeKernel.PromotePendingAsset(rec.token);
+			} else {
+				continue;
+			}
+		}
 
 		float3 worldPos{};
 		if (!ResolveDynamicHostPosition(rec, worldPos)) {
@@ -411,35 +544,27 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			}
 		}
 
-		const float3 prevPos = rec.hasLastWorldPos ? float3(rec.lastWorldPos[0], rec.lastWorldPos[1], rec.lastWorldPos[2]) : worldPos;
+		const bool hadPrevPos = rec.hasLastWorldPos;
+		const float3 prevPos = hadPrevPos ? float3(rec.lastWorldPos[0], rec.lastWorldPos[1], rec.lastWorldPos[2]) : worldPos;
 		rec.lastWorldPos[0] = worldPos.x;
 		rec.lastWorldPos[1] = worldPos.y;
 		rec.lastWorldPos[2] = worldPos.z;
 		rec.hasLastWorldPos = true;
 
-		// Find matching EmitterDefinition for appearance/shape parameters.
-		const EmitterDefinition* def = nullptr;
-		for (const auto& e : emitters) {
-			if (e.name == rec.presetName) {
-				def = &e;
-				break;
-			}
-		}
-		if (!def)
-			continue;
-
+		const uint32_t logicalQuota = rec.EffectiveQuota();
 		uint32_t spawnCount = 0;
 		if (rec.state == GPUParticlesKernel::InstanceState::Active && rec.overrides.active && !a_paused && a_simDt > 0.0f) {
-			const float effectiveRate = std::max(0.0f, def->spawnRate * rec.overrides.rateScale);
-			rec.spawnAccumulator += effectiveRate * a_simDt;
-			const uint32_t rateSpawns = static_cast<uint32_t>(rec.spawnAccumulator);
-			rec.spawnAccumulator -= static_cast<float>(rateSpawns);
-			spawnCount = std::min(rateSpawns, def->maxSpawnPerFrame) + rec.pendingBurstCount;
+			const float travelDistance = hadPrevPos ? (worldPos - prevPos).Length() : 0.0f;
+			const float surfaceArea = def->spawnRateArea > 0.0f ? ResolveEmissionSurfaceArea(*def, presetIndex) : 0.0f;
+			const uint64_t manualBurst = static_cast<uint64_t>(rec.pendingBurstCount) * static_cast<uint64_t>(def->burstCount > 0 ? def->burstCount : 1u);
 			rec.pendingBurstCount = 0;
-			spawnCount = std::min(spawnCount, rec.slab.quota);
+			spawnCount = AdvanceEmissionSchedule(
+				*def, rec.emissionClock, a_simDt, travelDistance, surfaceArea,
+				rec.overrides.rateScale, logicalQuota, manualBurst).totalSpawnCount;
 		}
 
-		auto& sim = dynamicSimDataScratch[slot];
+		const uint32_t globalInstanceId = DynamicInstanceBase() + slot;
+		auto& sim = dynamicSimDataScratch[globalInstanceId];
 		sim.positionAndRadius[0] = worldPos.x;
 		sim.positionAndRadius[1] = worldPos.y;
 		sim.positionAndRadius[2] = worldPos.z;
@@ -465,15 +590,17 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		sim.halfExtentsAndJitter[2] = def->shape.halfExtents.z;
 		sim.halfExtentsAndJitter[3] = def->shape.jitter;
 		sim.slotParams[0] = rec.slab.slotBase;
-		sim.slotParams[1] = rec.slab.quota;
-		sim.slotParams[2] = slot;
+		sim.slotParams[1] = logicalQuota;
+		sim.slotParams[2] = globalInstanceId;
 		sim.slotParams[3] = dynamicDeadCountBase + slot;
 		sim.shapeParams[0] = static_cast<uint32_t>(def->shape.type);
 		sim.shapeParams[1] = def->shape.mode;
 		sim.shapeParams[2] = spawnCount;
+		sim.shapeParams[3] = globalInstanceId;
 		sim.overrides[0] = rec.overrides.rateScale;
 		sim.overrides[1] = rec.overrides.emissiveScale;
 		sim.overrides[2] = (rec.state == GPUParticlesKernel::InstanceState::Active && rec.overrides.active) ? 1.0f : 0.0f;
+		sim.overrides[3] = def->sizeJitter ? std::clamp(def->sizeJitterRange, 0.0f, 0.99f) : 0.0f;
 
 		auto& rd = dynamicRenderDataScratch[slot];
 		for (uint32_t k = 0; k < 4; ++k) {
@@ -486,30 +613,121 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		}
 		rd.position = float4(worldPos.x, worldPos.y, worldPos.z, 0.0f);
 		rd.softParams = float4(def->softness, def->softenNearFade, 0.0f, 0.0f);
-		rd.slotParams = uint4(def->textureIndex, slot, rec.slab.slotBase, rec.slab.quota);
+		rd.slotParams = uint4(def->textureIndex, globalInstanceId, rec.slab.slotBase, logicalQuota);
 		rd.uvScale = float4(def->uvScale.x, def->uvScale.y, 0.0f, 0.0f);
 		rd.materialBaseOpacity = float4(def->material.baseColor[0], def->material.baseColor[1], def->material.baseColor[2], def->material.opacity);
 		rd.materialEmission = float4(def->material.emissionColor[0], def->material.emissionColor[1], def->material.emissionColor[2],
 			def->material.emissionStrength * rec.overrides.emissiveScale);
 		rd.materialParams = float4(def->material.opticalDepth,
-			static_cast<float>(GPUParticlesMaterial::SourceFlags(def->material, def->textureIndex != kNoTexture)), 0.0f, 0.0f);
+			static_cast<float>(GPUParticlesMaterial::SourceFlags(def->material, def->textureIndex != kNoTexture)), def->additivity, 0.0f);
 		rd.materialTextureIndices = uint4(def->materialTextureIndices[0], def->materialTextureIndices[1],
 			def->materialTextureIndices[2], def->materialTextureIndices[3]);
+
+		GPUParticlesBatch::DynamicRenderParticipant participant{};
+		participant.slot = slot;
+		participant.globalInstanceId = globalInstanceId;
+		participant.slotBase = rec.slab.slotBase;
+		participant.quota = logicalQuota;
+		participant.renderMode = static_cast<uint32_t>(def->renderMode);
+		participant.presetEmitterIndex = presetIndex;
+		participant.sidecarKind = static_cast<uint8_t>(rec.sidecarKind);
+		participant.sidecarSlabBase = rec.sidecarSlab.valid ? rec.sidecarSlab.slotBase : GPUParticlesBatch::kSlabMetaNoSidecar;
+		if (def->renderMode == RenderMode::CrossBillboard &&
+			rec.sidecarKind == GPUParticlesKernel::SidecarKind::CrossState &&
+			rec.sidecarSlab.valid && rec.sidecarSlab.quota >= rec.slab.quota) {
+			participant.crossPlanes = std::max(1u, def->cross.planeCount);
+		} else {
+			participant.crossPlanes = 0u;
+		}
+		if (def->renderMode == RenderMode::Mesh &&
+			rec.sidecarKind == GPUParticlesKernel::SidecarKind::MeshState &&
+			rec.sidecarSlab.valid && rec.sidecarSlab.quota >= rec.slab.quota &&
+			MeshReady(presetIndex) && presetIndex < meshRuntime->drawRows.size()) {
+			participant.meshTriangles = meshRuntime->drawRows[presetIndex].y;
+		} else {
+			participant.meshTriangles = 0u;
+		}
+		participant.occlude = EmitterOccluded(*def);
+		participant.draining = rec.state == GPUParticlesKernel::InstanceState::Draining;
+		participant.isOpaque = (def->blendMode == BlendMode::Opaque);
+		participant.litAmount = def->litAmount;
+		if (def->renderMode == RenderMode::Ribbon && ribbonRuntime.available) {
+			for (size_t d = 0; d < ribbonRuntime.dynamicBindings.size(); ++d) {
+				const auto& b = ribbonRuntime.dynamicBindings[d];
+				if (b.active && b.token == rec.token) {
+					const uint32_t dense = ribbonRuntime.staticFlowCount + static_cast<uint32_t>(d);
+					if (dense < ribbonRuntime.flows.size()) {
+						const auto& flowData = ribbonRuntime.flows[dense].data;
+						participant.ribbonDense = dense;
+						participant.ribbonEntries = flowData.ranges.y * flowData.render.z;
+					}
+					break;
+				}
+			}
+		}
+		dynamicRenderParticipants.push_back(participant);
+		}
 	}
 
 	if (clearSlabCS && clearSlabCB) {
 		for (const auto& clear : hostLostClears) {
-			ExecuteClearSlab(a_context, clear.slotBase, clear.quota, clear.deadCountIndex, clear.resetDeadCount);
+			ExecuteClearSlab(a_context, clear.slotBase, clear.quota, clear.deadCountIndex, clear.resetDeadCount, clear.logicalQuota);
 		}
+	}
+
+	// Partition active instances (pinned static + dynamic) into Billboard vs CrossBillboard vs Mesh buckets.
+	// ParticleChain dynamic Ribbons share billboardSimScratch for unified Phase 2 SimulateBatchedCS,
+	// while Phase 1 (EmitCS with birth receipts) and Phase 3 (FinishDynamicRibbonChain) bracket it.
+	std::vector<GPUParticlesBatch::InstanceSimData> billboardSimScratch(simTableCapacity);
+	std::vector<GPUParticlesBatch::InstanceSimData> crossSimScratch(simTableCapacity);
+	std::vector<GPUParticlesBatch::InstanceSimData> meshSimScratch(simTableCapacity);
+	for (uint32_t ei = 0; ei < staticCount; ++ei) {
+		if (staticUpdatedByUnifiedBatch[ei] == 0u)
+			continue;
+		const auto mode = emitters[ei].renderMode;
+		if (mode == RenderMode::CrossBillboard)
+			crossSimScratch[ei] = dynamicSimDataScratch[ei];
+		else if (mode == RenderMode::Mesh)
+			meshSimScratch[ei] = dynamicSimDataScratch[ei];
+		else
+			billboardSimScratch[ei] = dynamicSimDataScratch[ei];
+	}
+	bool hasDynamicRibbonChain = false;
+	for (const auto& p : dynamicRenderParticipants) {
+		if (p.renderMode == static_cast<uint32_t>(RenderMode::Ribbon)) {
+			if (p.ribbonDense < ribbonRuntime.flows.size() && ribbonRuntime.flows[p.ribbonDense].data.mode.x == 1u) {
+				hasDynamicRibbonChain = true;
+				billboardSimScratch[p.globalInstanceId] = dynamicSimDataScratch[p.globalInstanceId];
+				billboardSimScratch[p.globalInstanceId].shapeParams[2] = 0u;
+				billboardSimScratch[p.globalInstanceId].slotParams[1] = ribbonRuntime.flows[p.ribbonDense].data.ranges.w;
+			}
+			continue;
+		}
+		if (p.crossPlanes > 0u && p.sidecarSlabBase != GPUParticlesBatch::kSlabMetaNoSidecar)
+			crossSimScratch[p.globalInstanceId] = dynamicSimDataScratch[p.globalInstanceId];
+		else if (p.meshTriangles > 0u && p.sidecarSlabBase != GPUParticlesBatch::kSlabMetaNoSidecar)
+			meshSimScratch[p.globalInstanceId] = dynamicSimDataScratch[p.globalInstanceId];
+		else
+			billboardSimScratch[p.globalInstanceId] = dynamicSimDataScratch[p.globalInstanceId];
 	}
 
 	std::vector<uint32_t> dedicatedSlots;
 	dynamicTotalFastSpawns = GPUParticlesBatch::BatchFrameBuilder::BuildEmitPrefixTable(
-		dynamicSimDataScratch, dynamicEmitPrefixScratch, dedicatedSlots);
+		billboardSimScratch, dynamicEmitPrefixScratch, dedicatedSlots);
 	GPUParticlesBatch::BatchFrameBuilder::BuildActiveSlabTable(
-		dynamicSimDataScratch, dynamicActiveSlabsScratch);
+		billboardSimScratch, dynamicActiveSlabsScratch);
 
-	if (dynamicActiveSlabsScratch.empty())
+	const uint32_t crossTotalSpawns = GPUParticlesBatch::BatchFrameBuilder::BuildEmitPrefixTable(
+		crossSimScratch, dynamicCrossEmitPrefixScratch, dedicatedSlots);
+	GPUParticlesBatch::BatchFrameBuilder::BuildActiveSlabTable(
+		crossSimScratch, dynamicCrossActiveSlabsScratch);
+
+	const uint32_t meshTotalSpawns = GPUParticlesBatch::BatchFrameBuilder::BuildEmitPrefixTable(
+		meshSimScratch, dynamicMeshEmitPrefixScratch, dedicatedSlots);
+	GPUParticlesBatch::BatchFrameBuilder::BuildActiveSlabTable(
+		meshSimScratch, dynamicMeshActiveSlabsScratch);
+
+	if (dynamicActiveSlabsScratch.empty() && dynamicCrossActiveSlabsScratch.empty() && dynamicMeshActiveSlabsScratch.empty() && !hasDynamicRibbonChain)
 		return;
 
 	auto ensureDynamicBuffer = [](eastl::unique_ptr<StructuredBuffer>& a_buf, uint32_t& a_cap, uint32_t a_needed, UINT a_stride, const char* a_name) {
@@ -532,33 +750,62 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 	};
 
 	try {
-		if (!ensureDynamicBuffer(dynamicSimDataBuffer, dynamicSimDataCapacity, instanceCapacity, sizeof(GPUParticlesBatch::InstanceSimData), "GPUParticles::DynamicSimData"))
+		if (simTableCapacity == 0 ||
+			!ensureDynamicBuffer(dynamicSimDataBuffer, dynamicSimDataCapacity, simTableCapacity, sizeof(GPUParticlesBatch::InstanceSimData), "GPUParticles::DynamicSimData"))
 			return;
 		dynamicSimDataBuffer->Update(dynamicSimDataScratch.data(), dynamicSimDataScratch.size() * sizeof(GPUParticlesBatch::InstanceSimData));
 
-		if (!ensureDynamicBuffer(dynamicActiveSlabsBuffer, dynamicActiveSlabsCapacity, static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), sizeof(GPUParticlesBatch::ActiveSlabChunk), "GPUParticles::DynamicActiveSlabs"))
-			return;
-		dynamicActiveSlabsBuffer->Update(dynamicActiveSlabsScratch.data(), dynamicActiveSlabsScratch.size() * sizeof(GPUParticlesBatch::ActiveSlabChunk));
-
-		if (!ensureDynamicBuffer(dynamicRenderDataBuffer, dynamicRenderDataCapacity, instanceCapacity, sizeof(EmitterRenderData), "GPUParticles::DynamicRenderData"))
-			return;
-		dynamicRenderDataBuffer->Update(dynamicRenderDataScratch.data(), dynamicRenderDataScratch.size() * sizeof(EmitterRenderData));
+		if (!dynamicActiveSlabsScratch.empty()) {
+			if (!ensureDynamicBuffer(dynamicActiveSlabsBuffer, dynamicActiveSlabsCapacity, static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), sizeof(GPUParticlesBatch::ActiveSlabChunk), "GPUParticles::DynamicActiveSlabs"))
+				return;
+			dynamicActiveSlabsBuffer->Update(dynamicActiveSlabsScratch.data(), dynamicActiveSlabsScratch.size() * sizeof(GPUParticlesBatch::ActiveSlabChunk));
+		}
 
 		if (dynamicTotalFastSpawns > 0 && !dynamicEmitPrefixScratch.empty()) {
 			if (ensureDynamicBuffer(dynamicEmitPrefixBuffer, dynamicEmitPrefixCapacity, static_cast<uint32_t>(dynamicEmitPrefixScratch.size()), sizeof(GPUParticlesBatch::EmitPrefixEntry), "GPUParticles::DynamicEmitPrefix")) {
 				dynamicEmitPrefixBuffer->Update(dynamicEmitPrefixScratch.data(), dynamicEmitPrefixScratch.size() * sizeof(GPUParticlesBatch::EmitPrefixEntry));
 			}
 		}
+
+		if (!dynamicCrossActiveSlabsScratch.empty()) {
+			if (!ensureDynamicBuffer(dynamicCrossActiveSlabsBuffer, dynamicCrossActiveSlabsCapacity, static_cast<uint32_t>(dynamicCrossActiveSlabsScratch.size()), sizeof(GPUParticlesBatch::ActiveSlabChunk), "GPUParticles::DynamicCrossActiveSlabs"))
+				dynamicCrossActiveSlabsScratch.clear();
+			else
+				dynamicCrossActiveSlabsBuffer->Update(dynamicCrossActiveSlabsScratch.data(), dynamicCrossActiveSlabsScratch.size() * sizeof(GPUParticlesBatch::ActiveSlabChunk));
+		}
+
+		if (crossTotalSpawns > 0 && !dynamicCrossEmitPrefixScratch.empty()) {
+			if (ensureDynamicBuffer(dynamicCrossEmitPrefixBuffer, dynamicCrossEmitPrefixCapacity, static_cast<uint32_t>(dynamicCrossEmitPrefixScratch.size()), sizeof(GPUParticlesBatch::EmitPrefixEntry), "GPUParticles::DynamicCrossEmitPrefix")) {
+				dynamicCrossEmitPrefixBuffer->Update(dynamicCrossEmitPrefixScratch.data(), dynamicCrossEmitPrefixScratch.size() * sizeof(GPUParticlesBatch::EmitPrefixEntry));
+			}
+		}
+
+		if (!dynamicMeshActiveSlabsScratch.empty()) {
+			if (!ensureDynamicBuffer(dynamicMeshActiveSlabsBuffer, dynamicMeshActiveSlabsCapacity, static_cast<uint32_t>(dynamicMeshActiveSlabsScratch.size()), sizeof(GPUParticlesBatch::ActiveSlabChunk), "GPUParticles::DynamicMeshActiveSlabs"))
+				dynamicMeshActiveSlabsScratch.clear();
+			else
+				dynamicMeshActiveSlabsBuffer->Update(dynamicMeshActiveSlabsScratch.data(), dynamicMeshActiveSlabsScratch.size() * sizeof(GPUParticlesBatch::ActiveSlabChunk));
+		}
+
+		if (meshTotalSpawns > 0 && !dynamicMeshEmitPrefixScratch.empty()) {
+			if (ensureDynamicBuffer(dynamicMeshEmitPrefixBuffer, dynamicMeshEmitPrefixCapacity, static_cast<uint32_t>(dynamicMeshEmitPrefixScratch.size()), sizeof(GPUParticlesBatch::EmitPrefixEntry), "GPUParticles::DynamicMeshEmitPrefix")) {
+				dynamicMeshEmitPrefixBuffer->Update(dynamicMeshEmitPrefixScratch.data(), dynamicMeshEmitPrefixScratch.size() * sizeof(GPUParticlesBatch::EmitPrefixEntry));
+			}
+		}
 	} catch (const std::exception& e) {
 		logger::warn("[GPU Particles] Dynamic batch buffer upload failed: {}", e.what());
 		dynamicActiveSlabsScratch.clear();
+		dynamicCrossActiveSlabsScratch.clear();
+		dynamicMeshActiveSlabsScratch.clear();
 		return;
 	}
 
 	if (a_paused || a_simDt <= 0.0f)
 		return;
 
+	// Phase 1 (Emit): Billboard batched emit + sharded ParticleChain Ribbon emits (before any Simulate).
 	ID3D11UnorderedAccessView* uavs[3] = { particleBuffer->uav.get(), deadListBuffer->uav.get(), deadCountBuffer->uav.get() };
+	ID3D11UnorderedAccessView* nullUavs[3] = { nullptr, nullptr, nullptr };
 	a_context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
 
 	if (dynamicTotalFastSpawns > 0 && emitBatchedCS && emitBatchedCB && dynamicEmitPrefixBuffer && dynamicEmitPrefixBuffer->SRV()) {
@@ -572,7 +819,44 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		a_context->Dispatch((dynamicTotalFastSpawns + kThreadGroupSize - 1u) / kThreadGroupSize, 1u, 1u);
 	}
 
-	if (simulateBatchedCS && simulateBatchedCB) {
+	if (hasDynamicRibbonChain && ribbonRuntime.available && ribbonRuntime.emit && emitterCB && perFrameCB) {
+		a_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+		for (const auto& p : dynamicRenderParticipants) {
+			if (p.renderMode != static_cast<uint32_t>(RenderMode::Ribbon) || p.ribbonDense >= ribbonRuntime.flows.size())
+				continue;
+			const auto& flowData = ribbonRuntime.flows[p.ribbonDense].data;
+			if (flowData.mode.x != 1u || p.presetEmitterIndex >= emitters.size())
+				continue;
+			const auto& sim = dynamicSimDataScratch[p.globalInstanceId];
+			const uint32_t requestedSpawns = sim.shapeParams[2];
+			uint32_t ribbonSpawns = requestedSpawns;
+			const auto& def = emitters[p.presetEmitterIndex];
+			if (!BeginDynamicRibbonBirths(p.ribbonDense, def.ribbon.maxSamples, requestedSpawns, ribbonSpawns))
+				continue;
+			if (ribbonSpawns > 0u) {
+				const float3 worldOrigin(sim.positionAndRadius[0], sim.positionAndRadius[1], sim.positionAndRadius[2]);
+				EmitterData emitterData = BuildEmitterData(def, worldOrigin, p.globalInstanceId, p.slotBase, ribbonSpawns);
+				emitterData.prevPosition = float3(sim.prevPositionAndSpread[0], sim.prevPositionAndSpread[1], sim.prevPositionAndSpread[2]);
+				emitterData.maxParticles = flowData.ranges.w;
+				emitterCB->Update(emitterData);
+				ID3D11Buffer* cbs[2] = { emitterCB->CB(), perFrameCB->CB() };
+				a_context->CSSetConstantBuffers(0, 2, cbs);
+				a_context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+				a_context->CSSetShader(ribbonRuntime.emit.get(), nullptr, 0);
+				a_context->Dispatch((ribbonSpawns + kThreadGroupSize - 1u) / kThreadGroupSize, 1u, 1u);
+				a_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+			}
+		}
+		ID3D11UnorderedAccessView* nullReceiptUav[1] = { nullptr };
+		a_context->CSSetUnorderedAccessViews(3, 1, nullReceiptUav, nullptr);
+		ID3D11Buffer* nullCbs[2] = { nullptr, nullptr };
+		a_context->CSSetConstantBuffers(0, 2, nullCbs);
+		a_context->CSSetShader(nullptr, nullptr, 0);
+		a_context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+	}
+
+	// Phase 2 (Simulate): unified SimulateBatchedCS across all dynamic Billboards and ParticleChain Ribbons.
+	if (!dynamicActiveSlabsScratch.empty() && simulateBatchedCS && simulateBatchedCB && dynamicActiveSlabsBuffer && dynamicActiveSlabsBuffer->SRV()) {
 		SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), { 0u, 0u } };
 		simulateBatchedCB->Update(simCb);
 		ID3D11Buffer* cbs[1] = { simulateBatchedCB->CB() };
@@ -583,28 +867,116 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		a_context->Dispatch(static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), 1u, 1u);
 	}
 
+	if (!dynamicCrossActiveSlabsScratch.empty() && crossAvailable && crossStateBuffer && crossStateBuffer->uav) {
+		CreateCrossShaders();
+		BuildCrossSnapshot();
+		if (UploadCrossSnapshot(false) && crossEmitterBuffer && crossEmitterBuffer->SRV()) {
+			ID3D11UnorderedAccessView* crossUav[1] = { crossStateBuffer->uav.get() };
+			a_context->CSSetUnorderedAccessViews(3, 1, crossUav, nullptr);
+			ID3D11ShaderResourceView* crossEmitterSrv[1] = { crossEmitterBuffer->SRV() };
+			a_context->CSSetShaderResources(2, 1, crossEmitterSrv);
+
+			if (crossTotalSpawns > 0 && emitBatchedCrossCS && emitBatchedCB && dynamicCrossEmitPrefixBuffer && dynamicCrossEmitPrefixBuffer->SRV()) {
+				EmitBatchedCBData emitCb{ crossTotalSpawns, static_cast<uint32_t>(dynamicCrossEmitPrefixScratch.size()), updateTiming.frameIndex, 0u };
+				emitBatchedCB->Update(emitCb);
+				ID3D11Buffer* cbs[1] = { emitBatchedCB->CB() };
+				ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->SRV(), dynamicCrossEmitPrefixBuffer->SRV() };
+				a_context->CSSetShader(emitBatchedCrossCS.get(), nullptr, 0);
+				a_context->CSSetConstantBuffers(0, 1, cbs);
+				a_context->CSSetShaderResources(0, 2, srvs);
+				a_context->Dispatch((crossTotalSpawns + kThreadGroupSize - 1u) / kThreadGroupSize, 1u, 1u);
+			}
+
+			if (simulateBatchedCrossCS && simulateBatchedCB && dynamicCrossActiveSlabsBuffer && dynamicCrossActiveSlabsBuffer->SRV()) {
+				SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicCrossActiveSlabsScratch.size()), { 0u, 0u } };
+				simulateBatchedCB->Update(simCb);
+				ID3D11Buffer* cbs[1] = { simulateBatchedCB->CB() };
+				ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->SRV(), dynamicCrossActiveSlabsBuffer->SRV() };
+				a_context->CSSetShader(simulateBatchedCrossCS.get(), nullptr, 0);
+				a_context->CSSetConstantBuffers(0, 1, cbs);
+				a_context->CSSetShaderResources(0, 2, srvs);
+				a_context->Dispatch(static_cast<uint32_t>(dynamicCrossActiveSlabsScratch.size()), 1u, 1u);
+			}
+
+			ID3D11UnorderedAccessView* nullCrossUav[1] = { nullptr };
+			ID3D11ShaderResourceView* nullCrossSrv[1] = { nullptr };
+			a_context->CSSetUnorderedAccessViews(3, 1, nullCrossUav, nullptr);
+			a_context->CSSetShaderResources(2, 1, nullCrossSrv);
+		}
+	}
+
+	if (!dynamicMeshActiveSlabsScratch.empty() && meshRuntime && meshRuntime->committed && meshRuntime->states &&
+		meshRuntime->states->Ready(meshMainGeneration, updateTiming.frameIndex)) {
+		ID3D11UnorderedAccessView* meshUav[1] = { meshRuntime->states->StateUAV() };
+		ID3D11ShaderResourceView* meshMetaSrv[1] = { meshRuntime->states->MetaSRV() };
+		ID3D11Buffer* meshPubCb[1] = { meshRuntime->states->PublicationCB() };
+		if (meshUav[0] && meshMetaSrv[0] && meshPubCb[0]) {
+			a_context->CSSetUnorderedAccessViews(3, 1, meshUav, nullptr);
+			a_context->CSSetShaderResources(2, 1, meshMetaSrv);
+			a_context->CSSetConstantBuffers(3, 1, meshPubCb);
+
+			if (meshTotalSpawns > 0 && emitBatchedMeshCS && emitBatchedCB && dynamicMeshEmitPrefixBuffer && dynamicMeshEmitPrefixBuffer->SRV()) {
+				EmitBatchedCBData emitCb{ meshTotalSpawns, static_cast<uint32_t>(dynamicMeshEmitPrefixScratch.size()), updateTiming.frameIndex, 0u };
+				emitBatchedCB->Update(emitCb);
+				ID3D11Buffer* cbs[1] = { emitBatchedCB->CB() };
+				ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->SRV(), dynamicMeshEmitPrefixBuffer->SRV() };
+				a_context->CSSetShader(emitBatchedMeshCS.get(), nullptr, 0);
+				a_context->CSSetConstantBuffers(0, 1, cbs);
+				a_context->CSSetShaderResources(0, 2, srvs);
+				a_context->Dispatch((meshTotalSpawns + kThreadGroupSize - 1u) / kThreadGroupSize, 1u, 1u);
+			}
+
+			if (simulateBatchedMeshCS && simulateBatchedCB && dynamicMeshActiveSlabsBuffer && dynamicMeshActiveSlabsBuffer->SRV()) {
+				SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicMeshActiveSlabsScratch.size()), { 0u, 0u } };
+				simulateBatchedCB->Update(simCb);
+				ID3D11Buffer* cbs[1] = { simulateBatchedCB->CB() };
+				ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->SRV(), dynamicMeshActiveSlabsBuffer->SRV() };
+				a_context->CSSetShader(simulateBatchedMeshCS.get(), nullptr, 0);
+				a_context->CSSetConstantBuffers(0, 1, cbs);
+				a_context->CSSetShaderResources(0, 2, srvs);
+				a_context->Dispatch(static_cast<uint32_t>(dynamicMeshActiveSlabsScratch.size()), 1u, 1u);
+			}
+
+			ID3D11UnorderedAccessView* nullMeshUav[1] = { nullptr };
+			ID3D11ShaderResourceView* nullMeshSrv[1] = { nullptr };
+			ID3D11Buffer* nullMeshCb[1] = { nullptr };
+			a_context->CSSetUnorderedAccessViews(3, 1, nullMeshUav, nullptr);
+			a_context->CSSetShaderResources(2, 1, nullMeshSrv);
+			a_context->CSSetConstantBuffers(3, 1, nullMeshCb);
+		}
+	}
+
 	ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
-	ID3D11UnorderedAccessView* nullUavs[3] = { nullptr, nullptr, nullptr };
 	a_context->CSSetShaderResources(0, 2, nullSrvs);
 	a_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+
+	// Phase 3 (Post-Simulate / Topology Commit): prune expired nodes & link sharded birth receipts for all active ParticleChain Ribbons.
+	if (hasDynamicRibbonChain && ribbonRuntime.available) {
+		for (const auto& p : dynamicRenderParticipants) {
+			if (p.renderMode != static_cast<uint32_t>(RenderMode::Ribbon) || p.ribbonDense >= ribbonRuntime.flows.size())
+				continue;
+			if (ribbonRuntime.flows[p.ribbonDense].data.mode.x != 1u)
+				continue;
+			FinishDynamicRibbonChain(p.ribbonDense);
+		}
+	}
 }
 
-void GPUParticles::DrawDynamicBatchedAdditive(ID3D11DeviceContext* a_context)
+void GPUParticles::DrawDynamicUnsortedFallback(ID3D11DeviceContext* a_context)
 {
 	if (!a_context || dynamicActiveSlabsScratch.empty() || !renderVSBatchedSlabs || !renderPS ||
 		!particleBuffer || !dynamicActiveSlabsBuffer || !dynamicActiveSlabsBuffer->SRV() ||
-		!dynamicRenderDataBuffer || !dynamicRenderDataBuffer->SRV())
+		!emitterRenderDataBuffer || !emitterRenderDataBuffer->SRV())
 		return;
 
-	ID3D11ShaderResourceView* prevPsRenderData = emitterRenderDataBuffer ? emitterRenderDataBuffer->SRV() : nullptr;
-	ID3D11ShaderResourceView* dynPsRenderData[] = { dynamicRenderDataBuffer->SRV() };
+	ID3D11ShaderResourceView* dynPsRenderData[] = { emitterRenderDataBuffer->SRV() };
 	a_context->PSSetShaderResources(1, 1, dynPsRenderData);
 
 	a_context->VSSetShader(renderVSBatchedSlabs.get(), nullptr, 0);
 	ID3D11ShaderResourceView* vsViews[3] = {
 		particleBuffer->srv.get(),
 		dynamicActiveSlabsBuffer->SRV(),
-		dynamicRenderDataBuffer->SRV() };
+		emitterRenderDataBuffer->SRV() };
 	a_context->VSSetShaderResources(0, 3, vsViews);
 
 	const uint32_t totalInstances = static_cast<uint32_t>(dynamicActiveSlabsScratch.size()) * GPUParticlesBatch::kSlabChunkSize;
@@ -612,5 +984,4 @@ void GPUParticles::DrawDynamicBatchedAdditive(ID3D11DeviceContext* a_context)
 
 	ID3D11ShaderResourceView* nullVsViews[3] = { nullptr, nullptr, nullptr };
 	a_context->VSSetShaderResources(0, 3, nullVsViews);
-	a_context->PSSetShaderResources(1, 1, &prevPsRenderData);
 }

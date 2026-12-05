@@ -22,6 +22,10 @@ cbuffer ClearSlabCB : register(b0)
 	particles[globalSlot] = (ParticleData)0;
 	deadList[globalSlot] = localSlot;
 
-	if (localSlot == 0 && resetDeadCount != 0)
-		deadCounts[deadCountIndex] = quota;
+	if (localSlot == 0 && resetDeadCount != 0) {
+		uint initialDead = (resetDeadCount & 0x80000000u) != 0u
+			? min(resetDeadCount & 0x7FFFFFFFu, quota)
+			: quota;
+		deadCounts[deadCountIndex] = initialDead;
+	}
 }

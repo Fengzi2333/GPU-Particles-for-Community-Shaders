@@ -18,6 +18,49 @@
 // far below the thickness of a sprite, so the order they come out in is the order
 // they should be composited in.
 static const uint GPUPARTICLES_SORT_BIN_COUNT = 32768u;
+static const uint GPUPARTICLES_MAX_SORT_PRIMITIVES = 16777216u;
+static const uint GPUPARTICLES_SORT_INVALID = 0xFFFFFFFFu;
+static const uint GPUPARTICLES_SORT_RIBBON_BIT = 0x80000000u;
+static const uint GPUPARTICLES_SORT_CROSS_BIT = 0x40000000u;
+static const uint GPUPARTICLES_SORT_CROSS_PLANE_SHIFT = 25u;
+static const uint GPUPARTICLES_SORT_CROSS_PLANE_MASK = 0x1Fu;
+static const uint GPUPARTICLES_SORT_CROSS_SLOT_MASK = 0x1FFFFFFu;
+
+uint GPUParticles_PackCrossPrimitive(uint a_slotIndex, uint a_plane)
+{
+	return GPUPARTICLES_SORT_CROSS_BIT |
+		((a_plane & GPUPARTICLES_SORT_CROSS_PLANE_MASK) << GPUPARTICLES_SORT_CROSS_PLANE_SHIFT) |
+		(a_slotIndex & GPUPARTICLES_SORT_CROSS_SLOT_MASK);
+}
+
+bool GPUParticles_IsCrossPrimitive(uint a_ref)
+{
+	return a_ref != GPUPARTICLES_SORT_INVALID &&
+		(a_ref & GPUPARTICLES_SORT_RIBBON_BIT) == 0u &&
+		(a_ref & GPUPARTICLES_SORT_CROSS_BIT) != 0u;
+}
+
+uint GPUParticles_UnpackCrossSlot(uint a_ref)
+{
+	return a_ref & GPUPARTICLES_SORT_CROSS_SLOT_MASK;
+}
+
+uint GPUParticles_UnpackCrossPlane(uint a_ref)
+{
+	return (a_ref >> GPUPARTICLES_SORT_CROSS_PLANE_SHIFT) & GPUPARTICLES_SORT_CROSS_PLANE_MASK;
+}
+
+struct GPUParticles_SortWorkSpan
+{
+	uint entryStart;
+	uint entryEnd;
+	uint slotBase;
+	uint maxParticles;
+	uint crossPlanes;
+	uint pad0;
+	uint pad1;
+	uint pad2;
+};
 
 // The scan pass runs as one workgroup, so the thread count is also the number of
 // bins each thread owns.

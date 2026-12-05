@@ -251,6 +251,84 @@ namespace
 		}
 		reader.join();
 	}
+
+	void TestSidecarArenaBudgetAndArchetypeDesc()
+	{
+		// Byte-budget clamping: 10 superblocks requested * 4096 * 48B = 1.92 MiB, clamped by 256 KiB budget -> 1 superblock (4096 slots).
+		SidecarSlabArena arena;
+		arena.Configure(0u, 10u, 48u, 256ull * 1024ull);
+		assert(arena.ElementStride() == 48u);
+		assert(arena.SuperblockCount() == 1u);
+		assert(arena.TotalSlots() == 4096u);
+
+		// RuntimeKernel generic SidecarSlabArena + PromotePendingAsset + usesMainPool=false
+		RuntimeKernel kernel(16);
+		kernel.ConfigurePool(0u, 4u, 0u, SubpoolLimits{});
+		kernel.ConfigureSidecarPool(SidecarKind::MeshState, 128u, 1u, 48u);
+		kernel.ConfigureSidecarPool(SidecarKind::RibbonChain, 0u, 1u, 48u);
+
+		std::vector<ArchetypeSummary> items;
+		{
+			ArchetypeSummary mesh;
+			mesh.name = "dyn_mesh";
+			mesh.requestedQuota = 64u;
+			mesh.quantizedQuota = 64u;
+			mesh.lifeMax = 2.0f;
+			mesh.needsAsyncAsset = true;
+			mesh.subpoolDemand.meshInstances = 1u;
+			mesh.desc = { SidecarKind::MeshState, 48u, 1u, false, true };
+			items.push_back(mesh);
+
+			ArchetypeSummary historyRibbon;
+			historyRibbon.name = "dyn_history_ribbon";
+			historyRibbon.requestedQuota = 0u;
+			historyRibbon.quantizedQuota = 0u;
+			historyRibbon.ribbonLifetime = 1.5f;
+			historyRibbon.desc = { SidecarKind::None, 0u, 4u, false, false };
+			items.push_back(historyRibbon);
+		}
+		kernel.Archetypes().Replace(std::make_shared<const ArchetypeRegistry>(std::move(items)));
+
+		SpawnRequest meshReq{};
+		meshReq.presetName = "dyn_mesh";
+		meshReq.hostKind = HostKind::WorldPosition;
+		const InstanceToken meshTok = kernel.SpawnInstanceSync(meshReq);
+		assert(meshTok != kInvalidToken);
+
+		SpawnRequest ribbonReq{};
+		ribbonReq.presetName = "dyn_history_ribbon";
+		ribbonReq.hostKind = HostKind::WorldPosition;
+		const InstanceToken ribbonTok = kernel.SpawnInstanceSync(ribbonReq);
+		assert(ribbonTok != kInvalidToken);
+
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+
+		const auto* meshRec = kernel.GetRecord(meshTok);
+		assert(meshRec != nullptr);
+		assert(meshRec->state == InstanceState::PendingAsset);
+		assert(meshRec->slab.valid && meshRec->slab.quota == 64u);
+		assert(meshRec->sidecarKind == SidecarKind::MeshState);
+		assert(meshRec->sidecarSlab.valid && meshRec->sidecarSlab.slotBase == 128u && meshRec->sidecarSlab.quota == 64u);
+		assert(kernel.SidecarArena(SidecarKind::MeshState).AllocatedSlots() == 64u);
+		assert(kernel.SidecarArena(SidecarKind::MeshState).AllocatedBytes() == 64ull * 48ull);
+		assert(kernel.PromotePendingAsset(meshTok));
+		assert(kernel.GetRecord(meshTok)->state == InstanceState::Active);
+
+		const auto* ribbonRec = kernel.GetRecord(ribbonTok);
+		assert(ribbonRec != nullptr);
+		assert(ribbonRec->state == InstanceState::Active);
+		assert(!ribbonRec->slab.valid);
+		assert(!ribbonRec->sidecarSlab.valid);
+		assert(clears.size() == 1); // Only meshRec allocated main-pool slab
+
+		// Drain & reap frees both main slab and MeshState sidecar arena
+		assert(kernel.EnqueueStop(meshTok, false));
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(kernel.SidecarArena(SidecarKind::MeshState).AllocatedSlots() == 0u);
+		assert(kernel.SidecarArena(SidecarKind::MeshState).AllocatedBytes() == 0ull);
+	}
 }
 
 int main()
@@ -260,6 +338,7 @@ int main()
 	TestSameFrameOrderingDrainingPauseAndAntiABA();
 	TestHardKillTagOverwriteAndTwoStepCleanup();
 	TestConcurrentArchetypeSnapshotVsReload();
+	TestSidecarArenaBudgetAndArchetypeDesc();
 	std::printf("RUNTIME_KERNEL_UNIT_TESTS=PASS\n");
 	return 0;
 }

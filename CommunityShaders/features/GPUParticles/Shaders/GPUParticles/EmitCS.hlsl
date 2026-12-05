@@ -558,7 +558,9 @@ ParticleData GPUParticles_Spawn(uint seed, float3 worldOrigin, uint spawnIndex)
 	particle.life = particle.maxLife * GPUParticles_Rand(seed) * 0.05;
 
 	// Per particle variation on top of the emitter level birth/death curves.
-	particle.size = lerp(0.75, 1.25, GPUParticles_Rand(seed));
+	float sizeRand = GPUParticles_Rand(seed);
+	float jitterRange = clamp(emitter.sizeKeys[0].y, 0.0, 0.99);
+	particle.size = lerp(1.0 - jitterRange, 1.0 + jitterRange, sizeRand);
 	float brightness = lerp(0.85, 1.15, GPUParticles_Rand(seed));
 	particle.color = float3(brightness, brightness, brightness);
 
@@ -598,7 +600,7 @@ ParticleData GPUParticles_Spawn(uint seed, float3 worldOrigin, uint spawnIndex)
 	receipt.slot = slotIndex;
 	receipt.valid = slotIndex != GPUPARTICLES_NO_SLOT ? 1u : 0u;
 	receipt.sequence = RibbonAdd(RibbonEmitter.birth.xy, spawnIndex);
-	RibbonBirthReceipts[spawnIndex] = receipt;
+	RibbonBirthReceipts[RibbonEmitter.ranges.x + spawnIndex] = receipt;
 #endif
 	if (slotIndex == GPUPARTICLES_NO_SLOT)
 		return;

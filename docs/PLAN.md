@@ -181,7 +181,7 @@
 - [x] **系统架构**（见 [tech-design.md](./design/tech-design.md)）：5 阶段流水线；数据**两级分离**（Per-Particle + Per-Emitter）；
   **Dead List** 一帧延迟回收；Additive 先绘制，Alpha / Premultiplied 按渲染组排序后绘制；深度 / pass 接驳用 CS 现成能力；自建视锥剔除保持停用。
 - [x] **配置文件格式 = INI**，emitter 内容路径 = `Data\SKSE\Plugins\GPUParticles\Emitters\*.ini`。
-- [x] **混合模式**：`Additive` / `Alpha` / `Premultiplied` 均已实现；后两者共用预乘材质与透明混合状态，按渲染组排序，见[深度排序设计](./design/depth-sorting.md)。
+- [x] **混合模式**：`Additive` / `Alpha` / `Premultiplied` 均已实现；`1-37-0` 起三者统一并入 PMA 排序渲染组（`ONE / INV_SRC_ALPHA` + `[Appearance] Additivity ∈ [0,1]`），见[深度排序设计](./design/depth-sorting.md)与[跨混合模式统一深度排序设计](./design/unified-blend-sorting.md)。
 - [x] **开发优先级（2026-10-25）**：先完善图形能力，Papyrus API 后置；不因阶段 2 尚有接口缺口而先开展 Papyrus 工作。
 
 ### 待办
@@ -193,6 +193,8 @@
   **第 ① 项当前范围已完成**：接收光照、接收阴影与 `Emissive` 自发光已于 2026-10-29 经用户实机验收（1-13-4），见[验收记录](./issues/camera-space-saga.md#实机验收2026-10-29)。
   不再将 F2 或本轮光照异常列为当前阻塞；后续实现项由用户另行决定，不因本次落档自动启动。独立扩展边界见[光照设计](./design/particle-lighting.md)。
 - [x] **运行期实例化内核与三层控制面（`1-36-0`）** —— ✅ **Phase A / A+ / B / C 已实现并于 2026-12-03 完成当前已测环境实机验收**：详见 [design/runtime-control-plane.md](./design/runtime-control-plane.md)（两级 Slab 主池 256×4096 + 单条规则 `"allowLargeQuota"`、四通道动态图集与解析快路径合批、版本化 C++ SKSE API `GPUParticlesAPI.h`、5 个托管 Papyrus 函数 `GPUParticles.psc`、零脚本 JSON 规则引擎 `Bindings/*.json` 及热重载清场；保留 VR、跨 DLL 第三方实机消费、全规则矩阵与性能未扩验）。
+- [x] **跨混合模式统一深度排序（阶段 1 `1-37-0` + 阶段 2 `1-38-0`）** —— ✅ **均已实现并于 2026-12-03 完成当前已测环境实机视觉验收**：详见 [design/unified-blend-sorting.md](./design/unified-blend-sorting.md)（阶段 1：单 `ONE/INV_SRC_ALPHA` 硬件混合态 + `[Appearance] Additivity ∈ [0,1]`，将 `Additive` 并入现有 1 趟 32768 桶计数排序组，L4 透射率跳过纯加法，同步修复 `OnSceneMeshDrawIndexed` 误清 `sort*CS` 缺陷；阶段 2：32-bit `VisiblePrimitive` 逐平面入池 + `kMaxSortPrimitives` 硬上限，固定 `planeBudget = 1` 零空 quad 膨胀，同粒子多平面确定性邻桶防互闪；保留动态实例入组、`Cross+Ribbon+Mesh` 同组画面、`TransparentMotionVectors` TAA 矩阵、密集爆炸热桶性能、L4 实机对照、`0 < additivity < 1` 与 VR 未扩验）。
+- [x] **统一实例数据接口与表驱动合批主干（U1 ~ U3-A + 冷热分离 + 动态透明 Mesh 闭环：`1-39-0` ~ `1-42-4`）** —— ✅ **U1（`1-39-0`）、U2（`1-40-0`）与 U3-A（`1-41-0` ~ `1-42-4`）均已实现并完成当前已测环境实机视觉验收（2026-12-03 / 2026-12-04）**：详见 [design/unified-instance-pipeline.md](./design/unified-instance-pipeline.md)（U1 `1-39-0`：统一 `instanceId`、`SlabMetaTable`、固定 4-dispatch 合批排序主干并移除 `DrawDynamicBatchedAdditive` 旁路；U2 `1-40-0`：32B `crossSlabAllocator_` 与动态 `CrossBillboard` 并轨；U3-A `1-41-0` ~ `1-42-4`：`SidecarSlabArena`/`ArchetypeDesc` 控制面泛型化、透明 `Mesh` 统一排序并轨、冷热贴图 `ColdCache` 复用与 `512–4096 MiB` 可配显存预算、发射器 `[Appearance] SizeJitter`/`SizeJitterRange`、静/动态统一发射调度 `EmissionClockState`、`logicalQuota` 与 Mesh Bridge 动态三角余量、`EvictInstance` 清退事件；实机已验证 `ModelForm` 动态透明 `Mesh` 自动激活、出圈立即清退与 `Reload Bindings` 清退全通过；保留动态 `Opaque Mesh`/`Ribbon`/`L3b`/`L4`（U3-B）、常规静态转 `Pinned Instance`、大规模混排压测、VR 与全量 Release 打包未完成）。
 - [x] 确定配置文件格式与 schema → **已定 INI**（原 JSON/INI 议题关闭）。
 - [x] 写文档：MVP 骨架蓝图（见 [design/mvp-blueprint.md](./design/mvp-blueprint.md)）。
 - [x] **落地 MVP 代码**：`GPUParticles` Feature 骨架 + "配置 → 模拟 → billboard" 最短闭环。

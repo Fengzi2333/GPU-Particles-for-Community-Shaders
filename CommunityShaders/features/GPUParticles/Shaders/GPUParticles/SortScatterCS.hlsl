@@ -32,16 +32,27 @@ cbuffer EmitterCB : register(b0)
 
 [numthreads(256, 1, 1)] void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
-	const uint index = dispatchThreadID.x;
-	if (index >= emitter.maxParticles)
+	const uint index = dispatchThreadID.x + dispatchThreadID.y * (1024u * 256u);
+	const uint entryCount = emitter.groupParams.y > 0u ? emitter.groupParams.y : emitter.maxParticles;
+	if (index >= entryCount)
 		return;
 
 	// The emitter's first entry inside its render group's list.
 	const uint groupBase = emitter.groupParams.x;
-	const uint bin = sortKeys[groupBase + index];
+	const uint maxPrimitives = emitter.groupParams.w > 0u ? min(emitter.groupParams.w, GPUPARTICLES_MAX_SORT_PRIMITIVES) : GPUPARTICLES_MAX_SORT_PRIMITIVES;
+	uint keyCount = 0u, slotCount = 0u, sortedCount = 0u, stride = 0u;
+	sortKeys.GetDimensions(keyCount, stride);
+	sortSlots.GetDimensions(slotCount, stride);
+	sortSortedSlots.GetDimensions(sortedCount, stride);
+	const uint inputLimit = min(min(keyCount, slotCount), maxPrimitives);
+	if (groupBase > inputLimit || index >= inputLimit - groupBase)
+		return;
+
+	const uint bin = min(sortKeys[groupBase + index], GPUPARTICLES_SORT_BIN_COUNT - 1u);
 	uint rank;
 	InterlockedAdd(sortRank[bin], 1u, rank);
 
 	const uint destination = sortBins[bin] + rank;
-	sortSortedSlots[destination] = sortSlots[groupBase + index];
+	if (destination >= sortBins[bin] && destination < min(sortedCount, maxPrimitives))
+		sortSortedSlots[destination] = sortSlots[groupBase + index];
 }

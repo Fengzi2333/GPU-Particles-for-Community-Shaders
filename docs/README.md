@@ -18,7 +18,7 @@
 | 文档 | 主题 |
 |---|---|
 | [tech-design.md](./design/tech-design.md) | 总体技术方案：5 阶段流水线 / 两级数据 / 渲染与接驳（原 `PLAN §5` 独立版） |
-| [runtime-control-plane.md](./design/runtime-control-plane.md) | 运行期实例化内核与「一核三层」控制面（设计已定案，待实现）：两级 Slab 池、动态图集、合批快路径、Layer 1 `Bindings/*.json` / Layer 2 C++ SKSE API / Layer 3 托管 Papyrus 薄触发器 |
+| [runtime-control-plane.md](./design/runtime-control-plane.md) | 运行期实例化内核与「一核三层」控制面（`1-36-0` 已实现并完成当前已测环境实机验收）：两级 Slab 池、动态图集、合批快路径、Layer 1 `Bindings/*.json` / Layer 2 C++ SKSE API / Layer 3 托管 Papyrus 薄触发器 |
 | [surface-bounce.md](./design/surface-bounce.md) | 世界空间表面反弹：复用原生碰撞查询、有界 opt-in 批次、沿用 GPU 渲染和实机验收 |
 | [mvp-blueprint.md](./design/mvp-blueprint.md) | MVP 骨架蓝图（原 `PLAN §10`） |
 | [emission-pool.md](./design/emission-pool.md) | 发射子系统与全局粒子池设计 D1/D2/D4/D5/D6/D7/D8（原 `particle-emission-pool §0–§11`） |
@@ -26,6 +26,8 @@
 | [emitter-shapes.md](./design/emitter-shapes.md) | 每发射器贴图（**一张 `Texture2DArray`**）+ 数据驱动形状（Sphere / Box / Cone / Cylinder / PointCloud，Volume·Surface 可组合） |
 | [mesh-emission.md](./design/mesh-emission.md) | Mesh 发射形状（`ShapeType::Mesh`）：`1-34-0` 已于 2026-11-29 完成当前已测环境实机视觉验收并落档，见[实机记录](./issues/mesh-emission.md)；支持离线 `.nif`/`.obj` 与场景推模式 `VS Stream-Out`（Static/Skinned）、空间半径平滑法线场、离屏刚体/静态分批缓存、1P 世界眼位对齐与 `SpawnRateArea` 面积比例发射；4 项 Phase 2 拓展项已登记；VR 与全压测矩阵不扩验 |
 | [depth-sorting.md](./design/depth-sorting.md) | 深度排序与 `Alpha` 混合：按相机径向距离分桶的 D3D11 计数排序，每 blend×depth 渲染组共享列表与直方图、跨发射器交错；[Ribbon 段](./design/ribbon.md#7-材质受光与透明组)与旧粒子/Cross 同组排序 |
+| [unified-blend-sorting.md](./design/unified-blend-sorting.md) | 跨混合模式统一深度排序（**阶段 1 `1-37-0` 与阶段 2 `1-38-0` 均已于 2026-12-03 完成当前已测环境实机视觉验收并落档**）：单 `ONE/INV_SRC_ALPHA` 混合态 + 连续 `additivity ∈ [0,1]`、`VisiblePrimitive` 逐平面入池（零 `planeBudget` 膨胀与同粒子邻桶防互闪），同步修复 `OnSceneMeshDrawIndexed` 误清排序着色器；保留动态实例入组、`Cross+Ribbon+Mesh` 同组画面、TAA 矩阵、密集爆炸热桶性能、L4 实机对照、`0 < additivity < 1` 与 VR 未扩验 |
+| [unified-instance-pipeline.md](./design/unified-instance-pipeline.md) | 统一实例数据接口与表驱动合批主干（**U1 `1-39-0`、U2 `1-40-0` 与 U3-A `1-41-0`~`1-42-4` 已实现并实机验收**）：统一 `instanceId` 命名空间、64 槽页粒度 `SlabMetaTable`、表驱动合批排序主干、动态 `CrossBillboard` / 透明 `Mesh` 并轨、`SidecarSlabArena`/`ArchetypeDesc` 控制面泛型化、统一发射调度、`logicalQuota`、`EvictInstance` 清退事件与冷热贴图 `ColdCache` 复用 |
 | [cross-billboard.md](./design/cross-billboard.md) | Cross-billboard 候选已实现：可配置平面/完整姿态/旋转、32B Cross 辅助状态、保持64B主粒子与共享径向排序；2026-11-11 离线门禁及独立审查通过，实机/性能/VR待用户 |
 | [ribbon.md](./design/ribbon.md) | Ribbon 1-19-0 候选已实现：源历史/模拟粒子连带、可靠身份/断带、共享端点、Tile/曲线、统一段排序与局部受光；64B主粒子不变，不参与L4密度生产。2026-11-12 离线门禁和独立审查完成；实机/性能/VR待用户 |
 | [mesh-particles.md](./design/mesh-particles.md) | Mesh `1-21-1` 已于2026-11-22完成当前用户已测环境实机视觉验收并落档，见[实机记录](./issues/mesh-particles.md)；NIF＋OBJ、PBR＋Unlit，Opaque接入Lighting／八MRT／主深度与CS后续消费，预算及旧透明保留。各版本离线门禁／交付身份分别保留，不冒称本次重跑；完整G0／G6矩阵、真实引擎寿命、GPU性能及VR不扩验 |

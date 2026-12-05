@@ -72,6 +72,7 @@ namespace GPUParticlesBinderRuntime
 			binding.activateDistance = rule.activateDistance;
 			binding.deactivateDistance = rule.deactivateDistance;
 			binding.allowLargeQuota = rule.allowLargeQuota;
+			binding.drainOnDeactivate = rule.drainOnDeactivate;
 			a_scheduler.UpsertDormant(std::move(binding));
 		}
 	}
@@ -236,17 +237,17 @@ void GPUParticles::LoadBindings()
 
 	{
 		std::lock_guard lock(binderMutex);
-		binderScheduler.StopAllAndClear(runtimeKernel, true);
+		binderScheduler.StopAllAndClear(runtimeKernel, false);
 		for (const auto& effKey : binderTrackedEffects) {
-			runtimeKernel.EnqueueStopByOwnerKey(effKey, true);
+			runtimeKernel.EnqueueStopByOwnerKey(effKey, false);
 		}
 		binderTrackedEffects.clear();
 		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
 			for (const auto& tag : binderActiveEnvTags) {
-				PapyrusDetach(player, tag, true);
+				PapyrusDetach(player, tag, false);
 			}
 			for (const auto& tag : binderActiveQuestTags) {
-				PapyrusDetach(player, tag, true);
+				PapyrusDetach(player, tag, false);
 			}
 		}
 		binderActiveEnvTags.clear();

@@ -259,6 +259,81 @@ void GPUParticles::OnSceneDepthPrepassEnded()
             draw.control = {updateTiming.frameIndex, uint32_t(mainGeneration), packet.instances, 0};
             packet.geometryPublication->Update(draw);
         }
+        surface.activeDynamicPackets = 0;
+        for (const auto& p : dynamicRenderParticipants) {
+            if (p.renderMode != static_cast<uint32_t>(RenderMode::Mesh) || !p.isOpaque || p.quota == 0 ||
+                p.meshTriangles == 0 || p.sidecarSlabBase == GPUParticlesBatch::kSlabMetaNoSidecar ||
+                p.presetEmitterIndex >= emitters.size() || !MeshReady(p.presetEmitterIndex) ||
+                p.globalInstanceId >= runtime.drawRows.size())
+                continue;
+            const uint64_t instances = uint64_t(p.quota) * runtime.drawRows[p.presetEmitterIndex].y;
+            if (!instances || instances > runtime.limits.trianglesPerGroup || instances > Geometry::MaximumBufferElements || instances > UINT32_MAX)
+                continue;
+            const uint32_t dynIdx = surface.activeDynamicPackets;
+            const bool needPacketAlloc = dynIdx >= surface.dynamicPackets.size();
+            const bool needEntryAlloc = dynIdx >= surface.dynamicEntryCapacities.size() || surface.dynamicEntryCapacities[dynIdx] < p.quota;
+            if (needPacketAlloc || needEntryAlloc) {
+                const uint64_t growBytes = (needPacketAlloc ? (sizeof(EmitterData) + sizeof(DrawPublication)) : 0ull) +
+                    (needEntryAlloc ? (uint64_t(std::max(p.quota, 64u)) * sizeof(uint32_t)) : 0ull);
+                const uint64_t used = runtime.ActualGpuBytes() + runtime.RetainedBytes() + ParticleShadowRuntime::MeshSnapshotBytes() + MeshSharedSurfaceBytes();
+                if (used > runtime.limits.gpuPeakBytes || growBytes > runtime.limits.gpuPeakBytes - used) {
+                    static uint32_t lastDynOpaqueWarnFrame = UINT32_MAX;
+                    if (lastDynOpaqueWarnFrame == UINT32_MAX || frame - lastDynOpaqueWarnFrame >= 300u) {
+                        lastDynOpaqueWarnFrame = frame;
+                        logger::warn("[GPU Particles] Dynamic Opaque Mesh {} skipped by MeshGpuPeakBytes budget", p.globalInstanceId);
+                    }
+                    break;
+                }
+            }
+            if (needPacketAlloc) {
+                NativeSurface::Packet dynPacket;
+                dynPacket.emitter = std::make_unique<ConstantBuffer>(NativeSurface::ConstantsDescription<EmitterData>(), "GPUParticles::DynamicMeshSurfaceEmitter");
+                dynPacket.geometryPublication = std::make_unique<ConstantBuffer>(NativeSurface::ConstantsDescription<DrawPublication>(), "GPUParticles::DynamicMeshSurfaceDraw");
+                surface.dynamicPackets.push_back(std::move(dynPacket));
+                surface.dynamicEntryBuffers.push_back(nullptr);
+                surface.dynamicEntryCapacities.push_back(0u);
+            }
+            if (surface.dynamicEntryCapacities[dynIdx] < p.quota) {
+                const uint32_t newCap = std::max(p.quota, 64u);
+                D3D11_BUFFER_DESC entryDesc{};
+                entryDesc.Usage = D3D11_USAGE_DYNAMIC;
+                entryDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                entryDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                entryDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+                entryDesc.StructureByteStride = sizeof(uint32_t);
+                entryDesc.ByteWidth = newCap * sizeof(uint32_t);
+                auto buf = std::make_unique<StructuredBuffer>(entryDesc, newCap, "GPUParticles::DynamicMeshSurfaceEntries");
+                buf->CreateSRV();
+                surface.dynamicEntryBuffers[dynIdx] = std::move(buf);
+                surface.dynamicEntryCapacities[dynIdx] = newCap;
+            }
+            auto& entryBuf = surface.dynamicEntryBuffers[dynIdx];
+            std::vector<uint32_t> slotEntries(p.quota);
+            for (uint32_t local = 0; local < p.quota; ++local)
+                slotEntries[local] = p.slotBase + local;
+            entryBuf->Update(slotEntries.data(), slotEntries.size() * sizeof(uint32_t));
+
+            auto& packet = surface.dynamicPackets[dynIdx];
+            packet.emitterIndex = p.globalInstanceId;
+            packet.instances = static_cast<uint32_t>(instances);
+            packet.sceneDepth = p.occlude;
+            packet.entries.copy_from(entryBuf->SRV());
+            surface.hasOff |= !packet.sceneDepth;
+
+            const auto& presetEmitter = emitters[p.presetEmitterIndex];
+            EmitterData emitterData = BuildEmitterData(presetEmitter, presetEmitter.previousWorldPosition, p.globalInstanceId, p.slotBase, 0);
+            emitterData.maxParticles = p.quota;
+            packet.emitter->Update(emitterData);
+
+            const uint64_t mesh = runtime.generation, mainGeneration = meshMainGeneration;
+            DrawPublication draw{};
+            draw.publication = {uint32_t(mesh), uint32_t(mesh >> 32), updateTiming.frameIndex, uint32_t(mainGeneration)};
+            draw.main = {uint32_t(mainGeneration), uint32_t(mainGeneration >> 32), updateTiming.frameIndex, 1};
+            draw.expected = {uint32_t(mesh), uint32_t(mesh >> 32), uint32_t(mainGeneration), uint32_t(mainGeneration >> 32)};
+            draw.control = {updateTiming.frameIndex, uint32_t(mainGeneration), packet.instances, 0};
+            packet.geometryPublication->Update(draw);
+            ++surface.activeDynamicPackets;
+        }
         for (auto& view : surface.pixelResources) view = nullptr;
         surface.pixelResources[110] = runtime.surfaces->srv;
         static_assert(Atlas::TextureKinds == 7);
@@ -322,6 +397,14 @@ void GPUParticles::OnSceneDepthPrepassEnded()
             context->DrawInstanced(3, packet.instances, 0, 0);
             surface.submittedDepth = true;
         }
+        for (uint32_t i = 0; i < surface.activeDynamicPackets; ++i) {
+            const auto& packet = surface.dynamicPackets[i];
+            if (!packet.sceneDepth) continue;
+            NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->SRV(), surface.neutralSource->CB());
+            context->PSSetShader(surface.depthPixel.get(), nullptr, 0);
+            context->DrawInstanced(3, packet.instances, 0, 0);
+            surface.submittedDepth = true;
+        }
         if (surface.hasOff) {
             // Freeze Off coverage before the EXISTING native shadowmask producer too.
             // Its later colour still ignores scene depth; the same off depth is merged
@@ -332,6 +415,13 @@ void GPUParticles::OnSceneDepthPrepassEnded()
                 context->OMSetDepthStencilState(runtime.surfaceDepth.OffWriteState(), 0);
                 context->OMSetBlendState(nullptr, nullptr, UINT(-1));
                 for (const auto& packet : surface.packets) {
+                    if (packet.sceneDepth) continue;
+                    NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->SRV(), surface.neutralSource->CB());
+                    context->PSSetShader(surface.coveragePixel.get(), nullptr, 0);
+                    context->DrawInstanced(3, packet.instances, 0, 0);
+                }
+                for (uint32_t i = 0; i < surface.activeDynamicPackets; ++i) {
+                    const auto& packet = surface.dynamicPackets[i];
                     if (packet.sceneDepth) continue;
                     NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->SRV(), surface.neutralSource->CB());
                     context->PSSetShader(surface.coveragePixel.get(), nullptr, 0);
@@ -636,6 +726,14 @@ void GPUParticles::DrawDeferredMeshSurfaces()
         context->OMSetRenderTargets(8, targets.data(), sceneDepth ? surface.mainDepth.get() : runtime.surfaceDepth.OffDepthView());
         context->OMSetDepthStencilState(runtime.surfaceDepth.ColorEqualState(), 0);
         for (const auto& packet : surface.packets) {
+            if (packet.sceneDepth != sceneDepth) continue;
+            NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->SRV(),
+                screenAvailable ? completePublication : withoutScreenPublication);
+            context->PSSetShader(surface.pixel.get(), nullptr, 0);
+            context->DrawInstanced(3, packet.instances, 0, 0);
+        }
+        for (uint32_t i = 0; i < surface.activeDynamicPackets; ++i) {
+            const auto& packet = surface.dynamicPackets[i];
             if (packet.sceneDepth != sceneDepth) continue;
             NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->SRV(),
                 screenAvailable ? completePublication : withoutScreenPublication);

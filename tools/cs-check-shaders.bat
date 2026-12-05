@@ -108,8 +108,20 @@ echo CLEAR_SLAB_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_emit_batched_cs.bin" "features\GPUParticles\Shaders\GPUParticles\EmitBatchedCS.hlsl" >> "%LOG%" 2>&1
 echo EMIT_BATCHED_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
+"%FXC%" /nologo /T cs_5_0 /E main /D GPUPARTICLES_CROSS_BILLBOARD=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_emit_batched_cross_cs.bin" "features\GPUParticles\Shaders\GPUParticles\EmitBatchedCS.hlsl" >> "%LOG%" 2>&1
+echo EMIT_BATCHED_CROSS_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T cs_5_0 /E main /D GPUPARTICLES_MESH=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_emit_batched_mesh_cs.bin" "features\GPUParticles\Shaders\GPUParticles\EmitBatchedCS.hlsl" >> "%LOG%" 2>&1
+echo EMIT_BATCHED_MESH_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_simulate_batched_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SimulateBatchedCS.hlsl" >> "%LOG%" 2>&1
 echo SIMULATE_BATCHED_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T cs_5_0 /E main /D GPUPARTICLES_CROSS_BILLBOARD=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_simulate_batched_cross_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SimulateBatchedCS.hlsl" >> "%LOG%" 2>&1
+echo SIMULATE_BATCHED_CROSS_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T cs_5_0 /E main /D GPUPARTICLES_MESH=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_simulate_batched_mesh_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SimulateBatchedCS.hlsl" >> "%LOG%" 2>&1
+echo SIMULATE_BATCHED_MESH_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
 "%FXC%" /nologo /T vs_5_0 /E main /D GPUPARTICLES_BATCHED_SLABS=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_vs_batched_slabs.bin" "features\GPUParticles\Shaders\GPUParticles\RenderVS.hlsl" >> "%LOG%" 2>&1
 echo RENDER_VS_BATCHED_SLABS_EXIT=%ERRORLEVEL% >> "%LOG%"
@@ -148,6 +160,9 @@ rem rather than define variants of one, because each is a different stage of the
 rem algorithm and they share SortCommon.hlsli.
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3a-regression\gp_check_sort_build_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SortBuildCS.hlsl" >> "%LOG%" 2>&1
 echo SORT_BUILD_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T cs_5_0 /E main /D GPUPARTICLES_BATCHED_SORT=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3a-regression\gp_check_sort_build_batched_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SortBuildCS.hlsl" >> "%LOG%" 2>&1
+echo SORT_BUILD_BATCHED_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3a-regression\gp_check_sort_histogram_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SortHistogramCS.hlsl" >> "%LOG%" 2>&1
 echo SORT_HISTOGRAM_CS_EXIT=%ERRORLEVEL% >> "%LOG%"

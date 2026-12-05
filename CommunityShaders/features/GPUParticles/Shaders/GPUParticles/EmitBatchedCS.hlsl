@@ -1,12 +1,35 @@
 #include "GPUParticles/GPUParticles.hlsli"
 #include "GPUParticles/BatchCommon.hlsli"
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+#include "GPUParticles/CrossBillboard.hlsli"
+#endif
+#ifdef GPUPARTICLES_MESH
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+#error EmitBatchedCS cannot enable both GPUPARTICLES_CROSS_BILLBOARD and GPUPARTICLES_MESH
+#endif
+#include "GPUParticles/MeshState.hlsli"
+#endif
 
 RWStructuredBuffer<ParticleData> particles : register(u0);
 RWStructuredBuffer<uint> deadList : register(u1);
 RWStructuredBuffer<uint> deadCounts : register(u2);
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+RWStructuredBuffer<GPUParticles_CrossState> GPUParticles_CrossStates : register(u3);
+#elif defined(GPUPARTICLES_MESH)
+RWStructuredBuffer<MeshState> GPUParticles_MeshStates : register(u3);
+#endif
 
 StructuredBuffer<InstanceSimData> instanceSimData : register(t0);
 StructuredBuffer<EmitPrefixEntry> emitPrefixTable : register(t1);
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+StructuredBuffer<GPUParticles_CrossEmitterData> GPUParticles_CrossEmitters : register(t2);
+#elif defined(GPUPARTICLES_MESH)
+StructuredBuffer<MeshEmitterGpu> GPUParticles_MeshEmitters : register(t2);
+cbuffer MeshUpdatePublicationCB : register(b3)
+{
+	uint4 GPUParticles_MeshExpectedPublication;
+};
+#endif
 
 cbuffer EmitBatchedCB : register(b0)
 {
@@ -143,11 +166,60 @@ float3 GPUParticles_BatchConeDirection(inout uint seed, float3 mainDir, float sp
 	}
 	particle.maxLife = lerp(inst.lifeAndShapeBias.x, inst.lifeAndShapeBias.y, GPUParticles_Rand(seed));
 	particle.life = particle.maxLife * GPUParticles_Rand(seed) * 0.05;
-	particle.size = lerp(0.75, 1.25, GPUParticles_Rand(seed));
+	float sizeRand = GPUParticles_Rand(seed);
+	float jitterRange = clamp(inst.overrides.w, 0.0, 0.99);
+	particle.size = lerp(1.0 - jitterRange, 1.0 + jitterRange, sizeRand);
 	float brightness = lerp(0.85, 1.15, GPUParticles_Rand(seed));
 	particle.color = float3(brightness, brightness, brightness);
-	particle.emitterIndex = inst.slotParams.z;
+	particle.emitterIndex = inst.shapeParams.w != 0u ? inst.shapeParams.w : inst.slotParams.z;
 	particle.padding = 0.0;
 
 	particles[slotIndex] = particle;
+
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+	uint crossEmitterCount = 0u, crossEmitterStride = 0u;
+	GPUParticles_CrossEmitters.GetDimensions(crossEmitterCount, crossEmitterStride);
+	if (particle.emitterIndex < crossEmitterCount) {
+		GPUParticles_CrossEmitterData ce = GPUParticles_CrossEmitters[particle.emitterIndex];
+		if (ce.modeParams.x != 0xFFFFFFFFu && ce.modeParams.z > 0u &&
+			slotIndex >= ce.stateParams.z && slotIndex - ce.stateParams.z < ce.stateParams.y) {
+			uint auxIdx = ce.stateParams.x + (slotIndex - ce.stateParams.z);
+			uint stateCount = 0u, stateStride = 0u;
+			GPUParticles_CrossStates.GetDimensions(stateCount, stateStride);
+			if (auxIdx >= ce.stateParams.x && auxIdx < stateCount) {
+				GPUParticles_CrossState state = (GPUParticles_CrossState)0;
+				state.baseOrientation = ce.baseOrientation;
+				if (ce.modeParams.x == 2u) {
+					state.baseOrientation = GPUParticles_CrossVelocityOrientation(
+						particle.velocity, state.baseOrientation, state.baseOrientation, ce.velocityParams.x, false);
+				}
+				uint crossSeed = seed ^ 0xB5297A4Du;
+				state.angleRadians = ce.layoutAngles.z + lerp(ce.rotationRanges.x, ce.rotationRanges.y, GPUParticles_Rand(crossSeed));
+				state.angularVelocityRadians = lerp(ce.rotationRanges.z, ce.rotationRanges.w, GPUParticles_Rand(crossSeed));
+				state.valid = all(isfinite(state.baseOrientation)) && isfinite(state.angleRadians) && isfinite(state.angularVelocityRadians);
+				if (state.valid != 0u) {
+					state.angleRadians = GPUParticles_CrossPhase(state.angleRadians);
+					state.valid = isfinite(state.angleRadians) && abs(state.angleRadians) <= 3.141593;
+				}
+				if (state.valid == 0u)
+					state = (GPUParticles_CrossState)0;
+				GPUParticles_CrossStates[auxIdx] = state;
+			}
+		}
+	}
+#elif defined(GPUPARTICLES_MESH)
+	uint meshEmitterCount = 0u, meshEmitterStride = 0u;
+	GPUParticles_MeshEmitters.GetDimensions(meshEmitterCount, meshEmitterStride);
+	if (particle.emitterIndex < meshEmitterCount) {
+		MeshEmitterGpu me = GPUParticles_MeshEmitters[particle.emitterIndex];
+		uint meshStateCount = 0u, meshStateStride = 0u;
+		GPUParticles_MeshStates.GetDimensions(meshStateCount, meshStateStride);
+		uint meshAuxIdx = 0u;
+		if (MeshPublicationValid(me, GPUParticles_MeshExpectedPublication) &&
+			MeshStateIndex(slotIndex, meshStateCount, me, meshAuxIdx)) {
+			GPUParticles_MeshStates[meshAuxIdx] = MeshBirthState(
+				me, particle.velocity, seed ^ 0x5A17u, 0.0, GPUParticles_MeshExpectedPublication);
+		}
+	}
+#endif
 }

@@ -2,6 +2,7 @@
 // own per frame block, so it reads no part of the engine's shared register(b12) block
 // (docs/issues/camera-space-saga.md section 39.11).
 #include "GPUParticles/GPUParticles.hlsli"
+#include "GPUParticles/SortCommon.hlsli"
 
 #ifdef GPUPARTICLES_CROSS_BILLBOARD
 #include "GPUParticles/CrossBillboard.hlsli"
@@ -182,16 +183,15 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	uint ribbonListCount,ribbonListStride;GPUParticles_ParticleList.GetDimensions(ribbonListCount,ribbonListStride);
 	if(ribbonEntry>=ribbonListCount) return ribbonEmpty;
 	uint ribbonReference=GPUParticles_ParticleList[ribbonEntry];
-	if(ribbonReference==0xFFFFFFFFu)return ribbonEmpty;
-	if((ribbonReference&0x80000000u)!=0)return RibbonRender(vertexID,ribbonReference&0x7FFFFFFFu,ribbonPlane);
+	if(ribbonReference==GPUPARTICLES_SORT_INVALID)return ribbonEmpty;
+	if((ribbonReference&GPUPARTICLES_SORT_RIBBON_BIT)!=0)return RibbonRender(vertexID,ribbonReference&0x7FFFFFFFu,ribbonPlane);
 	uint legacyCount,legacyStride;particles.GetDimensions(legacyCount,legacyStride);
-	if(ribbonReference>=legacyCount)return ribbonEmpty;
-	ParticleData legacyParticle=particles[ribbonReference];emitterRenderData.GetDimensions(legacyCount,legacyStride);
+	uint legacySlot=GPUParticles_IsCrossPrimitive(ribbonReference)?GPUParticles_UnpackCrossSlot(ribbonReference):ribbonReference;
+	if(legacySlot>=legacyCount)return ribbonEmpty;
+	ParticleData legacyParticle=particles[legacySlot];emitterRenderData.GetDimensions(legacyCount,legacyStride);
 	if(legacyParticle.emitterIndex>=legacyCount || !all(isfinite(legacyParticle.position)))return ribbonEmpty;
-#ifndef GPUPARTICLES_CROSS_BILLBOARD
 	if(ribbonPlane!=0)return ribbonEmpty;
 	instanceID=ribbonEntry;
-#endif
 #else
 	uint ribbonConfigCount,ribbonConfigStride;RibbonEmitters.GetDimensions(ribbonConfigCount,ribbonConfigStride);
 	uint ribbonDense=RibbonPublication.w>>2;
@@ -203,8 +203,16 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	VSOutput empty = (VSOutput)0;
 	empty.positionCS = float4(0,0,0,1);
 	if (GPUParticles_DrawGeometry.x == 0u) return empty;
-	uint plane = instanceID % GPUParticles_DrawGeometry.x;
+	uint plane = 0u;
+#if defined(GPUPARTICLES_SORTED_LIST)
+	if (GPUParticles_DrawGeometry.x > 1u) {
+		plane = instanceID % GPUParticles_DrawGeometry.x;
+		instanceID /= GPUParticles_DrawGeometry.x;
+	}
+#else
+	plane = instanceID % GPUParticles_DrawGeometry.x;
 	instanceID /= GPUParticles_DrawGeometry.x;
+#endif
 	if (instanceID >= GPUParticles_DrawGeometry.y) return empty;
 #endif
 #if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_VISIBLE_LIST)
@@ -214,6 +222,21 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	if (instanceID >= listCount) return empty;
 #endif
 	uint slotIndex = GPUParticles_ParticleList[instanceID];
+	if (slotIndex == GPUPARTICLES_SORT_INVALID) {
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+		return empty;
+#else
+		VSOutput emptySorted = (VSOutput)0;
+		emptySorted.positionCS = float4(0, 0, 0, 1);
+		return emptySorted;
+#endif
+	}
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+	if (GPUParticles_IsCrossPrimitive(slotIndex)) {
+		plane = GPUParticles_UnpackCrossPlane(slotIndex);
+		slotIndex = GPUParticles_UnpackCrossSlot(slotIndex);
+	}
+#endif
 #elif defined(GPUPARTICLES_BATCHED_SLABS)
 	uint2 slabEntry = GPUParticles_ActiveSlabs[instanceID >> 6u];
 	uint slotIndex = slabEntry.x + (instanceID & 63u);
@@ -250,41 +273,42 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	if (particle.maxLife <= 0 || !all(isfinite(particle.position))) return empty;
 	uint emitterCount, emitterStride;
 	GPUParticles_CrossEmitters.GetDimensions(emitterCount, emitterStride);
-	if (particle.emitterIndex >= emitterCount) return empty;
-	GPUParticles_CrossEmitterData geometry = GPUParticles_CrossEmitters[particle.emitterIndex];
-	if (geometry.modeParams.x != 0xFFFFFFFFu) {
-		if (particle.life >= particle.maxLife) return empty;
-		if (plane >= geometry.modeParams.z || geometry.stateParams.w != GPUParticles_DrawGeometry.z || geometry.identityParams.x != particle.emitterIndex) return empty;
-		if (slotIndex < geometry.stateParams.z || slotIndex - geometry.stateParams.z >= geometry.stateParams.y) return empty;
-		uint auxiliaryIndex = geometry.stateParams.x + (slotIndex - geometry.stateParams.z);
-		if (auxiliaryIndex < geometry.stateParams.x) return empty;
-		uint stateCount, stateStride;
-		GPUParticles_CrossStates.GetDimensions(stateCount, stateStride);
-		if (auxiliaryIndex >= stateCount) return empty;
-		GPUParticles_CrossState state = GPUParticles_CrossStates[auxiliaryIndex];
-		if (state.valid == 0u) return empty;
-		float2 crossCorner = GPUParticles_QuadCorner(vertexID);
-		float3 offset = GPUParticles_CrossVertexOffset(geometry, state, plane, size, crossCorner);
-		float3 absolute = particle.position + offset;
-		float3 relative = absolute - GPUParticles_CameraPosAdjust.xyz;
-		float3 view = mul(GPUParticles_CameraView, float4(relative,1)).xyz;
-		VSOutput crossOutput = (VSOutput)0;
-		// Cross deliberately bypasses the legacy projection/terrain probes: normal camera pair only.
-		crossOutput.positionCS = mul(GPUParticles_CameraProj,float4(view,1));
-		if (!all(isfinite(crossOutput.positionCS)) || !all(isfinite(absolute))) return empty;
-		crossOutput.uv = crossCorner*.5+.5;
-		crossOutput.color = color;
-		crossOutput.screenUV = crossOutput.positionCS.w != 0 ? crossOutput.positionCS.xy/crossOutput.positionCS.w*float2(.5,-.5)+.5 : float2(0,0);
-		crossOutput.positionWS = absolute;
-		crossOutput.cameraWS = GPUParticles_CameraPosAdjust.xyz;
-		crossOutput.viewPos = view;
-		crossOutput.emitterIndex = particleEmitterIndex;
-		crossOutput.particleCenterWS = particle.position;
-		crossOutput.motionVelocityWS = particle.velocity;
-		uint crossPointCount, crossPointStride;
-		GPUParticles_PointResults.GetDimensions(crossPointCount, crossPointStride);
-		crossOutput.pointLighting = slotIndex < crossPointCount ? GPUParticles_PointResults[slotIndex].rgb : 0;
-		return crossOutput;
+	if (particle.emitterIndex < emitterCount) {
+		GPUParticles_CrossEmitterData geometry = GPUParticles_CrossEmitters[particle.emitterIndex];
+		if (geometry.modeParams.x != 0xFFFFFFFFu) {
+			if (particle.life >= particle.maxLife) return empty;
+			if (plane >= geometry.modeParams.z || geometry.stateParams.w != GPUParticles_DrawGeometry.z || geometry.identityParams.x != particle.emitterIndex) return empty;
+			if (slotIndex < geometry.stateParams.z || slotIndex - geometry.stateParams.z >= geometry.stateParams.y) return empty;
+			uint auxiliaryIndex = geometry.stateParams.x + (slotIndex - geometry.stateParams.z);
+			if (auxiliaryIndex < geometry.stateParams.x) return empty;
+			uint stateCount, stateStride;
+			GPUParticles_CrossStates.GetDimensions(stateCount, stateStride);
+			if (auxiliaryIndex >= stateCount) return empty;
+			GPUParticles_CrossState state = GPUParticles_CrossStates[auxiliaryIndex];
+			if (state.valid == 0u) return empty;
+			float2 crossCorner = GPUParticles_QuadCorner(vertexID);
+			float3 offset = GPUParticles_CrossVertexOffset(geometry, state, plane, size, crossCorner);
+			float3 absolute = particle.position + offset;
+			float3 relative = absolute - GPUParticles_CameraPosAdjust.xyz;
+			float3 view = mul(GPUParticles_CameraView, float4(relative,1)).xyz;
+			VSOutput crossOutput = (VSOutput)0;
+			// Cross deliberately bypasses the legacy projection/terrain probes: normal camera pair only.
+			crossOutput.positionCS = mul(GPUParticles_CameraProj,float4(view,1));
+			if (!all(isfinite(crossOutput.positionCS)) || !all(isfinite(absolute))) return empty;
+			crossOutput.uv = crossCorner*.5+.5;
+			crossOutput.color = color;
+			crossOutput.screenUV = crossOutput.positionCS.w != 0 ? crossOutput.positionCS.xy/crossOutput.positionCS.w*float2(.5,-.5)+.5 : float2(0,0);
+			crossOutput.positionWS = absolute;
+			crossOutput.cameraWS = GPUParticles_CameraPosAdjust.xyz;
+			crossOutput.viewPos = view;
+			crossOutput.emitterIndex = particleEmitterIndex;
+			crossOutput.particleCenterWS = particle.position;
+			crossOutput.motionVelocityWS = particle.velocity;
+			uint crossPointCount, crossPointStride;
+			GPUParticles_PointResults.GetDimensions(crossPointCount, crossPointStride);
+			crossOutput.pointLighting = slotIndex < crossPointCount ? GPUParticles_PointResults[slotIndex].rgb : 0;
+			return crossOutput;
+		}
 	}
 	if (plane != 0u) return empty;
 #endif

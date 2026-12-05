@@ -46,6 +46,7 @@ namespace GPUParticlesBinder
 		uint32_t burstCount = 0u;
 		bool playerOnly = false;
 		bool allowLargeQuota = false;
+		bool drainOnDeactivate = false;
 
 		std::vector<std::string> modelPathSubstrings;
 		std::vector<uint32_t> formIds;
@@ -137,7 +138,7 @@ namespace GPUParticlesBinder
 		std::vector<BindingRule>& a_outRules,
 		std::vector<std::string>& a_outWarnings)
 	{
-		const nlohmann::json root = nlohmann::json::parse(a_jsonText.begin(), a_jsonText.end(), nullptr, false);
+		const nlohmann::json root = nlohmann::json::parse(a_jsonText.begin(), a_jsonText.end(), nullptr, false, true);
 		if (root.is_discarded() || !root.is_object()) {
 			a_outWarnings.push_back(std::string(a_sourceLabel) + ": invalid JSON root");
 			return;
@@ -179,6 +180,7 @@ namespace GPUParticlesBinder
 			rule.burstCount = item.value("burstCount", 0u);
 			rule.playerOnly = item.value("playerOnly", false);
 			rule.allowLargeQuota = item.value("allowLargeQuota", false);
+			rule.drainOnDeactivate = item.value("drainOnDeactivate", false);
 			rule.interiorOnly = item.value("interiorOnly", false);
 			rule.exteriorOnly = item.value("exteriorOnly", false);
 			rule.timeOfDayMin = item.value("timeOfDayMin", 0.0f);
@@ -398,6 +400,7 @@ namespace GPUParticlesBinder
 		float activateDistance = 2400.0f;
 		float deactivateDistance = 3000.0f;
 		bool allowLargeQuota = false;
+		bool drainOnDeactivate = false;
 		GPUParticlesKernel::InstanceToken activeToken = GPUParticlesKernel::kInvalidToken;
 		float lastDistSq = 0.0f;
 	};
@@ -422,7 +425,7 @@ namespace GPUParticlesBinder
 			for (size_t i = 0; i < bindings_.size();) {
 				if (bindings_[i].targetHandle == a_targetHandle) {
 					if (bindings_[i].activeToken != GPUParticlesKernel::kInvalidToken) {
-						a_kernel.EnqueueStop(bindings_[i].activeToken, true);
+						a_kernel.EnqueueEvict(bindings_[i].activeToken);
 					}
 					EraseAt(i);
 				} else {
@@ -436,7 +439,7 @@ namespace GPUParticlesBinder
 			if (const auto it = keyToIndex_.find(a_bindingKey); it != keyToIndex_.end()) {
 				const size_t idx = it->second;
 				if (bindings_[idx].activeToken != GPUParticlesKernel::kInvalidToken) {
-					a_kernel.EnqueueStop(bindings_[idx].activeToken, true);
+					a_kernel.EnqueueEvict(bindings_[idx].activeToken);
 				}
 				EraseAt(idx);
 			}
@@ -448,11 +451,14 @@ namespace GPUParticlesBinder
 			keyToIndex_.clear();
 		}
 
-		void StopAllAndClear(GPUParticlesKernel::RuntimeKernel& a_kernel, bool a_drain = true)
+		void StopAllAndClear(GPUParticlesKernel::RuntimeKernel& a_kernel, bool a_drain = false)
 		{
 			for (auto& b : bindings_) {
 				if (b.activeToken != GPUParticlesKernel::kInvalidToken) {
-					a_kernel.EnqueueStop(b.activeToken, a_drain);
+					if (a_drain)
+						a_kernel.EnqueueStop(b.activeToken, true);
+					else
+						a_kernel.EnqueueEvict(b.activeToken);
 					b.activeToken = GPUParticlesKernel::kInvalidToken;
 				}
 			}
@@ -476,7 +482,10 @@ namespace GPUParticlesBinder
 					if (a_kernel.GetRecord(b.activeToken) == nullptr) {
 						b.activeToken = GPUParticlesKernel::kInvalidToken;
 					} else if (b.activateDistance > 0.0f && b.lastDistSq > b.deactivateDistance * b.deactivateDistance) {
-						a_kernel.EnqueueStop(b.activeToken, true);
+						if (b.drainOnDeactivate)
+							a_kernel.EnqueueStop(b.activeToken, true);
+						else
+							a_kernel.EnqueueEvict(b.activeToken);
 						b.activeToken = GPUParticlesKernel::kInvalidToken;
 					} else {
 						++activeCount;
@@ -527,7 +536,10 @@ namespace GPUParticlesBinder
 					if (victimIdx == SIZE_MAX)
 						break;
 
-					a_kernel.EnqueueStop(bindings_[victimIdx].activeToken, true);
+					if (bindings_[victimIdx].drainOnDeactivate)
+						a_kernel.EnqueueStop(bindings_[victimIdx].activeToken, true);
+					else
+						a_kernel.EnqueueEvict(bindings_[victimIdx].activeToken);
 					bindings_[victimIdx].activeToken = GPUParticlesKernel::kInvalidToken;
 					--activeCount;
 				}

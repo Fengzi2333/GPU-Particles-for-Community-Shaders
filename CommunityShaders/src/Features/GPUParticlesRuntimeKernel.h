@@ -374,6 +374,77 @@ namespace GPUParticlesKernel
 		std::array<std::vector<uint32_t>, 4> partialByClass_{};
 	};
 
+	enum class SidecarKind : uint8_t
+	{
+		None = 0,
+		CrossState = 1,
+		MeshState = 2,
+		RibbonChain = 3,
+		Count = 4
+	};
+
+	class SidecarSlabArena
+	{
+	public:
+		void Configure(uint32_t a_baseSlot, uint32_t a_superblockCount, uint32_t a_elementStride, uint64_t a_budgetBytes = UINT64_MAX)
+		{
+			elementStride_ = a_elementStride;
+			budgetBytes_ = a_budgetBytes;
+			uint32_t effectiveSuperblocks = a_superblockCount;
+			if (a_elementStride > 0 && a_budgetBytes < UINT64_MAX) {
+				const uint64_t superblockBytes = static_cast<uint64_t>(TwoLevelSlabAllocator::kSuperblockSlots) * a_elementStride;
+				const uint64_t maxSuperblocks = superblockBytes > 0 ? (a_budgetBytes / superblockBytes) : 0ull;
+				effectiveSuperblocks = static_cast<uint32_t>(std::min<uint64_t>(a_superblockCount, maxSuperblocks));
+			}
+			allocator_.Configure(a_baseSlot, effectiveSuperblocks);
+			allocatedSlots_ = 0;
+		}
+
+		void Reset()
+		{
+			allocator_.Reset();
+			allocatedSlots_ = 0;
+		}
+
+		bool Allocate(uint32_t a_requestedSlots, SlabAllocation& a_out, bool a_allowMultiSuperblock = false)
+		{
+			if (!allocator_.Allocate(a_requestedSlots, a_out, a_allowMultiSuperblock))
+				return false;
+			allocatedSlots_ += a_out.quota;
+			return true;
+		}
+
+		void Free(SlabAllocation& a_alloc)
+		{
+			const uint32_t freedQuota = a_alloc.valid ? a_alloc.quota : 0u;
+			allocator_.Free(a_alloc);
+			allocatedSlots_ -= std::min(allocatedSlots_, freedQuota);
+		}
+
+		uint32_t ElementStride() const noexcept { return elementStride_; }
+		uint64_t BudgetBytes() const noexcept { return budgetBytes_; }
+		uint32_t AllocatedSlots() const noexcept { return allocatedSlots_; }
+		uint32_t TotalSlots() const noexcept { return allocator_.SuperblockCount() * TwoLevelSlabAllocator::kSuperblockSlots; }
+		uint64_t AllocatedBytes() const noexcept { return static_cast<uint64_t>(allocatedSlots_) * elementStride_; }
+		uint32_t SuperblockCount() const noexcept { return allocator_.SuperblockCount(); }
+		uint32_t FreeSuperblockCount() const noexcept { return allocator_.FreeSuperblockCount(); }
+
+	private:
+		TwoLevelSlabAllocator allocator_{};
+		uint32_t elementStride_ = 0;
+		uint64_t budgetBytes_ = UINT64_MAX;
+		uint32_t allocatedSlots_ = 0;
+	};
+
+	struct ArchetypeDesc
+	{
+		SidecarKind sidecarKind = SidecarKind::None;
+		uint32_t sidecarStride = 0;
+		uint32_t sortPrimitivesPerParticle = 1u;
+		bool parallelSoAMotion = false;
+		bool usesMainPool = true;
+	};
+
 	struct ArchetypeSummary
 	{
 		std::string name;
@@ -383,6 +454,7 @@ namespace GPUParticlesKernel
 		float ribbonLifetime = 0.0f;
 		bool needsAsyncAsset = false;
 		SubpoolDemand subpoolDemand{};
+		ArchetypeDesc desc{};
 	};
 
 	class ArchetypeRegistry
@@ -632,6 +704,7 @@ namespace GPUParticlesKernel
 		SetDynamicOverrides,
 		TriggerBurst,
 		StopInstance,
+		EvictInstance,
 		StopByOwnerKey,
 		StopByTag
 	};
@@ -675,12 +748,20 @@ namespace GPUParticlesKernel
 		std::vector<Command> queue_;
 	};
 
+	struct EmissionClockState
+	{
+		float accumulator = 0.0f;
+		float burstTimer = 0.0f;
+		int32_t burstsFired = 0;
+	};
+
 	struct PendingSlabClear
 	{
 		uint32_t slotBase = 0;
 		uint32_t quota = 0;
 		uint32_t deadCountIndex = 0;
 		bool resetDeadCount = true;
+		uint32_t logicalQuota = 0;
 	};
 
 	struct InstanceRecord
@@ -696,16 +777,24 @@ namespace GPUParticlesKernel
 		bool hasTag = false;
 		TagKey tagKey{};
 		SlabAllocation slab{};
+		SidecarKind sidecarKind = SidecarKind::None;
+		SlabAllocation sidecarSlab{};
 		SubpoolReservation subpool{};
 		DynamicOverrides overrides{};
 		uint32_t pendingBurstCount = 0;
+		uint32_t logicalQuota = 0;
 		float ttlRemaining = -1.0f;
 		float drainRemaining = 0.0f;
 		float lifeMax = 1.0f;
 		float ribbonLifetime = 0.0f;
-		float spawnAccumulator = 0.0f;
+		EmissionClockState emissionClock{};
 		float lastWorldPos[3] = { 0.0f, 0.0f, 0.0f };
 		bool hasLastWorldPos = false;
+
+		[[nodiscard]] uint32_t EffectiveQuota() const noexcept
+		{
+			return (logicalQuota > 0 && logicalQuota < slab.quota) ? logicalQuota : slab.quota;
+		}
 	};
 
 	class RuntimeKernel
@@ -724,6 +813,57 @@ namespace GPUParticlesKernel
 			subpoolArena_.Configure(a_subpoolLimits);
 		}
 
+		void ConfigureSidecarPool(SidecarKind a_kind, uint32_t a_slotBase, uint32_t a_superblockCount, uint32_t a_elementStride, uint64_t a_budgetBytes = UINT64_MAX)
+		{
+			const size_t idx = static_cast<size_t>(a_kind);
+			if (idx == 0 || idx >= sidecarArenas_.size())
+				return;
+			sidecarArenas_[idx].Configure(a_slotBase, a_superblockCount, a_elementStride, a_budgetBytes);
+			auto limits = subpoolArena_.Limits();
+			const uint32_t totalSlots = sidecarArenas_[idx].TotalSlots();
+			switch (a_kind) {
+			case SidecarKind::CrossState:
+				limits.crossSlots = totalSlots;
+				break;
+			case SidecarKind::MeshState:
+				limits.meshInstances = (a_superblockCount > 0) ? std::max(limits.meshInstances, 1024u) : 0u;
+				break;
+			case SidecarKind::RibbonChain:
+				limits.ribbonStreams = (a_superblockCount > 0) ? std::max(limits.ribbonStreams, 1024u) : 0u;
+				break;
+			default:
+				break;
+			}
+			subpoolArena_.Configure(limits);
+		}
+
+		void ConfigureCrossSidecarPool(uint32_t a_crossSlotBase, uint32_t a_crossSuperblockCount)
+		{
+			ConfigureSidecarPool(SidecarKind::CrossState, a_crossSlotBase, a_crossSuperblockCount, 32u);
+		}
+
+		void SetRibbonStreamLimit(uint32_t a_limit) noexcept
+		{
+			auto limits = subpoolArena_.Limits();
+			limits.ribbonStreams = a_limit;
+			subpoolArena_.Configure(limits);
+		}
+
+		const SidecarSlabArena& SidecarArena(SidecarKind a_kind) const noexcept
+		{
+			const size_t idx = static_cast<size_t>(a_kind);
+			return (idx < sidecarArenas_.size()) ? sidecarArenas_[idx] : sidecarArenas_[0];
+		}
+
+		bool PromotePendingAsset(InstanceToken a_token) noexcept
+		{
+			auto* rec = FindActiveRecord(a_token);
+			if (!rec || rec->state != InstanceState::PendingAsset)
+				return false;
+			rec->state = InstanceState::Active;
+			return true;
+		}
+
 		ArchetypeStore& Archetypes() noexcept { return archetypes_; }
 		const ArchetypeStore& Archetypes() const noexcept { return archetypes_; }
 
@@ -731,7 +871,9 @@ namespace GPUParticlesKernel
 		{
 			const auto registry = archetypes_.Snapshot();
 			const auto* archetype = registry->Find(a_req.presetName);
-			if (!archetype || TwoLevelSlabAllocator::QuantizeQuota(archetype->requestedQuota, a_req.allowLargeQuota) == 0)
+			if (!archetype)
+				return kInvalidToken;
+			if (archetype->desc.usesMainPool && TwoLevelSlabAllocator::QuantizeQuota(archetype->requestedQuota, a_req.allowLargeQuota) == 0)
 				return kInvalidToken;
 
 			const InstanceToken token = tokens_.AllocateTokenSync();
@@ -778,6 +920,18 @@ namespace GPUParticlesKernel
 			cmd.kind = CommandKind::StopInstance;
 			cmd.token = a_token;
 			cmd.drain = a_drain;
+			queue_.Enqueue(std::move(cmd));
+			return true;
+		}
+
+		bool EnqueueEvict(InstanceToken a_token)
+		{
+			if (!tokens_.IsTokenValid(a_token))
+				return false;
+			Command cmd{};
+			cmd.kind = CommandKind::EvictInstance;
+			cmd.token = a_token;
+			cmd.drain = false;
 			queue_.Enqueue(std::move(cmd));
 			return true;
 		}
@@ -842,6 +996,11 @@ namespace GPUParticlesKernel
 				case CommandKind::StopInstance:
 					if (auto* rec = FindActiveRecord(cmd.token)) {
 						TransitionToStop(*rec, cmd.drain, a_outClears);
+					}
+					break;
+				case CommandKind::EvictInstance:
+					if (auto* rec = FindActiveRecord(cmd.token)) {
+						TransitionToStop(*rec, false, a_outClears);
 					}
 					break;
 				case CommandKind::StopByOwnerKey:
@@ -924,6 +1083,8 @@ namespace GPUParticlesKernel
 			queue_.Clear();
 			tokens_.InvalidateAll();
 			slabAllocator_.Reset();
+			for (auto& arena : sidecarArenas_)
+				arena.Reset();
 			subpoolArena_.Reset();
 			tagIndex_.clear();
 			ownerIndex_.clear();
@@ -968,16 +1129,37 @@ namespace GPUParticlesKernel
 			}
 
 			SlabAllocation slab{};
-			if (!slabAllocator_.Allocate(archetype->requestedQuota, slab, a_cmd.spawn.allowLargeQuota)) {
-				tokens_.RetireSlot(slot);
-				return;
+			if (archetype->desc.usesMainPool) {
+				if (!slabAllocator_.Allocate(archetype->requestedQuota, slab, a_cmd.spawn.allowLargeQuota)) {
+					tokens_.RetireSlot(slot);
+					return;
+				}
 			}
 
 			SubpoolReservation subpool{};
 			if (!subpoolArena_.TryReserve(archetype->subpoolDemand, subpool)) {
-				slabAllocator_.Free(slab);
+				if (slab.valid)
+					slabAllocator_.Free(slab);
 				tokens_.RetireSlot(slot);
 				return;
+			}
+
+			SidecarKind sidecarKind = archetype->desc.sidecarKind;
+			if (sidecarKind == SidecarKind::None && archetype->subpoolDemand.crossSlots > 0)
+				sidecarKind = SidecarKind::CrossState;
+
+			SlabAllocation sidecarSlab{};
+			if (sidecarKind != SidecarKind::None) {
+				const size_t arenaIdx = static_cast<size_t>(sidecarKind);
+				const uint32_t sidecarQuota = slab.valid ? slab.quota : archetype->requestedQuota;
+				if (arenaIdx >= sidecarArenas_.size() || sidecarQuota == 0 ||
+					!sidecarArenas_[arenaIdx].Allocate(sidecarQuota, sidecarSlab, a_cmd.spawn.allowLargeQuota)) {
+					subpoolArena_.Release(subpool);
+					if (slab.valid)
+						slabAllocator_.Free(slab);
+					tokens_.RetireSlot(slot);
+					return;
+				}
 			}
 
 			auto& rec = instances_[slot];
@@ -992,7 +1174,11 @@ namespace GPUParticlesKernel
 			rec.effectKey = a_cmd.spawn.effectKey;
 			rec.hasTag = a_cmd.spawn.hasTag;
 			rec.tagKey = a_cmd.spawn.tagKey;
+			const uint32_t logicalQuota = slab.valid ? std::min(std::max(1u, archetype->requestedQuota), slab.quota) : 0u;
 			rec.slab = slab;
+			rec.logicalQuota = logicalQuota;
+			rec.sidecarKind = sidecarKind;
+			rec.sidecarSlab = sidecarSlab;
 			rec.subpool = subpool;
 			rec.overrides.worldPos[0] = a_cmd.spawn.worldPos[0];
 			rec.overrides.worldPos[1] = a_cmd.spawn.worldPos[1];
@@ -1007,11 +1193,14 @@ namespace GPUParticlesKernel
 			if (rec.hostKind == HostKind::ActiveEffectTriple)
 				ownerIndex_[rec.effectKey] = slot;
 
-			a_outClears.push_back(PendingSlabClear{
-				slab.slotBase,
-				slab.quota,
-				dynamicDeadCountBase_ + slot,
-				true });
+			if (slab.valid) {
+				a_outClears.push_back(PendingSlabClear{
+					slab.slotBase,
+					slab.quota,
+					dynamicDeadCountBase_ + slot,
+					true,
+					logicalQuota });
+			}
 		}
 
 		void TransitionToStop(InstanceRecord& a_rec, bool a_drain, std::vector<PendingSlabClear>& a_outClears)
@@ -1055,6 +1244,11 @@ namespace GPUParticlesKernel
 					true });
 				slabAllocator_.Free(a_rec.slab);
 			}
+			if (a_rec.sidecarKind != SidecarKind::None && a_rec.sidecarSlab.valid) {
+				const size_t arenaIdx = static_cast<size_t>(a_rec.sidecarKind);
+				if (arenaIdx < sidecarArenas_.size())
+					sidecarArenas_[arenaIdx].Free(a_rec.sidecarSlab);
+			}
 			subpoolArena_.Release(a_rec.subpool);
 			a_rec = {};
 			tokens_.RetireSlot(slot);
@@ -1064,6 +1258,7 @@ namespace GPUParticlesKernel
 		uint32_t dynamicDeadCountBase_ = 0;
 		ArchetypeStore archetypes_;
 		TwoLevelSlabAllocator slabAllocator_;
+		std::array<SidecarSlabArena, static_cast<size_t>(SidecarKind::Count)> sidecarArenas_{};
 		SubpoolArena subpoolArena_;
 		TokenTable tokens_;
 		CommandQueue queue_;

@@ -47,6 +47,74 @@ namespace GPUParticlesMesh::Atlas
 		uint64_t gpuBytes = 0;
 		uint64_t cpuPeakBound = 0;
 	};
+	/** @brief Device-matched immutable cold semantic texture arrays shared across hot emitter/material reloads. */
+	struct ColdCache
+	{
+		ComPtr<ID3D11Device> device;
+		std::array<TextureArray, TextureKinds> arrays;
+		std::array<std::vector<TextureRequest>, TextureKinds> sliceKeys;
+		uint64_t textureBytes = 0;
+	};
+
+	inline bool ValidSurfaceConstants(const SurfaceGpu& material) noexcept
+	{
+		const auto finite = [](Float4 value) { return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z) && std::isfinite(value.w); };
+		return finite(material.baseOpacity) && finite(material.emission) && finite(material.parameters) && finite(material.normalParameters) &&
+			material.baseOpacity.x >= 0 && material.baseOpacity.y >= 0 && material.baseOpacity.z >= 0 && material.baseOpacity.w >= 0 && material.baseOpacity.w <= 1 &&
+			material.emission.x >= 0 && material.emission.y >= 0 && material.emission.z >= 0 && material.emission.w >= 0 &&
+			material.parameters.x >= 0 && material.parameters.x <= 1 && material.parameters.y >= .04f && material.parameters.y <= 1 &&
+			material.parameters.z >= 0 && material.parameters.z <= 1 && material.parameters.w >= 0 && material.parameters.w <= 1 &&
+			material.normalParameters.x >= 0 && material.normalParameters.x <= 16 &&
+			(material.normalParameters.y == 0 || material.normalParameters.y == 1) &&
+			material.channelsAndFlags.x <= 3 && material.channelsAndFlags.y <= 3 && material.channelsAndFlags.z <= 3;
+	}
+
+	/** @brief Reuses resident cold semantic texture arrays when all texture keys match; updates hot SurfaceGpu constants in place. */
+	inline bool TryReuseColdCache(ID3D11Device* device, const ColdCache& cache, std::span<const SurfaceInput> inputs, Prepared& output)
+	{
+		if (!device || cache.device.Get() != device || inputs.empty())
+			return false;
+		output = {};
+		output.surfaces.reserve(inputs.size());
+		for (const auto& input : inputs) {
+			if (!ValidSurfaceConstants(input.constants))
+				return false;
+			output.surfaces.push_back(input.constants);
+		}
+		for (size_t kind = 0; kind < TextureKinds; ++kind) {
+			const auto& keys = cache.sliceKeys[kind];
+			for (size_t material = 0; material < inputs.size(); ++material) {
+				const auto& request = inputs[material].textures[kind];
+				uint32_t index = UINT32_MAX;
+				if (!request.path.empty()) {
+					if (!Paths::SafeRelative(request.path))
+						return false;
+					const auto it = std::find_if(keys.begin(), keys.end(), [&](const TextureRequest& item) {
+						return item.path == request.path && item.colorSpace == request.colorSpace && item.normalXY == request.normalXY;
+					});
+					if (it == keys.end())
+						return false;
+					index = static_cast<uint32_t>(it - keys.begin());
+				}
+				auto& constants = output.surfaces[material];
+				uint32_t* target = nullptr;
+				switch (kind) {
+				case 0: target = &constants.textures0.x; break;
+				case 1: target = &constants.textures0.y; break;
+				case 2: target = &constants.textures0.z; break;
+				case 3: target = &constants.textures0.w; break;
+				case 4: target = &constants.textures1.x; break;
+				case 5: target = &constants.textures1.y; break;
+				default: target = &constants.textures1.z; break;
+				}
+				*target = index;
+			}
+		}
+		output.arrays = cache.arrays;
+		output.gpuBytes = cache.textureBytes + uint64_t(inputs.size()) * sizeof(SurfaceGpu);
+		output.cpuPeakBound = 0;
+		return true;
+	}
 
 	/** @brief Exact RGBA8 mip bytes, including non-power-of-two dimensions and array layers. */
 	inline bool MipBytes(size_t width, size_t height, size_t slices, uint64_t& bytes)
@@ -87,7 +155,7 @@ namespace GPUParticlesMesh::Atlas
 	/** @brief Builds unpublished semantic arrays; caller includes old assets and other Mesh resources in its remaining budgets. */
 	inline Result<Prepared> Build(ID3D11Device* device, ID3D11DeviceContext* context,
 		std::span<const SurfaceInput> inputs, const ReadSource& read, uint64_t gpuBudget,
-		uint64_t cpuBudget, uint64_t maxFileBytes = 128ull * 1024 * 1024)
+		uint64_t cpuBudget, uint64_t maxFileBytes = 128ull * 1024 * 1024, ColdCache* outCache = nullptr)
 	{
 		if (!device || !context || !read || inputs.empty()) return Fail(ErrorCode::Empty, "Mesh atlas requires a device, source reader and surfaces");
 		ComPtr<ID3D11Device> contextDevice;
@@ -108,19 +176,10 @@ namespace GPUParticlesMesh::Atlas
 		std::array<std::vector<Candidate>, TextureKinds> candidates;
 		try {
 			output.surfaces.reserve(inputs.size());
-			const auto finite = [](Float4 value) { return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z) && std::isfinite(value.w); };
 			for (const auto& input : inputs) {
-				const auto& material = input.constants;
-				if (!finite(material.baseOpacity) || !finite(material.emission) || !finite(material.parameters) || !finite(material.normalParameters) ||
-					material.baseOpacity.x < 0 || material.baseOpacity.y < 0 || material.baseOpacity.z < 0 || material.baseOpacity.w < 0 || material.baseOpacity.w > 1 ||
-					material.emission.x < 0 || material.emission.y < 0 || material.emission.z < 0 || material.emission.w < 0 ||
-					material.parameters.x < 0 || material.parameters.x > 1 || material.parameters.y < .04f || material.parameters.y > 1 ||
-					material.parameters.z < 0 || material.parameters.z > 1 || material.parameters.w < 0 || material.parameters.w > 1 ||
-					material.normalParameters.x < 0 || material.normalParameters.x > 16 ||
-					(material.normalParameters.y != 0 && material.normalParameters.y != 1) ||
-					material.channelsAndFlags.x > 3 || material.channelsAndFlags.y > 3 || material.channelsAndFlags.z > 3)
+				if (!ValidSurfaceConstants(input.constants))
 					return Fail(ErrorCode::Material, "Invalid Mesh surface constants");
-				output.surfaces.push_back(material);
+				output.surfaces.push_back(input.constants);
 			}
 			for (size_t kind = 0; kind < TextureKinds; ++kind) {
 				if (uint64_t(inputs.size()) * sizeof(Candidate) > cpuBudget - residentCpu) return Fail(ErrorCode::Memory, "Mesh atlas metadata CPU limit");
@@ -301,6 +360,18 @@ namespace GPUParticlesMesh::Atlas
 					const auto* image = upload.mips.GetImage(mip, 0, 0);
 					context->UpdateSubresource(array.texture.Get(), D3D11CalcSubresource(mip, upload.slice, array.mips), nullptr, image->pixels,
 						static_cast<UINT>(image->rowPitch), static_cast<UINT>(image->slicePitch));
+				}
+			}
+			if (outCache) {
+				outCache->device = device;
+				outCache->arrays = output.arrays;
+				outCache->textureBytes = 0;
+				for (size_t kind = 0; kind < TextureKinds; ++kind) {
+					outCache->sliceKeys[kind].clear();
+					outCache->sliceKeys[kind].reserve(candidates[kind].size());
+					for (const auto& candidate : candidates[kind])
+						outCache->sliceKeys[kind].push_back(*candidate.source);
+					outCache->textureBytes += output.arrays[kind].bytes;
 				}
 			}
 			return output;

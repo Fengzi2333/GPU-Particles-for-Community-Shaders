@@ -617,6 +617,11 @@ float4 GPUParticles_ShadeSprite(PSInput input)
 		// premultiplied colour.
 		outputColor.rgb = GPUParticles_RecoverStraightRGB(material);
 	}
+	const float additivity = saturate(renderData.materialParams.z);
+	outputColor.a *= (1.0f - additivity);
+	if (!all(isfinite(outputColor)) || max(max(outputColor.r, max(outputColor.g, outputColor.b)), outputColor.a) < 1e-4f) {
+		discard;
+	}
 	return outputColor;
 }
 
