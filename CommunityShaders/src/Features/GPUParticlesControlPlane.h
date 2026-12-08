@@ -282,9 +282,7 @@ bool GPUParticles::PapyrusTriggerBurst(RE::TESObjectREFR* a_target, std::string_
 	const GPUParticlesKernel::TagKey key{
 		GPUParticlesControlPlane::RefToRawHandle(a_target),
 		GPUParticlesKernel::HashTag(a_tag) };
-	if (a_count == 0)
-		return false;
-	runtimeKernel.EnqueueBurstByTag(key, a_count > 0 ? static_cast<uint32_t>(a_count) : 0u, a_count < 0);
+	runtimeKernel.EnqueueBurstByTag(key, a_count > 0 ? static_cast<uint32_t>(a_count) : 0u, a_count <= 0);
 	return true;
 }
 
@@ -429,7 +427,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			rec.spawnAccumulator += effectiveRate * a_simDt;
 			const uint32_t rateSpawns = static_cast<uint32_t>(rec.spawnAccumulator);
 			rec.spawnAccumulator -= static_cast<float>(rateSpawns);
-			spawnCount = std::min(rateSpawns, def->maxSpawnPerFrame) + rec.pendingBurstCount;
+			spawnCount = GPUParticlesKernel::SaturatingAdd(std::min(rateSpawns, def->maxSpawnPerFrame), rec.pendingBurstCount);
 			rec.pendingBurstCount = 0;
 			spawnCount = std::min(spawnCount, rec.slab.quota);
 		}

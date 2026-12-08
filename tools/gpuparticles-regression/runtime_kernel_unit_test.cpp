@@ -250,15 +250,15 @@ namespace
 		bool fullWipe = false;
 		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
 
-		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, 12u);
-		kernel.EnqueueBurstByTag({ 0x77u, HashTag("other") }, 99u);
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, 12u, false);
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("other") }, 99u, false);
 		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
 		const auto* rec = kernel.GetRecord(t);
 		assert(rec != nullptr && rec->pendingBurstCount == 12u);
 
 		std::thread producer([&] {
 			for (int i = 0; i < 2000; ++i)
-				kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, 1u);
+				kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, 1u, false);
 		});
 		for (int i = 0; i < 200; ++i)
 			kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
@@ -267,8 +267,8 @@ namespace
 		rec = kernel.GetRecord(t);
 		assert(rec != nullptr && rec->pendingBurstCount == 12u + 2000u);
 
-		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, UINT32_MAX);
-		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, UINT32_MAX);
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, UINT32_MAX, false);
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, UINT32_MAX, false);
 		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
 		rec = kernel.GetRecord(t);
 		assert(rec != nullptr && rec->pendingBurstCount == UINT32_MAX);
@@ -282,7 +282,7 @@ namespace
 		pending.tagKey = { 0x78u, HashTag("shell") };
 		const InstanceToken p = kernel.SpawnInstanceSync(pending);
 		assert(p != kInvalidToken);
-		kernel.EnqueueBurstByTag({ 0x78u, HashTag("shell") }, 5u);
+		kernel.EnqueueBurstByTag({ 0x78u, HashTag("shell") }, 5u, false);
 		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
 		rec = kernel.GetRecord(p);
 		assert(rec != nullptr && rec->state == InstanceState::PendingAsset && rec->pendingBurstCount == 5u);
@@ -290,6 +290,11 @@ namespace
 
 	void TestDefaultBurstUsesArchetypeCount()
 	{
+		static_assert(ComputeDefaultBurstCount(0u, 4096u) == 32u);
+		static_assert(ComputeDefaultBurstCount(0u, 10u) == 10u);
+		static_assert(ComputeDefaultBurstCount(500u, 300u) == 300u);
+		static_assert(ComputeDefaultBurstCount(10u, 4096u) == 10u);
+
 		std::vector<ArchetypeSummary> items;
 		items.push_back(ArchetypeSummary{ .name = "embers", .requestedQuota = 300, .quantizedQuota = 1024, .lifeMax = 1.0f, .defaultBurstCount = 200u });
 		RuntimeKernel kernel(16);
@@ -313,6 +318,16 @@ namespace
 		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
 		const auto* rec = kernel.GetRecord(t);
 		assert(rec != nullptr && rec->pendingBurstCount == 407u);
+
+		// Burst, re-attach under the same tag, burst: the second burst belongs to the new instance.
+		kernel.EnqueueBurstByTag(req.tagKey, 3u, false);
+		const InstanceToken t2 = kernel.SpawnInstanceSync(req);
+		assert(t2 != kInvalidToken);
+		kernel.EnqueueBurstByTag(req.tagKey, 0u, true);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(kernel.GetRecord(t) == nullptr);
+		rec = kernel.GetRecord(t2);
+		assert(rec != nullptr && rec->pendingBurstCount == 200u);
 	}
 
 	void TestConcurrentArchetypeSnapshotVsReload()

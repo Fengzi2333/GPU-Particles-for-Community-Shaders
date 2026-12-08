@@ -12,5 +12,5 @@ Bool Function Attach(String asPreset, ObjectReference akTarget, String asNodeNam
 ; 停止指定 (akTarget, asTag) 实例；abDrain = true 时停发并自然消散，false 时强杀清零
 Bool Function Detach(ObjectReference akTarget, String asTag, Bool abDrain = true) global native
 
-; 对已附着实例手动触发一次爆发（aiCount < 0 使用原型默认 [Burst] Count）；与 Detach 相同，返回是否已入队，不表示该标签已附着
+; 对已附着实例手动触发一次爆发（aiCount <= 0 使用原型默认爆发量：[Burst] Count，未设置或为 0 时为 32，均不超过 MaxParticles）；与 Detach 相同，返回是否已入队，不表示该标签已附着
 Bool Function TriggerBurst(ObjectReference akTarget, String asTag, Int aiCount = -1) global native

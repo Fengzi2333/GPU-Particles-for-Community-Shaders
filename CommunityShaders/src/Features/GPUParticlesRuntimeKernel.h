@@ -383,8 +383,15 @@ namespace GPUParticlesKernel
 		float ribbonLifetime = 0.0f;
 		bool needsAsyncAsset = false;
 		SubpoolDemand subpoolDemand{};
+		/** @brief TriggerBurst's default size, from ComputeDefaultBurstCount. */
 		uint32_t defaultBurstCount = 0;
 	};
+
+	/** @brief TriggerBurst's default size: [Burst] Count, or 32 (the 1.36.0 size) when it is unset or 0, never more than MaxParticles. */
+	inline constexpr uint32_t ComputeDefaultBurstCount(uint32_t a_burstCount, uint32_t a_maxParticles) noexcept
+	{
+		return std::min(a_burstCount > 0 ? a_burstCount : 32u, a_maxParticles);
+	}
 
 	class ArchetypeRegistry
 	{
@@ -679,11 +686,16 @@ namespace GPUParticlesKernel
 		}
 
 		/** @brief Adds a by-tag burst, folded into a queued one for the same tag so repeated calls cannot grow the queue.
-		 * @param a_useDefault true: one burst of the instance's archetype [Burst] Count, a_count ignored. */
+		 * @param a_useDefault true: one burst of the instance's default size (ArchetypeSummary::defaultBurstCount), a_count ignored. */
 		void EnqueueBurstByTag(const TagKey& a_tagKey, uint32_t a_count, bool a_useDefault)
 		{
 			std::lock_guard lock(mutex_);
-			for (auto& queued : queue_) {
+			for (auto it = queue_.rbegin(); it != queue_.rend(); ++it) {
+				auto& queued = *it;
+				// A later Attach or Detach of this tag starts a new target: bursts before it stay apart.
+				if ((queued.kind == CommandKind::InitInstance && queued.spawn.hasTag && queued.spawn.tagKey == a_tagKey) ||
+					(queued.kind == CommandKind::StopByTag && queued.tagKey == a_tagKey))
+					break;
 				if (queued.kind == CommandKind::TriggerBurstByTag && queued.tagKey == a_tagKey) {
 					if (a_useDefault)
 						queued.defaultBursts = SaturatingAdd(queued.defaultBursts, 1u);
@@ -831,7 +843,9 @@ namespace GPUParticlesKernel
 			queue_.Enqueue(std::move(cmd));
 		}
 
-		void EnqueueBurstByTag(const TagKey& a_tagKey, uint32_t a_count, bool a_useDefault = false)
+		/** @brief Queues a burst for the instance attached under a tag, resolved on the render thread.
+		 * @param a_useDefault true: one burst of that instance's default size (ArchetypeSummary::defaultBurstCount), a_count ignored. */
+		void EnqueueBurstByTag(const TagKey& a_tagKey, uint32_t a_count, bool a_useDefault)
 		{
 			queue_.EnqueueBurstByTag(a_tagKey, a_count, a_useDefault);
 		}
