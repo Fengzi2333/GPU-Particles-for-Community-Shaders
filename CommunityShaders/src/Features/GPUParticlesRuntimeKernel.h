@@ -633,7 +633,8 @@ namespace GPUParticlesKernel
 		TriggerBurst,
 		StopInstance,
 		StopByOwnerKey,
-		StopByTag
+		StopByTag,
+		TriggerBurstByTag
 	};
 
 	struct Command
@@ -647,6 +648,11 @@ namespace GPUParticlesKernel
 		ActiveEffectKey ownerKey{};
 		TagKey tagKey{};
 	};
+
+	inline constexpr uint32_t SaturatingAdd(uint32_t a_left, uint32_t a_right) noexcept
+	{
+		return a_right > UINT32_MAX - a_left ? UINT32_MAX : a_left + a_right;
+	}
 
 	class CommandQueue
 	{
@@ -668,6 +674,23 @@ namespace GPUParticlesKernel
 		{
 			std::lock_guard lock(mutex_);
 			queue_.clear();
+		}
+
+		/** @brief Adds a by-tag burst, folded into a queued one for the same tag so repeated calls cannot grow the queue. */
+		void EnqueueBurstByTag(const TagKey& a_tagKey, uint32_t a_count)
+		{
+			std::lock_guard lock(mutex_);
+			for (auto& queued : queue_) {
+				if (queued.kind == CommandKind::TriggerBurstByTag && queued.tagKey == a_tagKey) {
+					queued.burstCount = SaturatingAdd(queued.burstCount, a_count);
+					return;
+				}
+			}
+			Command cmd{};
+			cmd.kind = CommandKind::TriggerBurstByTag;
+			cmd.tagKey = a_tagKey;
+			cmd.burstCount = a_count;
+			queue_.push_back(std::move(cmd));
 		}
 
 	private:
@@ -800,6 +823,11 @@ namespace GPUParticlesKernel
 			queue_.Enqueue(std::move(cmd));
 		}
 
+		void EnqueueBurstByTag(const TagKey& a_tagKey, uint32_t a_count)
+		{
+			queue_.EnqueueBurstByTag(a_tagKey, a_count);
+		}
+
 		void OnMainMenuOpened()
 		{
 			ResetDynamicStateAndMarkWipe();
@@ -836,7 +864,7 @@ namespace GPUParticlesKernel
 					break;
 				case CommandKind::TriggerBurst:
 					if (auto* rec = FindActiveRecord(cmd.token)) {
-						rec->pendingBurstCount += cmd.burstCount;
+						rec->pendingBurstCount = SaturatingAdd(rec->pendingBurstCount, cmd.burstCount);
 					}
 					break;
 				case CommandKind::StopInstance:
@@ -857,6 +885,14 @@ namespace GPUParticlesKernel
 						auto& rec = instances_[it->second];
 						if (rec.state != InstanceState::Free && rec.state != InstanceState::Reaped) {
 							TransitionToStop(rec, cmd.drain, a_outClears);
+						}
+					}
+					break;
+				case CommandKind::TriggerBurstByTag:
+					if (const auto it = tagIndex_.find(cmd.tagKey); it != tagIndex_.end()) {
+						auto& rec = instances_[it->second];
+						if (rec.state != InstanceState::Free && rec.state != InstanceState::Reaped) {
+							rec.pendingBurstCount = SaturatingAdd(rec.pendingBurstCount, cmd.burstCount);
 						}
 					}
 					break;

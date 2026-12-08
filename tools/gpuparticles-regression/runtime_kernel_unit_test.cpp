@@ -231,6 +231,63 @@ namespace
 		assert(!kernel.PendingGpuPoolWipe());
 	}
 
+	void TestBurstByTagThroughQueue()
+	{
+		RuntimeKernel kernel(16);
+		kernel.ConfigurePool(0u, 2u, 0u, { .meshInstances = 1, .sceneMeshCaptureTargets = 1, .sceneLights = 4 });
+		kernel.Archetypes().Replace(MakeSampleRegistry());
+
+		SpawnRequest req{};
+		req.presetName = "spark_small";
+		req.hostKind = HostKind::ObjectRefNode;
+		req.targetHandle = 0x77u;
+		req.hasTag = true;
+		req.tagKey = { 0x77u, HashTag("aura") };
+		const InstanceToken t = kernel.SpawnInstanceSync(req);
+		assert(t != kInvalidToken);
+
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, 12u);
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("other") }, 99u);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		const auto* rec = kernel.GetRecord(t);
+		assert(rec != nullptr && rec->pendingBurstCount == 12u);
+
+		std::thread producer([&] {
+			for (int i = 0; i < 2000; ++i)
+				kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, 1u);
+		});
+		for (int i = 0; i < 200; ++i)
+			kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		producer.join();
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		rec = kernel.GetRecord(t);
+		assert(rec != nullptr && rec->pendingBurstCount == 12u + 2000u);
+
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, UINT32_MAX);
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, UINT32_MAX);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		rec = kernel.GetRecord(t);
+		assert(rec != nullptr && rec->pendingBurstCount == UINT32_MAX);
+
+		// Attach then burst in one frame, on an archetype still waiting for its asset.
+		SpawnRequest pending{};
+		pending.presetName = "mesh_heavy";
+		pending.hostKind = HostKind::ObjectRefNode;
+		pending.targetHandle = 0x78u;
+		pending.hasTag = true;
+		pending.tagKey = { 0x78u, HashTag("shell") };
+		const InstanceToken p = kernel.SpawnInstanceSync(pending);
+		assert(p != kInvalidToken);
+		kernel.EnqueueBurstByTag({ 0x78u, HashTag("shell") }, 5u);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		rec = kernel.GetRecord(p);
+		assert(rec != nullptr && rec->state == InstanceState::PendingAsset && rec->pendingBurstCount == 5u);
+	}
+
 	void TestConcurrentArchetypeSnapshotVsReload()
 	{
 		RuntimeKernel kernel(32);
@@ -259,6 +316,7 @@ int main()
 	TestSubpoolAtomicRollback();
 	TestSameFrameOrderingDrainingPauseAndAntiABA();
 	TestHardKillTagOverwriteAndTwoStepCleanup();
+	TestBurstByTagThroughQueue();
 	TestConcurrentArchetypeSnapshotVsReload();
 	std::printf("RUNTIME_KERNEL_UNIT_TESTS=PASS\n");
 	return 0;
