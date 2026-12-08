@@ -868,6 +868,7 @@ void GPUParticles::LoadEmitters(bool a_reloadAssets)
 			}
 			summary.lifeMax = emitter.lifeMax;
 			summary.ribbonLifetime = emitter.ribbon.lifetime;
+			summary.defaultBurstCount = emitter.burstCount;
 			summary.needsAsyncAsset = (emitter.renderMode == RenderMode::Volume || emitter.renderMode == RenderMode::Mesh);
 			if (emitter.renderMode == RenderMode::CrossBillboard)
 				summary.subpoolDemand.crossSlots = emitter.maxParticles;

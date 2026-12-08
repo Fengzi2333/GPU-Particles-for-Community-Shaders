@@ -288,6 +288,33 @@ namespace
 		assert(rec != nullptr && rec->state == InstanceState::PendingAsset && rec->pendingBurstCount == 5u);
 	}
 
+	void TestDefaultBurstUsesArchetypeCount()
+	{
+		std::vector<ArchetypeSummary> items;
+		items.push_back(ArchetypeSummary{ .name = "embers", .requestedQuota = 300, .quantizedQuota = 1024, .lifeMax = 1.0f, .defaultBurstCount = 200u });
+		RuntimeKernel kernel(16);
+		kernel.ConfigurePool(0u, 2u, 0u, {});
+		kernel.Archetypes().Replace(std::make_shared<const ArchetypeRegistry>(std::move(items)));
+
+		SpawnRequest req{};
+		req.presetName = "embers";
+		req.hostKind = HostKind::ObjectRefNode;
+		req.targetHandle = 0x55u;
+		req.hasTag = true;
+		req.tagKey = { 0x55u, HashTag("hands") };
+		const InstanceToken t = kernel.SpawnInstanceSync(req);
+		assert(t != kInvalidToken);
+		kernel.EnqueueBurstByTag(req.tagKey, 0u, true);
+		kernel.EnqueueBurstByTag(req.tagKey, 0u, true);
+		kernel.EnqueueBurstByTag(req.tagKey, 7u, false);
+
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		const auto* rec = kernel.GetRecord(t);
+		assert(rec != nullptr && rec->pendingBurstCount == 407u);
+	}
+
 	void TestConcurrentArchetypeSnapshotVsReload()
 	{
 		RuntimeKernel kernel(32);
@@ -317,6 +344,7 @@ int main()
 	TestSameFrameOrderingDrainingPauseAndAntiABA();
 	TestHardKillTagOverwriteAndTwoStepCleanup();
 	TestBurstByTagThroughQueue();
+	TestDefaultBurstUsesArchetypeCount();
 	TestConcurrentArchetypeSnapshotVsReload();
 	std::printf("RUNTIME_KERNEL_UNIT_TESTS=PASS\n");
 	return 0;

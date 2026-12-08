@@ -282,7 +282,9 @@ bool GPUParticles::PapyrusTriggerBurst(RE::TESObjectREFR* a_target, std::string_
 	const GPUParticlesKernel::TagKey key{
 		GPUParticlesControlPlane::RefToRawHandle(a_target),
 		GPUParticlesKernel::HashTag(a_tag) };
-	runtimeKernel.EnqueueBurstByTag(key, a_count > 0 ? static_cast<uint32_t>(a_count) : 32u);
+	if (a_count == 0)
+		return false;
+	runtimeKernel.EnqueueBurstByTag(key, a_count > 0 ? static_cast<uint32_t>(a_count) : 0u, a_count < 0);
 	return true;
 }
 

@@ -383,6 +383,7 @@ namespace GPUParticlesKernel
 		float ribbonLifetime = 0.0f;
 		bool needsAsyncAsset = false;
 		SubpoolDemand subpoolDemand{};
+		uint32_t defaultBurstCount = 0;
 	};
 
 	class ArchetypeRegistry
@@ -644,6 +645,7 @@ namespace GPUParticlesKernel
 		SpawnRequest spawn{};
 		DynamicOverrides overrides{};
 		uint32_t burstCount = 0;
+		uint32_t defaultBursts = 0;
 		bool drain = true;
 		ActiveEffectKey ownerKey{};
 		TagKey tagKey{};
@@ -676,20 +678,25 @@ namespace GPUParticlesKernel
 			queue_.clear();
 		}
 
-		/** @brief Adds a by-tag burst, folded into a queued one for the same tag so repeated calls cannot grow the queue. */
-		void EnqueueBurstByTag(const TagKey& a_tagKey, uint32_t a_count)
+		/** @brief Adds a by-tag burst, folded into a queued one for the same tag so repeated calls cannot grow the queue.
+		 * @param a_useDefault true: one burst of the instance's archetype [Burst] Count, a_count ignored. */
+		void EnqueueBurstByTag(const TagKey& a_tagKey, uint32_t a_count, bool a_useDefault)
 		{
 			std::lock_guard lock(mutex_);
 			for (auto& queued : queue_) {
 				if (queued.kind == CommandKind::TriggerBurstByTag && queued.tagKey == a_tagKey) {
-					queued.burstCount = SaturatingAdd(queued.burstCount, a_count);
+					if (a_useDefault)
+						queued.defaultBursts = SaturatingAdd(queued.defaultBursts, 1u);
+					else
+						queued.burstCount = SaturatingAdd(queued.burstCount, a_count);
 					return;
 				}
 			}
 			Command cmd{};
 			cmd.kind = CommandKind::TriggerBurstByTag;
 			cmd.tagKey = a_tagKey;
-			cmd.burstCount = a_count;
+			cmd.burstCount = a_useDefault ? 0u : a_count;
+			cmd.defaultBursts = a_useDefault ? 1u : 0u;
 			queue_.push_back(std::move(cmd));
 		}
 
@@ -726,6 +733,7 @@ namespace GPUParticlesKernel
 		float drainRemaining = 0.0f;
 		float lifeMax = 1.0f;
 		float ribbonLifetime = 0.0f;
+		uint32_t defaultBurstCount = 0;
 		float spawnAccumulator = 0.0f;
 		float lastWorldPos[3] = { 0.0f, 0.0f, 0.0f };
 		bool hasLastWorldPos = false;
@@ -823,9 +831,9 @@ namespace GPUParticlesKernel
 			queue_.Enqueue(std::move(cmd));
 		}
 
-		void EnqueueBurstByTag(const TagKey& a_tagKey, uint32_t a_count)
+		void EnqueueBurstByTag(const TagKey& a_tagKey, uint32_t a_count, bool a_useDefault = false)
 		{
-			queue_.EnqueueBurstByTag(a_tagKey, a_count);
+			queue_.EnqueueBurstByTag(a_tagKey, a_count, a_useDefault);
 		}
 
 		void OnMainMenuOpened()
@@ -892,7 +900,9 @@ namespace GPUParticlesKernel
 					if (const auto it = tagIndex_.find(cmd.tagKey); it != tagIndex_.end()) {
 						auto& rec = instances_[it->second];
 						if (rec.state != InstanceState::Free && rec.state != InstanceState::Reaped) {
+							const uint64_t defaults = uint64_t(cmd.defaultBursts) * rec.defaultBurstCount;
 							rec.pendingBurstCount = SaturatingAdd(rec.pendingBurstCount, cmd.burstCount);
+							rec.pendingBurstCount = SaturatingAdd(rec.pendingBurstCount, static_cast<uint32_t>(std::min<uint64_t>(defaults, UINT32_MAX)));
 						}
 					}
 					break;
@@ -1037,6 +1047,7 @@ namespace GPUParticlesKernel
 			rec.ttlRemaining = a_cmd.spawn.durationSeconds;
 			rec.lifeMax = archetype->lifeMax;
 			rec.ribbonLifetime = archetype->ribbonLifetime;
+			rec.defaultBurstCount = archetype->defaultBurstCount;
 
 			if (rec.hasTag)
 				tagIndex_[rec.tagKey] = slot;
