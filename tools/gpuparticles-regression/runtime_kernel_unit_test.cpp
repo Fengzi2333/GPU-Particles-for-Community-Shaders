@@ -231,6 +231,58 @@ namespace
 		assert(!kernel.PendingGpuPoolWipe());
 	}
 
+	void TestWorldPositionSurvivesOverridesWithoutPosition()
+	{
+		RuntimeKernel kernel(16);
+		kernel.ConfigurePool(0u, 2u, 0u, { .sceneLights = 4 });
+		kernel.Archetypes().Replace(MakeSampleRegistry());
+
+		SpawnRequest req{};
+		req.presetName = "spark_small";
+		req.hostKind = HostKind::WorldPosition;
+		req.worldPos[0] = 100.0f;
+		req.worldPos[1] = -200.0f;
+		req.worldPos[2] = 300.0f;
+		const InstanceToken t = kernel.SpawnInstanceSync(req);
+		assert(t != kInvalidToken);
+
+		DynamicOverrides tint{};
+		tint.colorTint[0] = 0.5f;
+		assert(kernel.EnqueueOverrides(t, tint));
+
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		const auto* rec = kernel.GetRecord(t);
+		assert(rec != nullptr);
+		assert(rec->overrides.colorTint[0] == 0.5f);
+		assert(rec->overrides.hasWorldPos);
+		assert(rec->overrides.worldPos[0] == 100.0f && rec->overrides.worldPos[1] == -200.0f && rec->overrides.worldPos[2] == 300.0f);
+
+		DynamicOverrides move{};
+		move.hasWorldPos = true;
+		move.worldPos[0] = 1.0f;
+		move.worldPos[1] = 2.0f;
+		move.worldPos[2] = 3.0f;
+		assert(kernel.EnqueueOverrides(t, move));
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		rec = kernel.GetRecord(t);
+		assert(rec != nullptr && rec->overrides.worldPos[0] == 1.0f && rec->overrides.worldPos[2] == 3.0f);
+
+		SpawnRequest hosted{};
+		hosted.presetName = "spark_small";
+		hosted.hostKind = HostKind::ObjectRefHandle;
+		hosted.targetHandle = 0x42u;
+		const InstanceToken h = kernel.SpawnInstanceSync(hosted);
+		assert(h != kInvalidToken);
+		assert(kernel.EnqueueOverrides(h, move));
+		assert(kernel.EnqueueOverrides(h, tint));
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		rec = kernel.GetRecord(h);
+		assert(rec != nullptr && rec->overrides.hasWorldPos && rec->overrides.worldPos[1] == 2.0f);
+		assert(rec->overrides.colorTint[0] == 0.5f);
+	}
+
 	void TestConcurrentArchetypeSnapshotVsReload()
 	{
 		RuntimeKernel kernel(32);
@@ -259,6 +311,7 @@ int main()
 	TestSubpoolAtomicRollback();
 	TestSameFrameOrderingDrainingPauseAndAntiABA();
 	TestHardKillTagOverwriteAndTwoStepCleanup();
+	TestWorldPositionSurvivesOverridesWithoutPosition();
 	TestConcurrentArchetypeSnapshotVsReload();
 	std::printf("RUNTIME_KERNEL_UNIT_TESTS=PASS\n");
 	return 0;

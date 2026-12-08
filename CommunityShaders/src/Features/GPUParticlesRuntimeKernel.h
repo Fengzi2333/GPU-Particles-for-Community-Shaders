@@ -831,7 +831,13 @@ namespace GPUParticlesKernel
 					break;
 				case CommandKind::SetDynamicOverrides:
 					if (auto* rec = FindActiveRecord(cmd.token)) {
+						const DynamicOverrides previous = rec->overrides;
 						rec->overrides = cmd.overrides;
+						// An override without a position leaves the current one (a world-position host's spawn point, a pin).
+						if (!cmd.overrides.hasWorldPos && previous.hasWorldPos) {
+							std::copy(std::begin(previous.worldPos), std::end(previous.worldPos), std::begin(rec->overrides.worldPos));
+							rec->overrides.hasWorldPos = true;
+						}
 					}
 					break;
 				case CommandKind::TriggerBurst:
