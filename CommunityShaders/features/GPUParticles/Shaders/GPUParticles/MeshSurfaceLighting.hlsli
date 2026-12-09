@@ -16,7 +16,7 @@
 cbuffer MeshLightingPublicationCB : register(b8) { uint4 MeshLightingPublication; };
 
 float3 MeshEvaluateSurface(SurfaceMetallicRoughness::Material material, float3 N, float3 V,
-    float3 absolute, float3 camera, float shadowStrength, uint renderFrame, float3 extraBounce = 0)
+    float3 absolute, float3 camera, float shadowStrength, uint renderFrame, uint3 receiverIdentity, float3 extraBounce = 0)
 {
     if (MeshLightingPublication.y!=renderFrame || (MeshLightingPublication.x&1)==0) return 0;
     float3 diffuseAmbient=Color::Ambient(max(0,SharedData::GetAmbient(N)));
@@ -60,7 +60,14 @@ float3 MeshEvaluateSurface(SurfaceMetallicRoughness::Material material, float3 N
             SurfaceMetallicRoughness::FromTraditionalLight(ShadowSampling::GetDirectionalLighting()),nativeShadow);
     }
     SurfaceMetallicRoughness::Lobes pointResult=(SurfaceMetallicRoughness::Lobes)0;
-    if ((MeshLightingPublication.x&16)!=0) pointResult=GPUParticles_GatherPointLighting(absolute,material,N,V);
+    if ((MeshLightingPublication.x&16)!=0) {
+        GPUParticles_LightReceiverIdentity receiver = (GPUParticles_LightReceiverIdentity)0;
+        receiver.emitterIndex = receiverIdentity.x;
+        receiver.particleSlot = receiverIdentity.y;
+        GPUParticles_DecodeReceiverWord(receiverIdentity.z, receiver.policy, receiver.receiveChannelMask);
+        receiver.flags = 3u | 4u;
+        pointResult = GPUParticles_GatherPointLighting(absolute, receiver, material, N, V);
+    }
     // Preserve CS's native accumulated-diffuse conversion at T=1. With LL off
     // this conversion is nonlinear, so applying T before it would turn T=.5
     // into .5^1.6 and alter the apparent non-solar contribution. Attribute only

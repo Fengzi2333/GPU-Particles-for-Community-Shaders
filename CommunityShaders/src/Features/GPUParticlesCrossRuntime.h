@@ -95,14 +95,8 @@ void GPUParticles::CreateCrossResources()
 		uav.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
 		uav.Buffer.NumElements = static_cast<UINT>(count);
 		states->CreateUAV(uav);
-		desc.Usage = D3D11_USAGE_DYNAMIC;
-		desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		desc.StructureByteStride = sizeof(GPUParticlesCross::EmitterData);
-		desc.ByteWidth = static_cast<UINT>(initialEmitterCap * desc.StructureByteStride);
-		auto metadata = eastl::make_unique<StructuredBuffer>(desc, initialEmitterCap,
-			"GPUParticles::CrossEmitters");
-		metadata->CreateSRV();
+		auto metadata = GPUParticlesBatch::CreateStructuredResourceBuffer<GPUParticlesCross::EmitterData, eastl::unique_ptr<Buffer>>(
+			initialEmitterCap, true, false, true, "GPUParticles::CrossEmitters");
 		crossEmitterCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<GPUParticlesCross::EmitterData>(),
 			"GPUParticles::CrossEmitterCB");
 		D3D11_RASTERIZER_DESC raster{};
@@ -237,25 +231,13 @@ bool GPUParticles::UploadCrossSnapshot(bool disableDisplayOnFailure)
 		const uint32_t needed = static_cast<uint32_t>(crossSnapshot.size());
 		if (needed == 0)
 			return true;
-		if (!crossEmitterBuffer || crossEmitterCapacity < needed) {
-			const uint32_t newCap = std::max(needed, std::max(64u, crossEmitterCapacity * 2u));
-			D3D11_BUFFER_DESC desc{};
-			desc.Usage = D3D11_USAGE_DYNAMIC;
-			desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-			desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-			desc.StructureByteStride = sizeof(GPUParticlesCross::EmitterData);
-			desc.ByteWidth = static_cast<UINT>(newCap * desc.StructureByteStride);
-			auto metadata = eastl::make_unique<StructuredBuffer>(desc, newCap, "GPUParticles::CrossEmitters");
-			metadata->CreateSRV();
-			crossEmitterBuffer = std::move(metadata);
-			crossEmitterCapacity = newCap;
-		}
-		std::vector<GPUParticlesCross::EmitterData> upload(crossEmitterCapacity);
-		for (auto& d : upload)
-			d.modeParams.x = UINT32_MAX;
-		std::copy(crossSnapshot.begin(), crossSnapshot.end(), upload.begin());
-		crossEmitterBuffer->Update(upload.data(), crossEmitterCapacity * sizeof(GPUParticlesCross::EmitterData));
+		if (!GPUParticlesBatch::EnsureDynamicStructuredBuffer<GPUParticlesCross::EmitterData>(
+				crossEmitterBuffer, crossEmitterCapacity, needed, "GPUParticles::CrossEmitters"))
+			return false;
+		GPUParticlesBatch::UploadDynamicStructuredBuffer<GPUParticlesCross::EmitterData>(
+			*crossEmitterBuffer,
+			std::span<const GPUParticlesCross::EmitterData>(crossSnapshot),
+			GPUParticlesBatch::DynamicTailPolicy::FillFFUnused);
 		return true;
 	} catch (const std::exception& e) {
 		// An optional Early shadow upload may fail without revoking the CPU
@@ -406,7 +388,7 @@ bool GPUParticles::BindCrossDraw(uint32_t entries, uint32_t planes, uint32_t& in
 	auto* context = globals::d3d::context;
 	ID3D11Buffer* cb = constants->buffer->CB();
 	context->VSSetConstantBuffers(2, 1, &cb);
-	ID3D11ShaderResourceView* views[]{ crossEmitterBuffer->SRV(),
+	ID3D11ShaderResourceView* views[]{ crossEmitterBuffer->srv.get(),
 		crossStateBuffer ? crossStateBuffer->srv.get() : nullptr };
 	context->VSSetShaderResources(4, 2, views);
 	context->RSSetState(crossRasterizer.get());

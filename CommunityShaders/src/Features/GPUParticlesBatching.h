@@ -52,6 +52,11 @@ namespace GPUParticlesBatch
 		bool draining = false;
 		bool isOpaque = false;
 		float litAmount = 0.0f;
+		uint32_t receiveParticleLights = 0u;
+		uint32_t receiveLightMask = 0xFFu;
+		uint32_t lightCacheMode = 0u;
+		bool emitsLight = false;
+		float dirWrap = 0.0f;
 	};
 
 	struct alignas(16) InstanceSimData

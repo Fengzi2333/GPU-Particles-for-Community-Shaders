@@ -31,14 +31,14 @@ struct Particle { Vector position; float life; Vector velocity; float maxLife; f
 struct Vertex { Vector position,normal; float uv[2]; Float4 tangent,color; };
 struct Frame { float deltaTime{},time{}; unsigned index{},flags{}; Float4 camera,debug; float view[16]{},projection[16]{},viewProjection[16]{},inverseView[16]{}; };
 struct Render { Float4 sizes[4],colors[4],position,soft; UInt4 slots; Float4 uv,light,base,emission,parameters; UInt4 textures; };
-struct MeshEmitter { UInt4 mode,states; Float4 scale,offset,orientation,initial,randomMin,randomMax,angularMin,angularMax,velocity; UInt4 publication; };
+struct MeshEmitter { UInt4 mode,states; Float4 scale,offset,orientation,initial,randomMin,randomMax,angularMin,angularMax,velocity; UInt4 publication,instanceIdentity; };
 struct MeshState { Float4 base,rotation; Vector angular; unsigned valid; };
 struct Surface { Float4 base,emission,parameters,normal; UInt4 textures0,textures1,channels; };
 struct Fixture { Float4 world,camera,view,tint,vertex; UInt4 flags; };
 struct Fog { Float4 parameters,nearColor,farColor; UInt4 publication; };
 using Image=std::vector<Float4>;
 static_assert(sizeof(Particle)==64 && sizeof(Vertex)==64 && sizeof(Frame)==304 && sizeof(Render)==272);
-static_assert(sizeof(MeshEmitter)==192 && sizeof(MeshState)==48 && sizeof(Surface)==112 && sizeof(Fixture)==96 && sizeof(Fog)==64);
+static_assert(sizeof(MeshEmitter)==208 && sizeof(MeshState)==48 && sizeof(Surface)==112 && sizeof(Fixture)==96 && sizeof(Fog)==64);
 static_assert(offsetof(Render,base)==208 && offsetof(Surface,channels)==96 && offsetof(Fog,publication)==48);
 
 unsigned assertions=0,failures=0,alphaFailures=0,nearestFailures=0,depthFailures=0,legacyFailures=0,draws=0,images=0;

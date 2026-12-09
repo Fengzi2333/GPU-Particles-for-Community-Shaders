@@ -1,6 +1,6 @@
 # F3：粒子照亮环境（Particle Scene Lighting）设计与接入方案
 
-> **状态**：**2026-11-27，Phase 1（`1-26-0`）与 Phase 2（`1-26-1`）在当前已测环境的实机视觉验收完成**（详见[实机验收记录](../issues/particle-scene-lighting.md)）。  
+> **状态**：**2026-11-27，Phase 1（`1-26-0`）与 Phase 2（`1-26-1`）注入在当前已测环境的实机视觉验收完成**；**2026-12-09，全 6 形态粒子光接收收编（`1-51-0`）与 F3 3D 光照代理 Phase 1（`1-52-0`，含 16B `OutLightOwners` 通道掩码、数据面冻结解耦与双桶视锥 3D 代理）在当前已测环境的实机验收完成并落档**（详见[实机验收记录](../issues/particle-scene-lighting.md#5-全-6-形态粒子光接收收编1-51-0与-f3-3d-光照代理-phase-11-52-02026-12-09-实机验收落档)）；Phase 2（`SceneProxy3D` 时域平滑与 `LocalLightAtlas3D`）规划见 [F3 扩展四层代理架构](./particle-light-proxy-architecture.md)。  
 > **前置契约**：[公共粒子帧生命周期](./particle-frame-lifecycle.md)、[粒子光照设计（§4.3.11 / §4.4.2 / §11）](./particle-lighting.md)、[L3b 集群点光](./l3b-point-lighting.md)。
 
 ---

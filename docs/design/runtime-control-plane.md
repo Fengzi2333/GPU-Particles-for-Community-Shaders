@@ -244,3 +244,50 @@ Bool Function TriggerBurst(ObjectReference akTarget, String asTag, Int aiCount =
 - **Phase C 增量包（含 shader / Papyrus / 示例配置）**：`CommunityShaders\build\ALL\GPUParticles-1-36-0-ControlPlane-PhaseC-Delta.zip`（SHA-256 `61EC8DE0DDCFB2D9BEB8AD3DEC387223EFF1E484760211AAC298811F7617891E`）。
 - **最终验收 DLL 增量包（覆盖于 Phase C 之上）**：`CommunityShaders\build\ALL\GPUParticles-1-36-0-BinderAllowLargeQuota-Delta.zip`（`SKSE\Plugins\CommunityShaders.dll`，`5,884,738 B`，SHA-256 `E0A0B43791B010B4CEC417E6345E2E3FF6723EDC6C08E3E27F1E485754F01770`）。
 - **保留未扩验边界**：VR、第三方 C++ SKSE 插件跨 DLL 实机消费、完整 `AnimEvent` / `MagicEffect` / `QuestState` / `SubmeshFilter` 实机矩阵、多 Cell 大规模压测与 GPU 性能矩阵均未扩验。
+
+---
+
+## 10. 稀缺子池统一准入、自愈与正交溢出控制（`1-50-0`）
+
+针对 `1-49-0` 将动态 `SurfaceContact`（`CpuNativePick`）接入控制面后暴露的「双脑调度、模板配额（4096）与稀缺 Tier-1 接触槽（默认 256）混绑、抢占与降级语义耦合、拒生后每帧重入空转、设置读取拆权竞争、以及 `DepthSort` 关闭时 `DrawDynamicUnsortedFallback` 漏画动态 `CpuNativePick` Billboard」问题，`1-50-0` 对控制面稀缺资源仲裁做了结构性收口（**已完成代码、离线门禁与增量打包，待实机验证**）。
+
+### 10.1 三层单一职责重构
+
+| 层级 | 模块 | 收口后的职责边界 |
+| --- | --- | --- |
+| **空间发现与门控层** | `BindingScheduler`（[GPUParticlesBinderCore.h](../../CommunityShaders/src/Features/GPUParticlesBinderCore.h)、[GPUParticlesBinderRuntime.h](../../CommunityShaders/src/Features/GPUParticlesBinderRuntime.h)） | 负责世界引用发现、激退距离迟滞与 `"maxQuota"` 透传；根据 `RuntimeKernel::ContactCapacity()` / `ContactStateEpoch()` 与 `ConsumeContactRejection()` 实施规则级与代次级重试门控（`lastAttemptRejected`、`lastRejectedContactEpoch`、`lastRejectedDistSq`），并在 `UpsertDormant()` 保留拒生状态，阻止不可行绑定每帧空转。 |
+| **统一准入与抢占仲裁器** | `RuntimeKernel`（[GPUParticlesRuntimeKernel.h](../../CommunityShaders/src/Features/GPUParticlesRuntimeKernel.h)） | 成为主池、侧车与 `Tier1Contact` 稀缺子池的唯一仲裁者。`ConsumeAndAdvance(..., a_focusPos)` 接收真实焦点坐标，由 `PreemptionUtility`（优先级 → 距离平方 + `150.0f` 迟滞 → 最旧令牌）在 `HandleInitInstance()` 统一仲裁抢占；维护 `ContactStateEpoch()`、`lastContactRejectedTokens_` 与 `ContactAdmissionTelemetry`。 |
+| **物理执行与自愈后端** | `NativeContactRuntime`（[GPUParticlesContactRuntime.h](../../CommunityShaders/src/Features/GPUParticlesContactRuntime.h)） | 按 `TotalContactSlots()` 自动运行；`PrepareNativeContactFrame()` 检测 `capacityMismatch`（`state.particles.size() != totalContactSlots || state.rows->desc.ByteWidth != uint64_t(totalContactSlots) * sizeof(Row)`）与 `variantMismatch`，不匹配时清 `state.attempted` 并原地自愈重建缓冲与 shader。 |
+
+### 10.2 四态正交溢出策略与控制面约束
+
+1. **四态 `CollisionOverflowPolicy`（[GPUParticlesRuntimeKernel.h](../../CommunityShaders/src/Features/GPUParticlesRuntimeKernel.h)）**：
+   - `RejectSpawn = 0`（JSON `"reject"`）：Tier-1 满即拒生，不抢占不降级。
+   - `DowngradeToGpu = 1`（JSON `"downgrade"`）：直接降级至 `GpuBatched`（渲染保留、不反弹）。
+   - `PreemptThenReject = 2`（JSON `"preempt"` / `"preemptthenreject"`，**默认**）：先按 `PreemptionUtility` 抢占更低效用槽位，失败则拒生（不再静默降级）。
+   - `PreemptThenDowngrade = 3`（JSON `"preemptthendowngrade"`）：先尝试抢占，失败再降级至 `GpuBatched`。
+   - `InstanceRecord::desiredSimBackend` 显式记录期望后端（区别于实际退化后 `simBackend`）。
+2. **`"maxQuota"` 配额解耦与加载期/重建期自检**：
+   - 规则 JSON 新增 `"maxQuota"`（经 `BindingRule::maxQuota` → `DormantBinding::maxQuota` → `SpawnRequest::maxQuotaOverride`），统一收窄 `mainSlab`、`sidecarSlab` 与 `contactNeed`，避免轻量化绑定默认占满 `4096` 槽。
+   - `ValidateContactBindingFeasibility()`（定义于 [GPUParticlesBinderRuntime.h](../../CommunityShaders/src/Features/GPUParticlesBinderRuntime.h)，在 `LoadBindings()`、`LoadEmitters()` 与 `CreateParticleBuffer()` 调用）对比有效 `Tier1Contact` 总容量与启用碰撞的绑定所需槽位，不满足时主动输出 `[W]` 告警。
+3. **焦点采样与初始世界坐标补齐**：
+   - [GPUParticles.cpp](../../CommunityShaders/src/Features/GPUParticles.cpp) 的 `EnsureUpdatedForFrame()` 向 `ConsumeAndAdvance()` 传入焦点位置；[GPUParticlesControlPlane.h](../../CommunityShaders/src/Features/GPUParticlesControlPlane.h) 的 `ApiSpawnInstance()`（`RawHandleToRef`）及 `GPUParticlesBinderRuntime.h` 的 `TryRegisterModelFormRef` / `OnBinderAnimEvent` / `MagicEffect` / `Environment` / `QuestState` 全部填充 `hasInitialWorldPos` 与初始世界坐标。
+4. **设置权分离、UI 遥测与兜底绘制**：
+   - `LoadSettings()` / `RestoreDefaultSettings()` 仅将 `DynamicCollisionOverflowPolicy` 限幅到 `[0, 3]` 并调用 `runtimeKernel.SetCollisionOverflowPolicy()`，由 `CreateParticleBuffer()` 独占 `ConfigureContactPool()` 调用。
+   - `DrawSettings()` 新增 `Runtime Control Plane` 区域，暴露 `Tier-1 Bounce Slots` 滑块、`Collision Overflow Policy` 下拉框与实时 `Tier1Contact` 遥测；运行期对降级/拒生输出限频 `[W]` 日志。
+   - 修复 `DrawDynamicUnsortedFallback()`（[GPUParticlesControlPlane.h](../../CommunityShaders/src/Features/GPUParticlesControlPlane.h)），通过 `dynamicFallbackDrawSlabsBuffer` 一并绘制 `DepthSort` 关闭或排序不可用时的动态 `CpuNativePick` Billboard。
+
+### 10.3 `1-50-0` 离线门禁与交付身份
+
+- **版本号**：[GPUParticles.ini](../../CommunityShaders/features/GPUParticles/Shaders/Features/GPUParticles.ini) 更新为 `1-50-0`。
+- **离线门禁（最终修改后全部实测通过）**：
+  - `tools/gpuparticles-regression/run_runtime_kernel_tests.ps1`（含新增 `TestSpatialPreemptionHysteresis`、`TestOrthogonalOverflowMaxQuotaAndRetryGate`）：`RUNTIME_KERNEL_UNIT_TESTS=PASS`
+  - `tools/gpuparticles-regression/run_phase_b_api_tests.ps1`：`PHASE_B_API_TESTS=PASS`
+  - `tools/gpuparticles-regression/run_phase_c_binder_tests.ps1`：`PHASE_C_BINDER_TESTS=PASS`
+  - 7 项 Unified WARP 探针（含 `run_unified_dynamic_contact_warp_probe.ps1` 等）：全部 `PASS`
+  - `tools/cs-build-task.bat`：`TASK_BUILD_EXIT=0`
+  - `tools/cs-prepare-shaders.bat`：`PREPARE_SHADERS_EXIT=0`
+  - `tools/cs-check-shaders.bat`：`SHADER_CHECK_MATRIX=2160 SELECTED=2160 PARTIAL=0 planned=2160 CACHE_HIT=2160 FAILED=0`
+- **增量包（基于 `GPUParticles-1-49-0-U4-DynamicContact-Delta.zip` 覆盖安装）**：
+  - `CommunityShaders\build\ALL\GPUParticles-1-50-0-U4-DynamicContact-ControlPlane-Delta.zip`（`SKSE\Plugins\CommunityShaders.dll` `23,514,112 B` + `Shaders\Features\GPUParticles.ini` `24 B`；总长 `5,964,434 B`；SHA-256 `C4AA2D44F69D9C321D022961624CF00930A4FC6FB16233845FB38CB9413DB3CF`）。
+- **状态**：待用户进游戏实机验证（检查 `Runtime Control Plane` 遥测、`"maxQuota"` / `Tier-1 Bounce Slots` 准入与 `[GPUParticles Contact]` `published_slots > 8192`，以及关闭 `DepthSort` 时动态 `CpuNativePick` Billboard 渲染）。

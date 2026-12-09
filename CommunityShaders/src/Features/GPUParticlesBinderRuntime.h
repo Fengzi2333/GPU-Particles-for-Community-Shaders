@@ -66,13 +66,17 @@ namespace GPUParticlesBinderRuntime
 			binding.nodeName = rule.nodeName;
 			binding.hostKind = rule.nodeName.empty() ? GPUParticlesKernel::HostKind::ObjectRefHandle : GPUParticlesKernel::HostKind::ObjectRefNode;
 			binding.targetHandle = rawHandle;
+			binding.targetFormId = a_ref->GetFormID();
 			binding.worldPos[0] = pos.x;
 			binding.worldPos[1] = pos.y;
 			binding.worldPos[2] = pos.z;
 			binding.activateDistance = rule.activateDistance;
 			binding.deactivateDistance = rule.deactivateDistance;
 			binding.allowLargeQuota = rule.allowLargeQuota;
+			binding.maxQuota = rule.maxQuota;
 			binding.drainOnDeactivate = rule.drainOnDeactivate;
+			binding.hasCollisionOverflowOverride = rule.hasCollisionOverflowOverride;
+			binding.collisionOverflowOverride = rule.collisionOverflowOverride;
 			a_scheduler.UpsertDormant(std::move(binding));
 		}
 	}
@@ -94,10 +98,8 @@ namespace GPUParticlesBinderRuntime
 
 		RE::BSEventNotifyControl ProcessEvent(const RE::TESObjectLoadedEvent* a_event, RE::BSTEventSource<RE::TESObjectLoadedEvent>*) override
 		{
-			if (!a_event)
-				return RE::BSEventNotifyControl::kContinue;
-			if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_event->formID)) {
-				globals::features::gpuParticles.OnBinderObjectLoaded(ref, a_event->loaded);
+			if (a_event && a_event->formID != 0u) {
+				globals::features::gpuParticles.EnqueueBinderObjectLoaded(a_event->formID, a_event->loaded);
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
@@ -135,6 +137,10 @@ void GPUParticles::GameLoaded()
 
 void GPUParticles::OnBinderClear()
 {
+	{
+		std::lock_guard eventLock(binderPendingEventsMutex);
+		binderPendingObjectEvents.clear();
+	}
 	std::lock_guard lock(binderMutex);
 	binderScheduler.ClearAll();
 	binderTrackedEffects.clear();
@@ -144,20 +150,12 @@ void GPUParticles::OnBinderClear()
 	binderRehydrateRequested.store(true, std::memory_order_release);
 }
 
-void GPUParticles::OnBinderObjectLoaded(RE::TESObjectREFR* a_ref, bool a_loaded)
+void GPUParticles::EnqueueBinderObjectLoaded(RE::FormID a_formID, bool a_loaded)
 {
-	if (!a_ref || !IsControlPlaneReady())
+	if (a_formID == 0u)
 		return;
-	std::lock_guard lock(binderMutex);
-	if (binderRules.empty())
-		return;
-	if (a_loaded) {
-		GPUParticlesBinderRuntime::TryRegisterModelFormRef(a_ref, binderRules, binderScheduler);
-	} else {
-		const uint32_t rawHandle = GPUParticlesControlPlane::RefToRawHandle(a_ref);
-		if (rawHandle != 0u)
-			binderScheduler.RemoveByTargetHandle(rawHandle, runtimeKernel);
-	}
+	std::lock_guard lock(binderPendingEventsMutex);
+	binderPendingObjectEvents.push_back({ a_formID, a_loaded });
 }
 
 void GPUParticles::OnBinderAnimEvent(uint32_t a_rawHandle, std::string_view a_eventTag, bool a_isPlayer)
@@ -178,12 +176,23 @@ void GPUParticles::OnBinderAnimEvent(uint32_t a_rawHandle, std::string_view a_ev
 		req.presetName = rule.preset;
 		req.hostKind = rule.nodeName.empty() ? GPUParticlesKernel::HostKind::ObjectRefHandle : GPUParticlesKernel::HostKind::ObjectRefNode;
 		req.targetHandle = a_rawHandle;
+		if (auto ref = GPUParticlesControlPlane::RawHandleToRef(a_rawHandle)) {
+			const auto p = ref->GetPosition();
+			req.worldPos[0] = p.x;
+			req.worldPos[1] = p.y;
+			req.worldPos[2] = p.z;
+			req.hasInitialWorldPos = true;
+		}
 		if (!rule.nodeName.empty()) {
 			req.nodeName = rule.nodeName;
 			req.nodeNameHash = GPUParticlesKernel::HashTag(rule.nodeName);
 		}
 		req.durationSeconds = (rule.durationSeconds > 0.0f) ? rule.durationSeconds : 0.35f;
 		req.allowLargeQuota = rule.allowLargeQuota;
+		req.maxQuotaOverride = rule.maxQuota;
+		req.priority = static_cast<uint8_t>(rule.priority);
+		req.hasCollisionOverflowOverride = rule.hasCollisionOverflowOverride;
+		req.collisionOverflowOverride = rule.collisionOverflowOverride;
 		const auto token = runtimeKernel.SpawnInstanceSync(req);
 		if (token != GPUParticlesKernel::kInvalidToken && rule.burstCount > 0u) {
 			runtimeKernel.EnqueueBurst(token, rule.burstCount);
@@ -236,6 +245,10 @@ void GPUParticles::LoadBindings()
 	}
 
 	{
+		std::lock_guard eventLock(binderPendingEventsMutex);
+		binderPendingObjectEvents.clear();
+	}
+	{
 		std::lock_guard lock(binderMutex);
 		binderScheduler.StopAllAndClear(runtimeKernel, false);
 		for (const auto& effKey : binderTrackedEffects) {
@@ -257,6 +270,7 @@ void GPUParticles::LoadBindings()
 		binderRehydrateRequested.store(true, std::memory_order_release);
 	}
 	logger::info("[GPU Particles][Binder] Loaded {} binding rule(s) from {} file(s)", binderRules.size(), jsonPaths.size());
+	ValidateContactBindingFeasibility();
 }
 
 void GPUParticles::UpdateBinderForFrame(float a_simDt, bool a_paused)
@@ -274,9 +288,32 @@ void GPUParticles::UpdateBinderForFrame(float a_simDt, bool a_paused)
 		}
 	}
 
+	std::vector<PendingObjectLoadedEvent> pendingEvents;
+	{
+		std::lock_guard eventLock(binderPendingEventsMutex);
+		pendingEvents.swap(binderPendingObjectEvents);
+	}
+
 	std::lock_guard lock(binderMutex);
 	if (binderRules.empty())
 		return;
+
+	for (const auto& ev : pendingEvents) {
+		if (ev.loaded) {
+			if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(ev.formID)) {
+				if (!ref->IsDeleted() && ref->Is3DLoaded()) {
+					GPUParticlesBinderRuntime::TryRegisterModelFormRef(ref, binderRules, binderScheduler);
+				}
+			}
+		} else {
+			binderScheduler.RemoveByTargetFormId(ev.formID, runtimeKernel);
+			if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(ev.formID)) {
+				const uint32_t rawHandle = GPUParticlesControlPlane::RefToRawHandle(ref);
+				if (rawHandle != 0u)
+					binderScheduler.RemoveByTargetHandle(rawHandle, runtimeKernel);
+			}
+		}
+	}
 
 	const bool rehydrate = binderRehydrateRequested.exchange(false, std::memory_order_acq_rel);
 	if (rehydrate) {
@@ -297,6 +334,7 @@ void GPUParticles::UpdateBinderForFrame(float a_simDt, bool a_paused)
 
 	if (rehydrate || binderPollAccumulator <= 0.0f) {
 		binderPollAccumulator = 0.5f;
+		const auto playerPosNow = player->GetPosition();
 
 		// 1. MagicEffect re-hydration & ActiveEffectKey triple tracking.
 		const uint32_t playerRaw = GPUParticlesControlPlane::RefToRawHandle(player);
@@ -328,8 +366,16 @@ void GPUParticles::UpdateBinderForFrame(float a_simDt, bool a_paused)
 								req.nodeNameHash = GPUParticlesKernel::HashTag(rule.nodeName);
 							}
 							req.effectKey = key;
+							req.worldPos[0] = playerPosNow.x;
+							req.worldPos[1] = playerPosNow.y;
+							req.worldPos[2] = playerPosNow.z;
+							req.hasInitialWorldPos = true;
 							req.durationSeconds = -1.0f;
 							req.allowLargeQuota = rule.allowLargeQuota;
+							req.maxQuotaOverride = rule.maxQuota;
+							req.priority = static_cast<uint8_t>(rule.priority);
+							req.hasCollisionOverflowOverride = rule.hasCollisionOverflowOverride;
+							req.collisionOverflowOverride = rule.collisionOverflowOverride;
 							runtimeKernel.SpawnInstanceSync(req);
 						}
 						break;
@@ -370,8 +416,16 @@ void GPUParticles::UpdateBinderForFrame(float a_simDt, bool a_paused)
 				}
 				req.hasTag = true;
 				req.tagKey = GPUParticlesKernel::TagKey{ playerRaw, GPUParticlesKernel::HashTag(tag) };
+				req.worldPos[0] = playerPosNow.x;
+				req.worldPos[1] = playerPosNow.y;
+				req.worldPos[2] = playerPosNow.z;
+				req.hasInitialWorldPos = true;
 				req.durationSeconds = -1.0f;
 				req.allowLargeQuota = rule.allowLargeQuota;
+				req.maxQuotaOverride = rule.maxQuota;
+				req.priority = static_cast<uint8_t>(rule.priority);
+				req.hasCollisionOverflowOverride = rule.hasCollisionOverflowOverride;
+				req.collisionOverflowOverride = rule.collisionOverflowOverride;
 				if (runtimeKernel.SpawnInstanceSync(req) != GPUParticlesKernel::kInvalidToken)
 					binderActiveEnvTags.insert(tag);
 			} else if (!matched && binderActiveEnvTags.contains(tag)) {
@@ -410,13 +464,22 @@ void GPUParticles::UpdateBinderForFrame(float a_simDt, bool a_paused)
 				req.tagKey = GPUParticlesKernel::TagKey{ playerRaw, GPUParticlesKernel::HashTag(tag) };
 				req.durationSeconds = -1.0f;
 				req.allowLargeQuota = rule.allowLargeQuota;
+				req.maxQuotaOverride = rule.maxQuota;
+				req.priority = static_cast<uint8_t>(rule.priority);
+				req.hasCollisionOverflowOverride = rule.hasCollisionOverflowOverride;
+				req.collisionOverflowOverride = rule.collisionOverflowOverride;
 				if (rule.hasWorldPos) {
 					req.hostKind = GPUParticlesKernel::HostKind::WorldPosition;
 					req.worldPos[0] = rule.worldPos[0];
 					req.worldPos[1] = rule.worldPos[1];
 					req.worldPos[2] = rule.worldPos[2];
+					req.hasInitialWorldPos = true;
 				} else {
 					req.hostKind = rule.nodeName.empty() ? GPUParticlesKernel::HostKind::ObjectRefHandle : GPUParticlesKernel::HostKind::ObjectRefNode;
+					req.worldPos[0] = playerPosNow.x;
+					req.worldPos[1] = playerPosNow.y;
+					req.worldPos[2] = playerPosNow.z;
+					req.hasInitialWorldPos = true;
 					if (!rule.nodeName.empty()) {
 						req.nodeName = rule.nodeName;
 						req.nodeNameHash = GPUParticlesKernel::HashTag(rule.nodeName);
@@ -434,4 +497,42 @@ void GPUParticles::UpdateBinderForFrame(float a_simDt, bool a_paused)
 	const auto pPos = player->GetPosition();
 	const float playerPosArr[3] = { pPos.x, pPos.y, pPos.z };
 	binderScheduler.TickSpatialAndAdmission(playerPosArr, kMaxDynamicInstances - 16u, runtimeKernel);
+}
+
+void GPUParticles::ValidateContactBindingFeasibility() const
+{
+	const auto registry = runtimeKernel.Archetypes().Snapshot();
+	if (!registry)
+		return;
+	const uint32_t tier1Limit = GPUParticlesContact::NativeContactSupported()
+		? std::clamp(settings.DynamicSurfaceBounceSlots, 0u, 1024u)
+		: 0u;
+	const auto defaultPolicy = static_cast<GPUParticlesKernel::CollisionOverflowPolicy>(
+		std::clamp(settings.DynamicCollisionOverflowPolicy, 0, 3));
+	std::vector<GPUParticlesBinder::BindingRule> rulesCopy;
+	{
+		std::lock_guard lock(binderMutex);
+		rulesCopy = binderRules;
+	}
+	for (const auto& rule : rulesCopy) {
+		const auto* arch = registry->Find(rule.preset);
+		if (!arch || arch->desc.defaultSimBackend != GPUParticlesKernel::SimBackend::CpuNativePick)
+			continue;
+		const uint32_t effReq = (rule.maxQuota > 0u)
+			? std::min(arch->requestedQuota, rule.maxQuota)
+			: arch->requestedQuota;
+		const uint32_t quant = GPUParticlesKernel::TwoLevelSlabAllocator::QuantizeQuota(effReq, rule.allowLargeQuota);
+		const uint32_t contactNeed = std::min(std::max(1u, effReq), quant);
+		if (contactNeed > tier1Limit) {
+			const auto policy = rule.hasCollisionOverflowOverride ? rule.collisionOverflowOverride : defaultPolicy;
+			const char* actionStr =
+				(policy == GPUParticlesKernel::CollisionOverflowPolicy::DowngradeToGpu ||
+				 policy == GPUParticlesKernel::CollisionOverflowPolicy::PreemptThenDowngrade)
+				? "will downgrade to GpuBatched (no bounce)"
+				: "will be REJECTED (not rendered)";
+			logger::warn(
+				"[GPU Particles][Binder] Rule '{}' -> preset '{}' requires {} Tier-1 bounce slot(s), exceeding limit {}; {} (set \"maxQuota\" <= {} in Bindings/*.json or raise DynamicSurfaceBounceSlots)",
+				rule.id, rule.preset, contactNeed, tier1Limit, actionStr, tier1Limit);
+		}
+	}
 }

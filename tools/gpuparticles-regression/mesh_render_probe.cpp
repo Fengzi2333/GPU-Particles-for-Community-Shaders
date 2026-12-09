@@ -57,13 +57,13 @@ int main(int argc,char**argv)try{
  auto vb=g.srv(vertices,3,64);g.vs(11,vb.Get());U face{0,1,2,0};auto faces=g.srv(&face,1,16);g.vs(12,faces.Get());
  Config config;config.valid=true;config.axisScale={2,3,4};config.flipV=false;
  EmitterGpu mesh=BuildEmitterGpu(config,{0,0,0,1},0,1,0,0,0x12345678abcdef01ull,7,41);
- std::array<EmitterGpu,2>configs{mesh,{}};auto cfg=g.srv(configs.data(),2,192);g.vs(13,cfg.Get());
+ std::array<EmitterGpu,2>configs{mesh,{}};auto cfg=g.srv(configs.data(),2,208);g.vs(13,cfg.Get());
  State state{{0,0,0,1},{0,0,.7071067811865475f,.7071067811865475f},{0,0,0},1};auto states=g.srv(&state,1,48);g.vs(14,states.Get());
  std::array<U,2>draws{U{0,1,0,1},U{}};auto drawsView=g.srv(draws.data(),2,16);g.vs(15,drawsView.Get());
  std::array<unsigned,2>ref{0,0};auto refs=g.srv(ref.data(),1,8);g.vs(10,refs.Get());
  std::ofstream evidence(dir+"/vs-numbers.csv");evidence<<"case,vertex,x,y,z,nx,ny,nz,uvx,uvy,handedness\n";
  for(int mirror=0;mirror<2;mirror++)for(int reverse=0;reverse<2;reverse++)for(int flip=0;flip<2;flip++){
-  configs[0].axisScale={mirror?-2.f:2.f,3,4,float(flip)};cfg=g.srv(configs.data(),2,192);g.vs(13,cfg.Get());
+  configs[0].axisScale={mirror?-2.f:2.f,3,4,float(flip)};cfg=g.srv(configs.data(),2,208);g.vs(13,cfg.Get());
   for(auto&v:vertices)for(auto&n:v.n)n=reverse?-1.f:1.f;vb=g.srv(vertices,3,64);g.vs(11,vb.Get());
   auto actual=g.draw(shader,3,1);
   double sx=mirror?-2:2,ny=1/sx,nx=-1./3,nz=.25;double norm=std::sqrt(nx*nx+ny*ny+nz*nz);double sign=reverse?-1:1;

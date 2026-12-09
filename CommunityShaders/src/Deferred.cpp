@@ -200,7 +200,7 @@ uint64_t Deferred::SurfaceCompositionAllocatedBytes() const noexcept
 		(surfaceDecalBridge ? surfaceDecalBridge->OwnedBytes() : 0);
 }
 
-bool Deferred::PrepareSurfaceComposition(uint64_t maximumOwnedBytes, std::string& error) noexcept
+bool Deferred::PrepareSurfaceComposition(uint64_t maximumOwnedBytes, const D3D11_VIEWPORT& surfaceViewport, std::string& error) noexcept
 {
 	// Every failed pre-geometry preparation revokes the old borrowed-target lease,
 	// including failures before bridge.Prepare (budget, shader, viewport, renderer).
@@ -286,10 +286,13 @@ bool Deferred::PrepareSurfaceComposition(uint64_t maximumOwnedBytes, std::string
 		if (!surfaceCompositionResources.Prepare(target, globals::d3d::device, globals::d3d::context,
 			true, maximumOwnedBytes - shaderBytes - bridgeResident, error)) return false;
 		const auto nativeAO = surfaceCompositionResources.NativeAO(target, globals::d3d::device, globals::d3d::context);
-		UINT viewportCount = 1;
-		D3D11_VIEWPORT viewport{};
-		globals::d3d::context->RSGetViewports(&viewportCount, &viewport);
-		if (viewportCount != 1 || !surfaceTargetGeneration || surfaceTargetGeneration == UINT64_MAX) { error = "Deferred decal bridge has no available current target/viewport generation"; return false; }
+		D3D11_VIEWPORT viewport = surfaceViewport;
+		if (!std::isfinite(viewport.TopLeftX) || !std::isfinite(viewport.TopLeftY) ||
+			!std::isfinite(viewport.Width) || !std::isfinite(viewport.Height) ||
+			!std::isfinite(viewport.MinDepth) || !std::isfinite(viewport.MaxDepth) ||
+			viewport.Width <= 0 || viewport.Height <= 0 ||
+			viewport.MinDepth != 0.0f || viewport.MaxDepth != 1.0f ||
+			!surfaceTargetGeneration || surfaceTargetGeneration == UINT64_MAX) { error = "Deferred decal bridge has no available current target/viewport generation"; return false; }
 		if (!surfaceViewportGeneration || std::memcmp(&surfacePreparedViewport, &viewport, sizeof(viewport)) != 0) {
 			if (surfaceViewportGeneration == UINT64_MAX) { error = "Deferred surface viewport generation exhausted"; return false; }
 			++surfaceViewportGeneration; surfacePreparedViewport = viewport;
@@ -968,10 +971,12 @@ void Deferred::Hooks::Main_RenderShadowMaps::thunk()
 
 void Deferred::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 {
+	const auto& terrain = globals::features::terrainBlending;
+	if (globals::shaderCache->IsEnabled() && !(terrain.loaded && terrain.settings.Enabled))
+		globals::features::gpuParticles.OnSceneDepthPrepassBegin();
 	func(a1, a2);
 	// Terrain Blending owns its earlier callback, before its min(main, terrain)
 	// publication. The call-site wrappers may chain in either installation order.
-	const auto& terrain = globals::features::terrainBlending;
 	if (globals::shaderCache->IsEnabled() && !(terrain.loaded && terrain.settings.Enabled))
 		globals::features::gpuParticles.OnSceneDepthPrepassEnded();
 }

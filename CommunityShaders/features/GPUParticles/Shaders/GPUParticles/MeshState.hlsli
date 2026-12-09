@@ -25,6 +25,7 @@ struct MeshEmitterGpu
     float4 angularVelocityMax;
     float4 velocity;
     uint4 publication;
+    uint4 instanceIdentity; // x = instanceGeneration (low 10 bits mixed into birthToken), yzw = 0
 };
 
 bool MeshUnitQuaternion(float4 value, out float4 result)
@@ -85,6 +86,11 @@ bool MeshPublicationValid(MeshEmitterGpu config, uint4 expectedPublication)
     return config.mode.w == 1 && any(expectedPublication.xy != 0) && all(config.publication == expectedPublication);
 }
 
+uint MeshBirthToken(MeshEmitterGpu config, uint simulationFrame)
+{
+    return ((config.instanceIdentity.x & 0x3FFu) << 22u) | ((simulationFrame & 0x1FFFFFu) << 1u) | 1u;
+}
+
 // Uses a derived local RNG state; it never advances the emission RNG stream.
 MeshState MeshBirthState(MeshEmitterGpu config, float3 velocity, uint seed, float preSimulationTime, uint4 expectedPublication)
 {
@@ -102,23 +108,26 @@ MeshState MeshBirthState(MeshEmitterGpu config, float3 velocity, uint seed, floa
     state.angularVelocity.y = lerp(config.angularVelocityMin.y, config.angularVelocityMax.y, GPUParticles_Rand(rotationSeed));
     state.angularVelocity.z = lerp(config.angularVelocityMin.z, config.angularVelocityMax.z, GPUParticles_Rand(rotationSeed));
     state.rotation = MeshEulerQuaternion(config.initialAngles.xyz + randomAngles);
-    state.valid = MeshUnitQuaternion(state.baseOrientation, state.baseOrientation) &&
+    uint valid = MeshUnitQuaternion(state.baseOrientation, state.baseOrientation) &&
         MeshUnitQuaternion(state.rotation, state.rotation) && MeshAdvanceRotation(state, preSimulationTime, config.mode.z);
-    if (state.valid == 0) state = (MeshState)0;
+    state.valid = valid != 0u ? MeshBirthToken(config, expectedPublication.z) : 0u;
+    if (state.valid == 0u) state = (MeshState)0;
     return state;
 }
 
 // Called only by the unique, advancing simulation update. Frozen draws never call it.
 void MeshSimulateState(inout MeshState state, MeshEmitterGpu config, float3 velocity, float deltaTime, bool alive, uint4 expectedPublication)
 {
-    if (!alive || state.valid != 1 || !MeshPublicationValid(config, expectedPublication) || !isfinite(deltaTime) || deltaTime < 0) { state = (MeshState)0; return; }
+    uint token = state.valid;
+    if (!alive || (token & 1u) == 0u || !MeshPublicationValid(config, expectedPublication) || !isfinite(deltaTime) || deltaTime < 0) { state = (MeshState)0; return; }
     if (config.mode.y == 0 && deltaTime > 0) {
         state.baseOrientation = config.mode.x == 2 ?
             GPUParticles_CrossVelocityOrientation(velocity, state.baseOrientation, config.orientationOffset, config.velocity.x, true) : config.frameOrientation;
     }
-    state.valid = MeshUnitQuaternion(state.baseOrientation, state.baseOrientation) &&
+    uint valid = MeshUnitQuaternion(state.baseOrientation, state.baseOrientation) &&
         MeshAdvanceRotation(state, deltaTime, config.mode.z);
-    if (state.valid == 0) state = (MeshState)0;
+    state.valid = valid != 0u ? token : 0u;
+    if (state.valid == 0u) state = (MeshState)0;
 }
 
 float4 MeshFinalOrientation(MeshState state, MeshEmitterGpu config)

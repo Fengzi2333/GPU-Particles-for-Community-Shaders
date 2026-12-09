@@ -34,6 +34,16 @@ struct GPUParticlesMeshMainRuntime
     std::unique_ptr<GPUParticlesMesh::StateRuntime> states;
     std::unique_ptr<GPUParticlesMesh::Motion::Runtime> motion;
     std::unique_ptr<GPUParticlesMesh::NativeSurface::State> surface;
+    struct WorldDepthCameraLatch
+    {
+        winrt::com_ptr<ID3D11Buffer> buffer;
+        ID3D11Buffer* source = nullptr;
+        uint32_t frame = UINT32_MAX;
+        bool windowOpen = false;
+        bool latched = false;
+        std::array<float, 180> receiverCamera{};
+        void EndFrame() noexcept { windowOpen = false; latched = false; frame = UINT32_MAX; }
+    } worldDepthCamera;
     GPUParticlesMesh::NativeSurface::DepthResources surfaceDepth;
     GPUParticlesMesh::Geometry::Runtime geometry;
     GPUParticlesMesh::Atlas::Prepared atlas;
@@ -77,6 +87,7 @@ struct GPUParticlesMeshMainRuntime
         for(const auto& packet:sortPackets)for(const auto* cb:{packet.emitter.get(),packet.output.get()})if(cb){D3D11_BUFFER_DESC desc{};cb->CB()->GetDesc(&desc);bytes+=desc.ByteWidth;}
         for (const auto* cb : {publication.get(),lighting.get(),legacyCross.get(),legacyRibbon.get()}) if(cb){D3D11_BUFFER_DESC d{};cb->CB()->GetDesc(&d);bytes+=d.ByteWidth;}
         bytes += surfaceDepth.OwnedBytes();
+        if (worldDepthCamera.buffer) { D3D11_BUFFER_DESC d{}; worldDepthCamera.buffer->GetDesc(&d); bytes += d.ByteWidth; }
         if (surface) bytes += surface->AllocatedBytes();
         return bytes;
     }

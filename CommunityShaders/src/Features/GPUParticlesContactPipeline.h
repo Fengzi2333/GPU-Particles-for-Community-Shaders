@@ -55,6 +55,20 @@ namespace GPUParticlesContact
 		double cpuMilliseconds = 0;
 	};
 
+	struct ContactPublishSpan
+	{
+		uint32_t contactBase = 0;
+		uint32_t slotBase = 0;
+		uint32_t quota = 0;
+		uint32_t deadCountIndex = 0;
+		uint32_t emitterIndex = 0;
+		uint32_t freeCount = 0;
+		float dt = 0.0f;
+		uint32_t clear = 0;
+		std::array<float, 4> birthOrientation{ 0.0f, 0.0f, 0.0f, 1.0f };
+	};
+	static_assert(sizeof(ContactPublishSpan) == 48);
+
 	struct Work
 	{
 		struct Schedule
@@ -69,7 +83,13 @@ namespace GPUParticlesContact
 		};
 		struct Input
 		{
+			uint64_t instanceToken = 0;
+			uint32_t emitterIndex = 0;
+			uint32_t deadCountIndex = 0;
+			uint32_t slotBase = 0;
 			uint32_t begin = 0, quota = 0;
+			uint32_t variant = 0;
+			uint32_t outFreeCount = 0;
 			Config config;
 			Vec3 gravity;
 			bool active = false;
@@ -77,13 +97,16 @@ namespace GPUParticlesContact
 		};
 		Ticket ticket;
 		float dt = 0;
-		std::vector<Input> inputs; // per admitted emitter, in contact slot order
+		std::vector<Input> inputs; // per admitted emitter/instance, sorted by ascending begin
 		std::vector<Row> rows;
 		Counts counts;
 		bool usable = false; // game task writes this before its release receipt
 		std::atomic<bool> cancelled{ false }, complete{ false };
 
-		Work(uint32_t slots, uint32_t emitters) : inputs(emitters), rows(slots) {}
+		Work(uint32_t slots, uint32_t emitters) : rows(slots)
+		{
+			inputs.reserve(std::max<uint32_t>(emitters, 16u));
+		}
 
 		// Only the render owner calls this on an idle request or after acquiring its receipt.
 		void Begin(const Ticket& next, float deltaTime) noexcept
@@ -92,19 +115,24 @@ namespace GPUParticlesContact
 			dt = deltaTime;
 			counts = {};
 			usable = false;
-			std::fill(inputs.begin(), inputs.end(), Input{});
+			inputs.clear();
 			cancelled.store(false, std::memory_order_relaxed);
 			complete.store(false, std::memory_order_relaxed);
 		}
 
-		bool Matches(uint32_t slots, uint32_t emitters) const noexcept
+		bool Matches(uint32_t slots, uint32_t) const noexcept
 		{
-			return rows.size() == slots && inputs.size() == emitters;
+			return rows.size() == slots;
 		}
 
-		bool HasInput(uint32_t index, uint32_t begin, uint32_t quota) const noexcept
+		bool HasInput(uint32_t emitterIndex, uint32_t begin, uint32_t quota, uint64_t instanceToken = 0) const noexcept
 		{
-			return index < inputs.size() && inputs[index].active && inputs[index].begin == begin && inputs[index].quota == quota;
+			for (const auto& input : inputs) {
+				if (input.active && input.instanceToken == instanceToken &&
+					input.emitterIndex == emitterIndex && input.begin == begin && input.quota == quota)
+					return true;
+			}
+			return false;
 		}
 	};
 
@@ -113,11 +141,12 @@ namespace GPUParticlesContact
 	bool RunRows(Work& work, Continue&& proceed, Pick&& pick)
 	{
 		uint32_t end = 0;
-		for (const auto& input : work.inputs) {
+		for (auto& input : work.inputs) {
 			if (!input.active) continue;
 			if (input.quota == 0 || input.begin < end || !RangeFits(input.begin, input.quota, static_cast<uint32_t>(work.rows.size())))
 				return false;
 			end = input.begin + input.quota;
+			uint32_t freeCount = 0;
 			for (uint32_t i = input.begin; i < end; ++i) {
 				if (!proceed()) return false;
 				const auto result = Step(work.rows[i], input.config, input.gravity, work.dt, [&](Vec3 from, Vec3 to) -> Query {
@@ -131,7 +160,10 @@ namespace GPUParticlesContact
 				case StepResult::Kill: ++work.counts.kill; break;
 				default: break;
 				}
+				if (work.rows[i].particle.maxLife <= 0.0f)
+					++freeCount;
 			}
+			input.outFreeCount = freeCount;
 		}
 		return true;
 	}

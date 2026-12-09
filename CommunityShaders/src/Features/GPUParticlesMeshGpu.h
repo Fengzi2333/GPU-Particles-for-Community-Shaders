@@ -25,14 +25,16 @@ namespace GPUParticlesMesh
 		Float4 angularVelocityMax;
 		Float4 velocity;
 		UInt4 publication; // full resource generation low/high, frame, main generation token
+		UInt4 instanceIdentity; // x = instanceGeneration (low 10 bits mixed into birthToken), yzw = 0
 	};
-	static_assert(sizeof(EmitterGpu) == 192);
+	static_assert(sizeof(EmitterGpu) == 208);
 	static_assert(offsetof(EmitterGpu, mode) == 0 && offsetof(EmitterGpu, states) == 16);
 	static_assert(offsetof(EmitterGpu, axisScale) == 32 && offsetof(EmitterGpu, orientationOffset) == 48);
 	static_assert(offsetof(EmitterGpu, frameOrientation) == 64 && offsetof(EmitterGpu, initialAngles) == 80);
 	static_assert(offsetof(EmitterGpu, randomAnglesMin) == 96 && offsetof(EmitterGpu, randomAnglesMax) == 112);
 	static_assert(offsetof(EmitterGpu, angularVelocityMin) == 128 && offsetof(EmitterGpu, angularVelocityMax) == 144);
 	static_assert(offsetof(EmitterGpu, velocity) == 160 && offsetof(EmitterGpu, publication) == 176);
+	static_assert(offsetof(EmitterGpu, instanceIdentity) == 192);
 
 	/** @brief Surface descriptor shared across all Mesh assets and sorted draw entries. */
 	struct SurfaceGpu
@@ -53,7 +55,7 @@ namespace GPUParticlesMesh
 	/** @brief Converts validated CPU angular fields to the GPU block, keeping birth range statistics intact. */
 	inline EmitterGpu BuildEmitterGpu(const Config& config, Quaternion frameOrientation, uint32_t auxiliaryBase,
 		uint32_t quota, uint32_t slotBase, uint32_t emitterIndex, uint64_t resourceGeneration,
-		uint32_t frame, uint32_t mainGenerationToken)
+		uint32_t frame, uint32_t mainGenerationToken, uint32_t instanceGeneration = 1u)
 	{
 		constexpr double radians = 3.14159265358979323846 / 180.0;
 		const auto angle = [](Vector input) {
@@ -97,6 +99,7 @@ namespace GPUParticlesMesh
 		output.angularVelocityMax = angular(config.angularDegreesMax);
 		output.velocity = { config.velocityThreshold, 0, 0, 0 };
 		output.publication = { static_cast<uint32_t>(resourceGeneration), static_cast<uint32_t>(resourceGeneration >> 32), frame, mainGenerationToken };
+		output.instanceIdentity = { instanceGeneration, 0u, 0u, 0u };
 		return output;
 	}
 }

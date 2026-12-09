@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 #include "../Buffer.h"
+#include "GPUParticlesBufferHelpers.h"
 
 // Same public utility signature; avoid pulling game-only Utils/D3D.h into the
 // independently testable scheduling layer. Buffer.h already declares SetResourceName.
@@ -65,7 +66,7 @@ namespace GPUParticlesMesh
     class StateRuntime
     {
     public:
-        /** @brief Validates main ranges and computes 48Q + 192E + 192M + 16; empty Mesh allocates zero. */
+        /** @brief Validates main ranges and computes 48Q + 208E + 208M + 16; empty Mesh allocates zero. */
         static SimulationPlan CreatePlan(uint32_t mainSlotCount, uint32_t emitterCount,
             std::span<const SimulationRange> ranges, uint64_t availableBytes,
             uint32_t dynamicStateSlots = 0, uint32_t dynamicEmitterSlots = 0)
@@ -122,7 +123,7 @@ namespace GPUParticlesMesh
                 auto checked = CreatePlan(requested.mainSlotCount, requested.emitterCount, ranges, availableBytes,
                     requested.dynamicStateCount, dynamicEmitters);
                 if (!main.generation) throw std::invalid_argument("Main generation64 must be nonzero");
-                if ((!checked.allocations.empty() || (previous && previous->HasMesh())) &&
+                if (((!checked.allocations.empty() || checked.dynamicStateCount > 0) || (previous && previous->HasMesh())) &&
                     (!matchedMainPoolRebuild || (previous && previous->mainGeneration_ == main.generation)))
                     throw std::invalid_argument("Mesh state creation requires matchedMainPoolRebuild with a new main generation64");
                 auto result = std::unique_ptr<StateRuntime>(new StateRuntime(std::move(checked), main.generation, meshResourceGeneration, services));
@@ -201,7 +202,8 @@ namespace GPUParticlesMesh
                     emitterConstants_[index]->Update(candidate[plan_.allocations[index].main.emitterIndex]);
                 }
                 Point("upload.metadata", 0);
-                metadata_->Update(candidate.data(), candidate.size() * sizeof(EmitterGpu));
+                GPUParticlesBatch::UploadDynamicStructuredBuffer<EmitterGpu>(
+                    *metadata_, std::span<const EmitterGpu>(candidate), GPUParticlesBatch::DynamicTailPolicy::ZeroUnused);
                 Point("upload.publication", 0);
                 publication_->Update(publication);
                 uploadedMetadata_ = std::move(candidate);
@@ -230,7 +232,7 @@ namespace GPUParticlesMesh
                 // Emit/Sim scope, including these writes and any all-stage SRV aliases.
                 const size_t dense = static_cast<size_t>(found - plan_.allocations.begin());
                 ID3D11Buffer* constants[]{ emitterConstants_[dense]->CB(), publication_->CB() };
-                ID3D11UnorderedAccessView* output = states_->UAV();
+                ID3D11UnorderedAccessView* output = states_->uav.get();
                 context->CSSetConstantBuffers(2, 2, constants);
                 context->CSSetUnorderedAccessViews(3, 1, &output, nullptr);
                 return true;
@@ -254,8 +256,8 @@ namespace GPUParticlesMesh
             return ready_ && !needsMatchedMainPoolRebuild_ && globals::d3d::device == device_.get() &&
                 mainGeneration == mainGeneration_ && frame == frame_;
         }
-        /** @brief True only when at least one Mesh quota owns state storage. */
-        bool HasMesh() const noexcept { return !plan_.allocations.empty(); }
+        /** @brief True when static or dynamic Mesh slots own state storage. */
+        bool HasMesh() const noexcept { return !plan_.allocations.empty() || plan_.dynamicStateCount > 0; }
         /** @brief Whether restoring this object would require rebuilding its matched main pool. */
         bool NeedsMatchedMainPoolRebuild() const noexcept { return needsMatchedMainPoolRebuild_; }
         /** @brief Main generation64 paired with this sidecar for its entire lifetime. */
@@ -278,13 +280,13 @@ namespace GPUParticlesMesh
         /** @brief Compiled optional simulation variant, with the same lifecycle as the Emit shader. */
         ID3D11ComputeShader* SimShader() const noexcept { return Ready(mainGeneration_, frame_) ? simulate_.get() : nullptr; }
         /** @brief Ready-frame state SRV; a failed frame cannot consume stale state through this accessor. */
-        ID3D11ShaderResourceView* StateSRV() const noexcept { return Ready(mainGeneration_, frame_) && states_ ? states_->SRV() : nullptr; }
+        ID3D11ShaderResourceView* StateSRV() const noexcept { return Ready(mainGeneration_, frame_) && states_ ? states_->srv.get() : nullptr; }
         /** @brief Ready-frame state UAV for batched dynamic Mesh compute passes. */
-        ID3D11UnorderedAccessView* StateUAV() const noexcept { return Ready(mainGeneration_, frame_) && states_ ? states_->UAV() : nullptr; }
+        ID3D11UnorderedAccessView* StateUAV() const noexcept { return Ready(mainGeneration_, frame_) && states_ ? states_->uav.get() : nullptr; }
         /** @brief Ready-frame publication CB for batched dynamic Mesh compute passes. */
         ID3D11Buffer* PublicationCB() const noexcept { return Ready(mainGeneration_, frame_) && publication_ ? publication_->CB() : nullptr; }
         /** @brief Ready-frame original-emitter-indexed metadata SRV, DYNAMIC + CPU_WRITE. */
-        ID3D11ShaderResourceView* MetaSRV() const noexcept { return Ready(mainGeneration_, frame_) && metadata_ ? metadata_->SRV() : nullptr; }
+        ID3D11ShaderResourceView* MetaSRV() const noexcept { return Ready(mainGeneration_, frame_) && metadata_ ? metadata_->srv.get() : nullptr; }
         /** @brief Writable resource to append to the parent's ProducerBindings output alias list. */
         std::array<ID3D11Resource*, 1> WritableResources() const noexcept { return { stateResource_.get() }; }
         /** @brief Last transaction/frame/binding diagnostic. */
@@ -299,7 +301,7 @@ namespace GPUParticlesMesh
         std::string error_;
         winrt::com_ptr<ID3D11Device> device_;
         std::array<winrt::com_ptr<ID3D11Buffer>, 3> mainBuffers_;
-        std::unique_ptr<StructuredBuffer> states_, metadata_;
+        std::unique_ptr<Buffer> states_, metadata_;
         std::vector<std::unique_ptr<ConstantBuffer>> emitterConstants_;
         std::unique_ptr<ConstantBuffer> publication_;
         winrt::com_ptr<ID3D11Resource> stateResource_;
@@ -381,27 +383,13 @@ namespace GPUParticlesMesh
         {
             Point("create.states", 0);
             const uint32_t totalStates = plan_.stateCount + plan_.dynamicStateCount;
-            D3D11_BUFFER_DESC stateDesc{};
-            stateDesc.ByteWidth = totalStates * static_cast<uint32_t>(sizeof(State));
-            stateDesc.StructureByteStride = sizeof(State);
-            stateDesc.Usage = D3D11_USAGE_DEFAULT;
-            stateDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-            stateDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-            states_ = std::make_unique<StructuredBuffer>(stateDesc, totalStates, "GPUParticles::MeshStates");
-            states_->CreateSRV();
-            states_->CreateUAV();
-            states_->UAV()->GetResource(stateResource_.put());
+            states_ = GPUParticlesBatch::CreateStructuredResourceBuffer<State, std::unique_ptr<Buffer>>(
+                totalStates, true, true, false, "GPUParticles::MeshStates");
+            stateResource_.copy_from(states_->resource.get());
             Point("create.metadata", 0);
             const uint32_t totalMetadataRows = std::max(plan_.emitterCount, plan_.totalEmitterRows);
-            D3D11_BUFFER_DESC metadataDesc{};
-            metadataDesc.ByteWidth = totalMetadataRows * static_cast<uint32_t>(sizeof(EmitterGpu));
-            metadataDesc.StructureByteStride = sizeof(EmitterGpu);
-            metadataDesc.Usage = D3D11_USAGE_DYNAMIC;
-            metadataDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            metadataDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            metadataDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-            metadata_ = std::make_unique<StructuredBuffer>(metadataDesc, totalMetadataRows, "GPUParticles::MeshMetadata");
-            metadata_->CreateSRV();
+            metadata_ = GPUParticlesBatch::CreateStructuredResourceBuffer<EmitterGpu, std::unique_ptr<Buffer>>(
+                totalMetadataRows, true, false, true, "GPUParticles::MeshMetadata");
             for (size_t index = 0; index < plan_.allocations.size(); ++index) {
                 Point("create.emitter", static_cast<uint32_t>(index));
                 emitterConstants_.push_back(std::make_unique<ConstantBuffer>(ConstantBufferDesc<EmitterGpu>(), "GPUParticles::MeshEmitterCB"));
@@ -426,7 +414,7 @@ namespace GPUParticlesMesh
             // submission, so a failed candidate never leaves queued state storage
             // outside the owner's resident/retirement ledger.
             const UINT zero[4]{};
-            globals::d3d::context->ClearUnorderedAccessViewUint(states_->UAV(), zero);
+            globals::d3d::context->ClearUnorderedAccessViewUint(states_->uav.get(), zero);
         }
     };
 }

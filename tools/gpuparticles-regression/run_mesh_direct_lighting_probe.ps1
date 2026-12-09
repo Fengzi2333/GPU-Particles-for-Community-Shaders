@@ -61,7 +61,7 @@ foreach($variant in @('production','production-skylighting','negative-pre-conver
  $dir="$out\$variant";New-Item -ItemType Directory -Path $dir | Out-Null;$include=$source
  if($variant.StartsWith('negative-')){
   $include="$dir\override";New-Item -ItemType Directory -Path "$include\GPUParticles" | Out-Null
-  if($variant -eq 'negative-direction'){$mutant=$point.Replace('delta / distance, SurfaceMetallicRoughness::FromTraditionalLight(','float3(0,0,1), SurfaceMetallicRoughness::FromTraditionalLight(');if($mutant -eq $point){throw 'Direction anchor missing'};[IO.File]::WriteAllText("$include\GPUParticles\PointLighting.hlsli",$mutant,$utf8)}
+  if($variant -eq 'negative-direction'){$mutant=$point.Replace('toLight / distance, SurfaceMetallicRoughness::FromTraditionalLight(','float3(0,0,1), SurfaceMetallicRoughness::FromTraditionalLight(');if($mutant -eq $point){throw 'Direction anchor missing'};[IO.File]::WriteAllText("$include\GPUParticles\PointLighting.hlsli",$mutant,$utf8)}
   elseif($variant -eq 'negative-normalization'){
    New-Item -ItemType Directory -Path "$include\Common" | Out-Null
    $surface=[IO.File]::ReadAllText("$source\Common\SurfaceMetallicRoughness.hlsli")
@@ -72,7 +72,7 @@ foreach($variant in @('production','production-skylighting','negative-pre-conver
    $historical="$root\CommunityShaders\build\ALL\mesh-20261114\direct-lighting01\run04\sources\GPUParticles\MeshSurfaceLighting.hlsli"
    # Historical source was tracked before compilation.
    Copy-Item -LiteralPath $historical -Destination "$include\GPUParticles\MeshSurfaceLighting.hlsli"
-  }else{$anchor='if ((MeshLightingPublication.x&16)!=0) pointResult=GPUParticles_GatherPointLighting(absolute,material,N,V);';$mutant=$original.Replace($anchor,$anchor+' pointResult.diffuse*=volumeTransmittance; pointResult.specular*=volumeTransmittance;');if($mutant -eq $original){throw 'T leakage anchor missing'};[IO.File]::WriteAllText("$include\GPUParticles\MeshSurfaceLighting.hlsli",$mutant,$utf8)}
+  }else{$anchor='pointResult = GPUParticles_GatherPointLighting(absolute, receiver, material, N, V);';$mutant=$original.Replace($anchor,$anchor+' pointResult.diffuse*=volumeTransmittance; pointResult.specular*=volumeTransmittance;');if($mutant -eq $original){throw 'T leakage anchor missing'};[IO.File]::WriteAllText("$include\GPUParticles\MeshSurfaceLighting.hlsli",$mutant,$utf8)}
  }
  $args=@('/nologo','/T','ps_5_0','/E','main','/Zi','/O3','/Vi','/D','PSHADER=1','/D','IBL=1','/I',$include,'/I',$source,'/Fo',"$dir\mesh-ps.bin","$source\GPUParticles\MeshRenderPS.hlsl")
  if($variant -eq 'production-skylighting'){$args+=@('/D','SKYLIGHTING=1')}

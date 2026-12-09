@@ -7,6 +7,6 @@ MeshRenderOutput main(uint id : SV_VertexID)
     value.positionCS=float4(points[id],.5,1); value.uv=.5; value.screenUV=.5;
     value.positionWS=world.xyz; value.cameraWS=float3(0,0,10); value.normalWS=normal.xyz;
     value.tangentWS=tangent; value.color=tint; value.vertexColor=vertexColor;
-    value.meshFlags=uint2(1,(uint)world.w);
+    value.meshFlags=uint3(1,(uint)world.w,0u);
     return value;
 }

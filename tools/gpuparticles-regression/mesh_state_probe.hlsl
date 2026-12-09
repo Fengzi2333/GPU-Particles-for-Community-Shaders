@@ -21,7 +21,7 @@ struct Result
     float4 finalOrientation;
     uint4 indexStatus;
     uint4 publicationStatus;
-    uint4 emitterEcho[12];
+    uint4 emitterEcho[13];
     uint4 stateEcho[3];
 };
 StructuredBuffer<Fixture> fixtures : register(t0);
@@ -45,6 +45,7 @@ void main(uint3 id : SV_DispatchThreadID)
     r.emitterEcho[9] = asuint(f.birthConfig.angularVelocityMax);
     r.emitterEcho[10] = asuint(f.birthConfig.velocity);
     r.emitterEcho[11] = f.birthConfig.publication;
+    r.emitterEcho[12] = f.birthConfig.instanceIdentity;
     r.stateEcho[0] = asuint(f.stale.baseOrientation);
     r.stateEcho[1] = asuint(f.stale.rotation);
     r.stateEcho[2] = uint4(asuint(f.stale.angularVelocity), f.stale.valid);

@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -44,6 +45,172 @@ namespace GPUParticlesKernel
 		uint32_t sceneLights = 0;
 	};
 
+	enum class SimBackend : uint8_t
+	{
+		GpuBatched = 0,
+		CpuNativePick = 1,
+		GpuDistanceField = 2,
+		DrainOnly = 3
+	};
+
+	enum class CollisionOverflowPolicy : uint8_t
+	{
+		RejectSpawn = 0,
+		DowngradeToGpu = 1,
+		PreemptThenReject = 2,
+		PreemptThenDowngrade = 3
+	};
+
+	struct PreemptionUtility
+	{
+		uint8_t priority = 1u;
+		bool hasDist = false;
+		float distSq = 0.0f;
+		uint64_t token = 0;
+
+		static bool CanPreempt(const PreemptionUtility& a_cand, const PreemptionUtility& a_victim, float a_hysteresis = 150.0f) noexcept
+		{
+			if (a_victim.priority < a_cand.priority)
+				return true;
+			if (a_victim.priority > a_cand.priority)
+				return false;
+			if (!a_cand.hasDist || !a_victim.hasDist)
+				return false;
+			const float threshold = std::sqrt(a_cand.distSq) + a_hysteresis;
+			return a_victim.distSq > threshold * threshold;
+		}
+	};
+
+	struct ContactAdmissionTelemetry
+	{
+		uint32_t usedSlots = 0;
+		uint32_t capacitySlots = 0;
+		uint32_t cpuActiveCount = 0;
+		uint32_t drainOnlyCount = 0;
+		uint32_t downgradedActiveCount = 0;
+		uint64_t preemptedTotal = 0;
+		uint64_t downgradedTotal = 0;
+		uint64_t rejectedTotal = 0;
+		uint64_t infeasibleTotal = 0;
+		std::string lastEventPreset;
+		uint32_t lastEventNeed = 0;
+		uint32_t lastEventAvail = 0;
+		const char* lastEventReason = "";
+		uint64_t eventVersion = 0;
+	};
+
+	struct ContactSlabAllocation
+	{
+		uint32_t offset = 0;
+		uint32_t count = 0;
+		bool valid = false;
+	};
+
+	class Tier1ContactArena
+	{
+	public:
+		struct Interval
+		{
+			uint32_t offset = 0;
+			uint32_t count = 0;
+		};
+
+		void Configure(uint32_t a_capacity) noexcept
+		{
+			capacity_ = a_capacity;
+			Reset();
+		}
+
+		void Reset() noexcept
+		{
+			allocatedSlots_ = 0;
+			freeIntervals_.clear();
+			if (capacity_ > 0u) {
+				freeIntervals_.push_back({ 0u, capacity_ });
+			}
+		}
+
+		bool Allocate(uint32_t a_count, ContactSlabAllocation& a_out) noexcept
+		{
+			a_out = {};
+			if (a_count == 0u || a_count > capacity_)
+				return false;
+			for (size_t i = 0; i < freeIntervals_.size(); ++i) {
+				auto& seg = freeIntervals_[i];
+				if (seg.count < a_count)
+					continue;
+				a_out = { seg.offset, a_count, true };
+				if (seg.count == a_count) {
+					freeIntervals_.erase(freeIntervals_.begin() + static_cast<ptrdiff_t>(i));
+				} else {
+					seg.offset += a_count;
+					seg.count -= a_count;
+				}
+				allocatedSlots_ += a_count;
+				return true;
+			}
+			return false;
+		}
+
+		void Free(ContactSlabAllocation& a_alloc) noexcept
+		{
+			if (!a_alloc.valid || a_alloc.count == 0u) {
+				a_alloc = {};
+				return;
+			}
+			InsertAndCoalesce(freeIntervals_, { a_alloc.offset, a_alloc.count });
+			allocatedSlots_ -= std::min(allocatedSlots_, a_alloc.count);
+			a_alloc = {};
+		}
+
+		bool CanFitWithFreed(uint32_t a_count, const std::vector<ContactSlabAllocation>& a_freed) const noexcept
+		{
+			if (a_count == 0u || a_count > capacity_)
+				return false;
+			std::vector<Interval> merged = freeIntervals_;
+			merged.reserve(merged.size() + a_freed.size());
+			for (const auto& slab : a_freed) {
+				if (slab.valid && slab.count > 0u)
+					InsertAndCoalesce(merged, { slab.offset, slab.count });
+			}
+			for (const auto& seg : merged) {
+				if (seg.count >= a_count)
+					return true;
+			}
+			return false;
+		}
+
+		uint32_t Capacity() const noexcept { return capacity_; }
+		uint32_t AllocatedSlots() const noexcept { return allocatedSlots_; }
+		uint32_t FreeSlots() const noexcept { return capacity_ > allocatedSlots_ ? capacity_ - allocatedSlots_ : 0u; }
+
+	private:
+		static void InsertAndCoalesce(std::vector<Interval>& a_intervals, Interval a_item) noexcept
+		{
+			auto pos = std::lower_bound(a_intervals.begin(), a_intervals.end(), a_item.offset,
+				[](const Interval& a_lhs, uint32_t a_off) { return a_lhs.offset < a_off; });
+			pos = a_intervals.insert(pos, a_item);
+			size_t idx = static_cast<size_t>(pos - a_intervals.begin());
+			if (idx > 0u) {
+				auto& prev = a_intervals[idx - 1u];
+				if (prev.offset + prev.count == a_intervals[idx].offset) {
+					prev.count += a_intervals[idx].count;
+					a_intervals.erase(a_intervals.begin() + static_cast<ptrdiff_t>(idx));
+					--idx;
+				}
+			}
+			while (idx + 1u < a_intervals.size() &&
+				   a_intervals[idx].offset + a_intervals[idx].count == a_intervals[idx + 1u].offset) {
+				a_intervals[idx].count += a_intervals[idx + 1u].count;
+				a_intervals.erase(a_intervals.begin() + static_cast<ptrdiff_t>(idx + 1u));
+			}
+		}
+
+		uint32_t capacity_ = 0;
+		uint32_t allocatedSlots_ = 0;
+		std::vector<Interval> freeIntervals_;
+	};
+
 	struct SubpoolLimits
 	{
 		uint32_t crossSlots = 0;
@@ -67,6 +234,11 @@ namespace GPUParticlesKernel
 		{
 			limits_ = a_limits;
 			used_ = {};
+		}
+
+		void SetSurfaceBounceLimit(uint32_t a_slots) noexcept
+		{
+			limits_.surfaceBounceSlots = a_slots;
 		}
 
 		void Reset() noexcept
@@ -93,6 +265,22 @@ namespace GPUParticlesKernel
 			a_out.used = a_demand;
 			a_out.active = true;
 			return true;
+		}
+
+		void ReserveAdditionalSurfaceBounce(SubpoolReservation& a_res, uint32_t a_slots) noexcept
+		{
+			if (!a_res.active || a_slots == 0u)
+				return;
+			used_.surfaceBounceSlots += a_slots;
+			a_res.used.surfaceBounceSlots += a_slots;
+		}
+
+		void ReleasePartialSurfaceBounce(SubpoolReservation& a_res) noexcept
+		{
+			if (!a_res.active || a_res.used.surfaceBounceSlots == 0u)
+				return;
+			used_.surfaceBounceSlots -= std::min(used_.surfaceBounceSlots, a_res.used.surfaceBounceSlots);
+			a_res.used.surfaceBounceSlots = 0u;
 		}
 
 		void Release(SubpoolReservation& a_res) noexcept
@@ -443,6 +631,7 @@ namespace GPUParticlesKernel
 		uint32_t sortPrimitivesPerParticle = 1u;
 		bool parallelSoAMotion = false;
 		bool usesMainPool = true;
+		SimBackend defaultSimBackend = SimBackend::GpuBatched;
 	};
 
 	struct ArchetypeSummary
@@ -586,7 +775,7 @@ namespace GPUParticlesKernel
 	class TokenTable
 	{
 	public:
-		explicit TokenTable(uint32_t a_maxInstances = 1024u)
+		explicit TokenTable(uint32_t a_maxInstances = 256u)
 		{
 			Configure(a_maxInstances);
 		}
@@ -694,8 +883,13 @@ namespace GPUParticlesKernel
 		bool hasTag = false;
 		TagKey tagKey{};
 		float worldPos[3] = { 0.0f, 0.0f, 0.0f };
+		bool hasInitialWorldPos = false;
 		float durationSeconds = -1.0f;
 		bool allowLargeQuota = false;
+		uint32_t maxQuotaOverride = 0u;
+		uint8_t priority = 1u;
+		bool hasCollisionOverflowOverride = false;
+		CollisionOverflowPolicy collisionOverflowOverride = CollisionOverflowPolicy::PreemptThenReject;
 	};
 
 	enum class CommandKind : uint8_t
@@ -780,6 +974,11 @@ namespace GPUParticlesKernel
 		SidecarKind sidecarKind = SidecarKind::None;
 		SlabAllocation sidecarSlab{};
 		SubpoolReservation subpool{};
+		uint8_t priority = 1u;
+		SimBackend desiredSimBackend = SimBackend::GpuBatched;
+		SimBackend simBackend = SimBackend::GpuBatched;
+		ContactSlabAllocation contactSlab{};
+		float contactPendingDt = 0.0f;
 		DynamicOverrides overrides{};
 		uint32_t pendingBurstCount = 0;
 		uint32_t logicalQuota = 0;
@@ -800,9 +999,10 @@ namespace GPUParticlesKernel
 	class RuntimeKernel
 	{
 	public:
-		explicit RuntimeKernel(uint32_t a_maxInstances = 1024u) :
+		explicit RuntimeKernel(uint32_t a_maxInstances = 256u) :
 			tokens_(a_maxInstances),
-			instances_(a_maxInstances)
+			instances_(a_maxInstances),
+			lastContactRejectedTokens_(a_maxInstances, kInvalidToken)
 		{}
 
 		void ConfigurePool(uint32_t a_dynamicSlotBase, uint32_t a_superblockCount, uint32_t a_deadCountBase, const SubpoolLimits& a_subpoolLimits = {})
@@ -810,7 +1010,47 @@ namespace GPUParticlesKernel
 			dynamicSlotBase_ = a_dynamicSlotBase;
 			dynamicDeadCountBase_ = a_deadCountBase;
 			slabAllocator_.Configure(a_dynamicSlotBase, a_superblockCount);
-			subpoolArena_.Configure(a_subpoolLimits);
+			auto mergedLimits = a_subpoolLimits;
+			if (mergedLimits.surfaceBounceSlots == 0u && contactArena_.Capacity() > 0u)
+				mergedLimits.surfaceBounceSlots = contactArena_.Capacity();
+			else if (a_subpoolLimits.surfaceBounceSlots > 0u)
+				contactArena_.Configure(a_subpoolLimits.surfaceBounceSlots);
+			subpoolArena_.Configure(mergedLimits);
+			++contactStateEpoch_;
+			RefreshContactTelemetryLiveCounts();
+		}
+
+		void SetCollisionOverflowPolicy(CollisionOverflowPolicy a_defaultOverflowPolicy) noexcept
+		{
+			defaultOverflowPolicy_ = a_defaultOverflowPolicy;
+		}
+
+		void ConfigureContactPool(uint32_t a_tier1Slots, CollisionOverflowPolicy a_defaultOverflowPolicy = CollisionOverflowPolicy::PreemptThenReject) noexcept
+		{
+			if (contactArena_.Capacity() != a_tier1Slots) {
+				contactArena_.Configure(a_tier1Slots);
+				++contactStateEpoch_;
+			}
+			defaultOverflowPolicy_ = a_defaultOverflowPolicy;
+			subpoolArena_.SetSurfaceBounceLimit(a_tier1Slots);
+			RefreshContactTelemetryLiveCounts();
+		}
+
+		const Tier1ContactArena& ContactArena() const noexcept { return contactArena_; }
+		CollisionOverflowPolicy DefaultCollisionOverflowPolicy() const noexcept { return defaultOverflowPolicy_; }
+		uint64_t ContactStateEpoch() const noexcept { return contactStateEpoch_; }
+		uint32_t ContactCapacity() const noexcept { return contactArena_.Capacity(); }
+		const ContactAdmissionTelemetry& ContactTelemetry() const noexcept { return contactTelemetry_; }
+
+		bool ConsumeContactRejection(InstanceToken a_token) noexcept
+		{
+			if (a_token == kInvalidToken)
+				return false;
+			const uint32_t slot = TokenSlot(a_token);
+			if (slot >= lastContactRejectedTokens_.size() || lastContactRejectedTokens_[slot] != a_token)
+				return false;
+			lastContactRejectedTokens_[slot] = kInvalidToken;
+			return true;
 		}
 
 		void ConfigureSidecarPool(SidecarKind a_kind, uint32_t a_slotBase, uint32_t a_superblockCount, uint32_t a_elementStride, uint64_t a_budgetBytes = UINT64_MAX)
@@ -821,15 +1061,16 @@ namespace GPUParticlesKernel
 			sidecarArenas_[idx].Configure(a_slotBase, a_superblockCount, a_elementStride, a_budgetBytes);
 			auto limits = subpoolArena_.Limits();
 			const uint32_t totalSlots = sidecarArenas_[idx].TotalSlots();
+			const uint32_t maxInstances = static_cast<uint32_t>(instances_.size());
 			switch (a_kind) {
 			case SidecarKind::CrossState:
 				limits.crossSlots = totalSlots;
 				break;
 			case SidecarKind::MeshState:
-				limits.meshInstances = (a_superblockCount > 0) ? std::max(limits.meshInstances, 1024u) : 0u;
+				limits.meshInstances = (a_superblockCount > 0) ? std::max(limits.meshInstances, maxInstances) : 0u;
 				break;
 			case SidecarKind::RibbonChain:
-				limits.ribbonStreams = (a_superblockCount > 0) ? std::max(limits.ribbonStreams, 1024u) : 0u;
+				limits.ribbonStreams = (a_superblockCount > 0) ? std::max(limits.ribbonStreams, maxInstances) : 0u;
 				break;
 			default:
 				break;
@@ -970,7 +1211,7 @@ namespace GPUParticlesKernel
 			ResetDynamicStateAndMarkWipe();
 		}
 
-		void ConsumeAndAdvance(float a_simDt, bool a_paused, std::vector<PendingSlabClear>& a_outClears, bool& a_outFullWipe)
+		void ConsumeAndAdvance(float a_simDt, bool a_paused, std::vector<PendingSlabClear>& a_outClears, bool& a_outFullWipe, const float* a_focusPos = nullptr)
 		{
 			a_outClears.clear();
 			a_outFullWipe = pendingGpuPoolWipe_.exchange(false, std::memory_order_acq_rel);
@@ -981,7 +1222,7 @@ namespace GPUParticlesKernel
 			for (const auto& cmd : scratchCommands_) {
 				switch (cmd.kind) {
 				case CommandKind::InitInstance:
-					HandleInitInstance(cmd, *registry, a_outClears);
+					HandleInitInstance(cmd, *registry, a_outClears, a_focusPos);
 					break;
 				case CommandKind::SetDynamicOverrides:
 					if (auto* rec = FindActiveRecord(cmd.token)) {
@@ -1039,6 +1280,7 @@ namespace GPUParticlesKernel
 					}
 				}
 			}
+			RefreshContactTelemetryLiveCounts();
 		}
 
 		const InstanceRecord* GetRecord(InstanceToken a_token) const noexcept
@@ -1086,12 +1328,48 @@ namespace GPUParticlesKernel
 			for (auto& arena : sidecarArenas_)
 				arena.Reset();
 			subpoolArena_.Reset();
+			contactArena_.Reset();
 			tagIndex_.clear();
 			ownerIndex_.clear();
 			for (auto& rec : instances_) {
 				rec = {};
 			}
+			std::fill(lastContactRejectedTokens_.begin(), lastContactRejectedTokens_.end(), kInvalidToken);
+			++contactStateEpoch_;
+			RefreshContactTelemetryLiveCounts();
 			pendingGpuPoolWipe_.store(true, std::memory_order_release);
+		}
+
+		static float DistSq3(const float a_p0[3], const float a_p1[3]) noexcept
+		{
+			const float dx = a_p0[0] - a_p1[0];
+			const float dy = a_p0[1] - a_p1[1];
+			const float dz = a_p0[2] - a_p1[2];
+			return dx * dx + dy * dy + dz * dz;
+		}
+
+		void RefreshContactTelemetryLiveCounts() noexcept
+		{
+			contactTelemetry_.usedSlots = contactArena_.AllocatedSlots();
+			contactTelemetry_.capacitySlots = contactArena_.Capacity();
+			uint32_t cpuActive = 0u;
+			uint32_t drainOnly = 0u;
+			uint32_t downgraded = 0u;
+			for (const auto& rec : instances_) {
+				if (rec.state != InstanceState::PendingAsset &&
+					rec.state != InstanceState::Active &&
+					rec.state != InstanceState::Draining)
+					continue;
+				if (rec.simBackend == SimBackend::CpuNativePick)
+					++cpuActive;
+				else if (rec.simBackend == SimBackend::DrainOnly)
+					++drainOnly;
+				else if (rec.desiredSimBackend == SimBackend::CpuNativePick && rec.simBackend == SimBackend::GpuBatched)
+					++downgraded;
+			}
+			contactTelemetry_.cpuActiveCount = cpuActive;
+			contactTelemetry_.drainOnlyCount = drainOnly;
+			contactTelemetry_.downgradedActiveCount = downgraded;
 		}
 
 		InstanceRecord* FindActiveRecord(InstanceToken a_token) noexcept
@@ -1107,7 +1385,7 @@ namespace GPUParticlesKernel
 			return &rec;
 		}
 
-		void HandleInitInstance(const Command& a_cmd, const ArchetypeRegistry& a_registry, std::vector<PendingSlabClear>& a_outClears)
+		void HandleInitInstance(const Command& a_cmd, const ArchetypeRegistry& a_registry, std::vector<PendingSlabClear>& a_outClears, const float* a_focusPos = nullptr)
 		{
 			if (!tokens_.IsTokenValid(a_cmd.token))
 				return;
@@ -1128,16 +1406,22 @@ namespace GPUParticlesKernel
 				}
 			}
 
+			const uint32_t effectiveRequestedQuota = (a_cmd.spawn.maxQuotaOverride > 0u)
+				? std::min(archetype->requestedQuota, a_cmd.spawn.maxQuotaOverride)
+				: archetype->requestedQuota;
+
 			SlabAllocation slab{};
 			if (archetype->desc.usesMainPool) {
-				if (!slabAllocator_.Allocate(archetype->requestedQuota, slab, a_cmd.spawn.allowLargeQuota)) {
+				if (!slabAllocator_.Allocate(effectiveRequestedQuota, slab, a_cmd.spawn.allowLargeQuota)) {
 					tokens_.RetireSlot(slot);
 					return;
 				}
 			}
 
+			SubpoolDemand nonContactDemand = archetype->subpoolDemand;
+			nonContactDemand.surfaceBounceSlots = 0u;
 			SubpoolReservation subpool{};
-			if (!subpoolArena_.TryReserve(archetype->subpoolDemand, subpool)) {
+			if (!subpoolArena_.TryReserve(nonContactDemand, subpool)) {
 				if (slab.valid)
 					slabAllocator_.Free(slab);
 				tokens_.RetireSlot(slot);
@@ -1151,7 +1435,7 @@ namespace GPUParticlesKernel
 			SlabAllocation sidecarSlab{};
 			if (sidecarKind != SidecarKind::None) {
 				const size_t arenaIdx = static_cast<size_t>(sidecarKind);
-				const uint32_t sidecarQuota = slab.valid ? slab.quota : archetype->requestedQuota;
+				const uint32_t sidecarQuota = slab.valid ? slab.quota : effectiveRequestedQuota;
 				if (arenaIdx >= sidecarArenas_.size() || sidecarQuota == 0 ||
 					!sidecarArenas_[arenaIdx].Allocate(sidecarQuota, sidecarSlab, a_cmd.spawn.allowLargeQuota)) {
 					subpoolArena_.Release(subpool);
@@ -1159,6 +1443,133 @@ namespace GPUParticlesKernel
 						slabAllocator_.Free(slab);
 					tokens_.RetireSlot(slot);
 					return;
+				}
+			}
+
+			const uint32_t logicalQuota = slab.valid ? std::min(std::max(1u, effectiveRequestedQuota), slab.quota) : 0u;
+			const SimBackend desiredBackend = archetype->desc.defaultSimBackend;
+			SimBackend chosenBackend = desiredBackend;
+			if (chosenBackend == SimBackend::GpuDistanceField || chosenBackend == SimBackend::DrainOnly)
+				chosenBackend = SimBackend::GpuBatched;
+			ContactSlabAllocation contactSlab{};
+			if (chosenBackend == SimBackend::CpuNativePick) {
+				const uint32_t contactNeed = logicalQuota;
+				const CollisionOverflowPolicy policy = a_cmd.spawn.hasCollisionOverflowOverride
+					? a_cmd.spawn.collisionOverflowOverride
+					: defaultOverflowPolicy_;
+				const bool allowPreempt =
+					(policy == CollisionOverflowPolicy::PreemptThenReject || policy == CollisionOverflowPolicy::PreemptThenDowngrade);
+				const bool allowDowngrade =
+					(policy == CollisionOverflowPolicy::DowngradeToGpu || policy == CollisionOverflowPolicy::PreemptThenDowngrade);
+
+				const auto tryAllocateContact = [&]() -> bool {
+					if (contactNeed == 0u)
+						return false;
+					if (subpoolArena_.Used().surfaceBounceSlots + contactNeed > subpoolArena_.Limits().surfaceBounceSlots)
+						return false;
+					if (!contactArena_.Allocate(contactNeed, contactSlab))
+						return false;
+					subpoolArena_.ReserveAdditionalSurfaceBounce(subpool, contactNeed);
+					return true;
+				};
+
+				if (!tryAllocateContact() && allowPreempt && contactNeed > 0u && contactNeed <= contactArena_.Capacity()) {
+					PreemptionUtility candUtil{};
+					candUtil.priority = a_cmd.spawn.priority;
+					candUtil.hasDist = (a_focusPos != nullptr) && (a_cmd.spawn.hasInitialWorldPos || a_cmd.spawn.hostKind == HostKind::WorldPosition);
+					if (candUtil.hasDist)
+						candUtil.distSq = DistSq3(a_cmd.spawn.worldPos, a_focusPos);
+					candUtil.token = a_cmd.token;
+
+					struct CandidateVictim
+					{
+						uint32_t slot = 0;
+						PreemptionUtility util{};
+					};
+					std::vector<CandidateVictim> candidates;
+					for (uint32_t idx = 0; idx < static_cast<uint32_t>(instances_.size()); ++idx) {
+						if (idx == slot)
+							continue;
+						const auto& v = instances_[idx];
+						if ((v.state == InstanceState::Active || v.state == InstanceState::Draining || v.state == InstanceState::PendingAsset) &&
+							v.simBackend == SimBackend::CpuNativePick &&
+							v.contactSlab.valid && v.contactSlab.count > 0u) {
+							PreemptionUtility victimUtil{};
+							victimUtil.priority = v.priority;
+							victimUtil.hasDist = (a_focusPos != nullptr) && v.hasLastWorldPos;
+							if (victimUtil.hasDist)
+								victimUtil.distSq = DistSq3(v.lastWorldPos, a_focusPos);
+							victimUtil.token = v.token;
+							if (PreemptionUtility::CanPreempt(candUtil, victimUtil, 150.0f)) {
+								candidates.push_back({ idx, victimUtil });
+							}
+						}
+					}
+					std::sort(candidates.begin(), candidates.end(), [](const CandidateVictim& a_lhs, const CandidateVictim& a_rhs) {
+						if (a_lhs.util.priority != a_rhs.util.priority)
+							return a_lhs.util.priority < a_rhs.util.priority;
+						if (a_lhs.util.hasDist != a_rhs.util.hasDist)
+							return a_lhs.util.hasDist && !a_rhs.util.hasDist;
+						if (a_lhs.util.hasDist && a_lhs.util.distSq != a_rhs.util.distSq)
+							return a_lhs.util.distSq > a_rhs.util.distSq;
+						return a_lhs.util.token < a_rhs.util.token;
+					});
+					uint32_t freedSlots = 0u;
+					std::vector<ContactSlabAllocation> freedSlabs;
+					std::vector<uint32_t> chosenVictims;
+					const uint32_t limit = subpoolArena_.Limits().surfaceBounceSlots;
+					const uint32_t used = subpoolArena_.Used().surfaceBounceSlots;
+					for (const auto& candVictim : candidates) {
+						const auto& v = instances_[candVictim.slot];
+						freedSlots += v.subpool.used.surfaceBounceSlots;
+						freedSlabs.push_back(v.contactSlab);
+						chosenVictims.push_back(candVictim.slot);
+						const uint32_t usedAfter = used > freedSlots ? (used - freedSlots) : 0u;
+						if (usedAfter + contactNeed <= limit && contactArena_.CanFitWithFreed(contactNeed, freedSlabs)) {
+							for (uint32_t vIdx : chosenVictims) {
+								auto& victim = instances_[vIdx];
+								ReleaseContactResources(victim);
+								victim.simBackend = SimBackend::DrainOnly;
+								victim.overrides.active = false;
+								if (victim.state == InstanceState::Active || victim.state == InstanceState::PendingAsset) {
+									victim.state = InstanceState::Draining;
+									victim.drainRemaining = std::max(0.0f, std::max(victim.lifeMax, victim.ribbonLifetime));
+								}
+								++contactTelemetry_.preemptedTotal;
+							}
+							tryAllocateContact();
+							break;
+						}
+					}
+				}
+				if (!contactSlab.valid) {
+					const bool singleInfeasible = (contactNeed > contactArena_.Capacity() || contactArena_.Capacity() == 0u);
+					if (singleInfeasible)
+						++contactTelemetry_.infeasibleTotal;
+					contactTelemetry_.lastEventPreset = a_cmd.spawn.presetName;
+					contactTelemetry_.lastEventNeed = contactNeed;
+					contactTelemetry_.lastEventAvail = contactArena_.FreeSlots();
+					contactTelemetry_.lastEventReason = singleInfeasible
+						? "single_instance_exceeds_tier1_limit"
+						: (allowPreempt ? "insufficient_tier1_slots_after_preemption" : "tier1_pool_full_no_preemption");
+					++contactTelemetry_.eventVersion;
+
+					if (!allowDowngrade) {
+						++contactTelemetry_.rejectedTotal;
+						lastContactRejectedTokens_[slot] = a_cmd.token;
+						if (sidecarKind != SidecarKind::None && sidecarSlab.valid) {
+							const size_t arenaIdx = static_cast<size_t>(sidecarKind);
+							if (arenaIdx < sidecarArenas_.size())
+								sidecarArenas_[arenaIdx].Free(sidecarSlab);
+						}
+						subpoolArena_.Release(subpool);
+						if (slab.valid)
+							slabAllocator_.Free(slab);
+						tokens_.RetireSlot(slot);
+						return;
+					}
+					++contactTelemetry_.downgradedTotal;
+					chosenBackend = SimBackend::GpuBatched;
 				}
 			}
 
@@ -1174,16 +1585,23 @@ namespace GPUParticlesKernel
 			rec.effectKey = a_cmd.spawn.effectKey;
 			rec.hasTag = a_cmd.spawn.hasTag;
 			rec.tagKey = a_cmd.spawn.tagKey;
-			const uint32_t logicalQuota = slab.valid ? std::min(std::max(1u, archetype->requestedQuota), slab.quota) : 0u;
 			rec.slab = slab;
 			rec.logicalQuota = logicalQuota;
 			rec.sidecarKind = sidecarKind;
 			rec.sidecarSlab = sidecarSlab;
 			rec.subpool = subpool;
+			rec.priority = a_cmd.spawn.priority;
+			rec.desiredSimBackend = desiredBackend;
+			rec.simBackend = chosenBackend;
+			rec.contactSlab = contactSlab;
 			rec.overrides.worldPos[0] = a_cmd.spawn.worldPos[0];
 			rec.overrides.worldPos[1] = a_cmd.spawn.worldPos[1];
 			rec.overrides.worldPos[2] = a_cmd.spawn.worldPos[2];
 			rec.overrides.hasWorldPos = (a_cmd.spawn.hostKind == HostKind::WorldPosition);
+			rec.lastWorldPos[0] = a_cmd.spawn.worldPos[0];
+			rec.lastWorldPos[1] = a_cmd.spawn.worldPos[1];
+			rec.lastWorldPos[2] = a_cmd.spawn.worldPos[2];
+			rec.hasLastWorldPos = (a_cmd.spawn.hasInitialWorldPos || a_cmd.spawn.hostKind == HostKind::WorldPosition);
 			rec.ttlRemaining = a_cmd.spawn.durationSeconds;
 			rec.lifeMax = archetype->lifeMax;
 			rec.ribbonLifetime = archetype->ribbonLifetime;
@@ -1231,6 +1649,18 @@ namespace GPUParticlesKernel
 			}
 		}
 
+		void ReleaseContactResources(InstanceRecord& a_rec) noexcept
+		{
+			if (a_rec.contactSlab.valid) {
+				contactArena_.Free(a_rec.contactSlab);
+				++contactStateEpoch_;
+			}
+			if (a_rec.subpool.active && a_rec.subpool.used.surfaceBounceSlots > 0u) {
+				subpoolArena_.ReleasePartialSurfaceBounce(a_rec.subpool);
+			}
+			a_rec.contactPendingDt = 0.0f;
+		}
+
 		void ReapRecord(InstanceRecord& a_rec, std::vector<PendingSlabClear>& a_outClears)
 		{
 			if (a_rec.state == InstanceState::Free)
@@ -1249,6 +1679,7 @@ namespace GPUParticlesKernel
 				if (arenaIdx < sidecarArenas_.size())
 					sidecarArenas_[arenaIdx].Free(a_rec.sidecarSlab);
 			}
+			ReleaseContactResources(a_rec);
 			subpoolArena_.Release(a_rec.subpool);
 			a_rec = {};
 			tokens_.RetireSlot(slot);
@@ -1260,9 +1691,14 @@ namespace GPUParticlesKernel
 		TwoLevelSlabAllocator slabAllocator_;
 		std::array<SidecarSlabArena, static_cast<size_t>(SidecarKind::Count)> sidecarArenas_{};
 		SubpoolArena subpoolArena_;
+		Tier1ContactArena contactArena_;
+		CollisionOverflowPolicy defaultOverflowPolicy_ = CollisionOverflowPolicy::PreemptThenReject;
+		uint64_t contactStateEpoch_ = 1ull;
+		ContactAdmissionTelemetry contactTelemetry_{};
 		TokenTable tokens_;
 		CommandQueue queue_;
 		std::vector<InstanceRecord> instances_;
+		std::vector<InstanceToken> lastContactRejectedTokens_;
 		std::vector<Command> scratchCommands_;
 		std::unordered_map<TagKey, uint32_t, TagKeyHash> tagIndex_;
 		std::unordered_map<ActiveEffectKey, uint32_t, ActiveEffectKeyHash> ownerIndex_;

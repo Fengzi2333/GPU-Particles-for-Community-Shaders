@@ -26,8 +26,8 @@ namespace GPUParticlesMesh
     struct FrozenPointInputs
     {
         Microsoft::WRL::ComPtr<ID3D11Buffer> constants;
-        // lights, list, grid, shadows, rooms, shadow texture. Missing shadow is neutral.
-        std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, 6> resources;
+        // lights, list, grid, shadows, rooms, shadow texture, extraLights, totalCount, owners.
+        std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, 9> resources;
         Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
         uint32_t frame = 0;
         bool uploaded = false;

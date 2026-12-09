@@ -9,7 +9,7 @@ namespace GPUParticlesRibbon
 	{
 		static constexpr UINT outputCount = D3D11_PS_CS_UAV_REGISTER_COUNT;
 		ID3D11DeviceContext* context;
-		Util::D3D11Bindings::SavedComputeBindings<5, 7, outputCount> compute;
+		Util::D3D11Bindings::SavedComputeBindings<5, 12, outputCount> compute;
 		std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, outputCount> pixelAliases;
 		Util::D3D11Bindings::SavedShaderResourceSlots views;
 

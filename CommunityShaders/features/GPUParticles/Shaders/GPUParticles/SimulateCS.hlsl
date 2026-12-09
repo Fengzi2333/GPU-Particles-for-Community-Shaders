@@ -108,20 +108,7 @@ cbuffer PerFrameCB : register(b1)
 	uint auxiliaryIndex;
 	if (GPUParticles_CrossIndex(slotIndex, auxiliaryIndex)) {
 		GPUParticles_CrossState state = GPUParticles_CrossStates[auxiliaryIndex];
-		if (state.valid != 0u) {
-			if (GPUParticles_CrossEmitter.modeParams.y == 0u) {
-				state.baseOrientation = GPUParticles_CrossEmitter.modeParams.x == 2u
-					? GPUParticles_CrossVelocityOrientation(particle.velocity, state.baseOrientation, GPUParticles_CrossEmitter.baseOrientation, GPUParticles_CrossEmitter.velocityParams.x, true)
-					: GPUParticles_CrossEmitter.baseOrientation;
-			}
-			state.angleRadians += state.angularVelocityRadians * deltaTime;
-			state.valid = all(isfinite(state.baseOrientation)) && isfinite(state.angleRadians);
-			if (state.valid != 0u) {
-				state.angleRadians = GPUParticles_CrossPhase(state.angleRadians);
-				state.valid = isfinite(state.angleRadians) && abs(state.angleRadians) <= 3.141593;
-			}
-			if (state.valid == 0u) state = (GPUParticles_CrossState)0;
-		}
+		GPUParticles_CrossSimulateState(state, GPUParticles_CrossEmitter, particle.velocity, deltaTime);
 		GPUParticles_CrossStates[auxiliaryIndex] = state;
 	}
 #endif

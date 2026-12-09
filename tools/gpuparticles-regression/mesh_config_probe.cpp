@@ -112,7 +112,7 @@ int main()
 		config.flipV = true; // Asset loader bakes UVs and regenerates tangent handedness once.
 		const auto gpu = BuildEmitterGpu(config, Quaternion{}, 5, 9, 100, 7, 0x123456789ABCDEF0ull, 17, 19);
 		Check(gpu.axisScale.w == 0, "baked FlipV applied a second time by draw metadata");
-		Check(sizeof(EmitterGpu) == 192 && sizeof(SurfaceGpu) == 112, "GPU metadata layout");
+		Check(sizeof(EmitterGpu) == 208 && sizeof(SurfaceGpu) == 112, "GPU metadata layout");
 		Check(gpu.states.x == 5 && gpu.states.y == 9 && gpu.states.z == 100 && gpu.states.w == 7, "GPU identity ranges");
 		Check(gpu.publication.x == 0x9ABCDEF0u && gpu.publication.y == 0x12345678u && gpu.publication.z == 17 && gpu.publication.w == 19, "full resource generation publication");
 		Check(std::abs(gpu.randomAnglesMax.x - gpu.randomAnglesMin.x - 12.566370614f) < .00001f, "random range independently wrapped");

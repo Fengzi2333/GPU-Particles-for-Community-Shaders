@@ -83,8 +83,11 @@ float4 GPUParticles_ShadeMesh(MeshRenderOutput input, bool rasterFront)
             SurfaceMetallicRoughness::Lobes bounceOnly = SurfaceMetallicRoughness::EvaluateIndirect(weights, meshBounce, 0.0f.xxx);
             color = Color::IrradianceToLinear(bounceOnly.diffuse) * Color::PBRLightingScale;
         } else {
+            EmitterRenderData render = emitterRenderData[input.emitterIndex];
+            uint3 receiverIdentity = uint3(input.emitterIndex, input.meshFlags.z,
+                GPUParticles_PackReceiverWord(render.lightParams.z));
             color=MeshEvaluateSurface(material,normal,view,input.positionWS,input.cameraWS,
-                emitterRenderData[input.emitterIndex].lightParams.y,SharedData::FrameCountAlwaysActive,meshBounce)+emission;
+                render.lightParams.y,SharedData::FrameCountAlwaysActive,receiverIdentity,meshBounce)+emission;
         }
     }
 #ifdef GPUPARTICLES_MESH_OPAQUE

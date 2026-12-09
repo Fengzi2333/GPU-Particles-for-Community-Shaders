@@ -373,7 +373,7 @@ int wmain(int argc, wchar_t** argv)
 	auto statesAfterEmit = ReadbackStructured<MeshStateGpu>(device.Get(), ctx.Get(), meshStateBuf.Get(), kMeshStateTotal);
 	uint32_t validAfterEmit = 0;
 	for (uint32_t i = kMeshAuxBase; i < kMeshAuxBase + 4u; ++i) {
-		if (statesAfterEmit[i].valid == 1u) {
+		if ((statesAfterEmit[i].valid & 1u) != 0u) {
 			++validAfterEmit;
 			const float qLen = std::sqrt(
 				statesAfterEmit[i].rotation[0] * statesAfterEmit[i].rotation[0] +

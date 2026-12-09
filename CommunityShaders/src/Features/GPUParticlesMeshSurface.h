@@ -111,18 +111,15 @@ namespace GPUParticlesMesh::NativeSurface
     /** @brief Frozen, original-emitter submission. All uploads precede the first main-depth write. */
     struct Packet
     {
-        uint32_t emitterIndex = 0, instances = 0;
+        uint32_t emitterIndex = 0, instances = 0, slotBase = 0, quota = 0;
         bool sceneDepth = true;
         std::unique_ptr<ConstantBuffer> emitter, geometryPublication;
-        winrt::com_ptr<ID3D11ShaderResourceView> entries;
     };
     /** @brief Native input snapshots and immutable draw packets, owned by one matched Mesh generation. */
     struct State
     {
         std::vector<Packet> packets;
         std::vector<Packet> dynamicPackets;
-        std::vector<std::unique_ptr<StructuredBuffer>> dynamicEntryBuffers;
-        std::vector<uint32_t> dynamicEntryCapacities;
         uint32_t activeDynamicPackets = 0;
         std::unique_ptr<ConstantBuffer> technique, material, geometry, permutation, emission;
         std::unique_ptr<ConstantBuffer> source, neutralSource, offSource, strictLights;
@@ -180,9 +177,6 @@ namespace GPUParticlesMesh::NativeSurface
             for (const auto& packet : dynamicPackets) for (const auto* constants : {packet.emitter.get(), packet.geometryPublication.get()}) {
                 if (!constants) continue;
                 D3D11_BUFFER_DESC desc{}; constants->CB()->GetDesc(&desc); bytes += desc.ByteWidth;
-            }
-            for (const uint32_t cap : dynamicEntryCapacities) {
-                bytes += uint64_t(cap) * sizeof(uint32_t);
             }
             for (auto* buffer : {camera.get(), shared.get(), features.get(), nativeTechniqueSnapshot.get()}) {
                 if (!buffer) continue;

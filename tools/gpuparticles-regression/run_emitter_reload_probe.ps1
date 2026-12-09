@@ -69,6 +69,7 @@ if (!$state) { $state = 'bool particlePoolRebuildPending = false;' }
 [IO.File]::WriteAllText("$build\emitter_reload_state.h", $state, (New-Object Text.UTF8Encoding($false)))
 New-Item -ItemType Directory -Path "$build\GPUParticles", "$build\Common" -Force | Out-Null
 Copy-Item "$cs\features\GPUParticles\Shaders\GPUParticles\EmitCS.hlsl" "$build\EmitCS.hlsl"
+Copy-Item "$cs\features\GPUParticles\Shaders\GPUParticles\EmitCommon.hlsli" "$build\GPUParticles\EmitCommon.hlsli"
 Copy-Item "$cs\features\GPUParticles\Shaders\GPUParticles\GPUParticles.hlsli" "$build\GPUParticles\GPUParticles.hlsli"
 Copy-Item "$cs\package\Shaders\Common\Random.hlsli" "$build\Common\Random.hlsli"
 [IO.File]::WriteAllText("$build\emitter_reload_under_test.h", $fixture, (New-Object Text.UTF8Encoding($false)))

@@ -1,8 +1,9 @@
 #ifndef GPUPARTICLES_MESH_NATIVE_RECEIVER_INCLUDED
 #define GPUPARTICLES_MESH_NATIVE_RECEIVER_INCLUDED
 #include "Common/LocalLightReceiver.hlsli"
+#include "GPUParticles/ParticleSceneLightContract.hlsli"
 
-// Exact ParticlePointDetail::Parameters, 192B; same frozen table/list/grid,
+// Exact ParticlePointDetail::Parameters, 208B; same frozen table/list/grid,
 // camera and raw CS frame as UpdatePointLighting. No new producer or clock.
 cbuffer MeshNativePointInputs : register(b10)
 {
@@ -12,10 +13,14 @@ cbuffer MeshNativePointInputs : register(b10)
     float4 MeshNativePointDepth;
     uint4 MeshNativePointCluster;
     uint4 MeshNativePointCounts;
+    uint4 MeshNativePointParticleLights; // x: maxGpuClustered, y: ownerCapacity, z: defaultPolicy, w: extraCount
 };
 StructuredBuffer<ParticlePointShadow> MeshNativePointShadows : register(t118);
 StructuredBuffer<ParticlePointRoom> MeshNativePointRooms : register(t119);
 Texture2DArray<float> MeshNativePointShadowMap : register(t120);
+StructuredBuffer<LightLimitFix::Light> MeshNativeExtraLights : register(t121);
+StructuredBuffer<uint> MeshNativeLightTotalCount : register(t122);
+StructuredBuffer<GPUParticles_SceneLightOwner> MeshNativeLightOwners : register(t123);
 SamplerState MeshNativePointSampler : register(s3);
 
 namespace MeshNativeReceiver
@@ -23,10 +28,14 @@ namespace MeshNativeReceiver
 struct State
 {
     uint count;
+    uint primaryCount;
     uint gridCount;
     uint offset;
+    uint gpuTotal;
+    uint extraCount;
     bool clustered;
     uint4 rooms;
+    GPUParticles_LightReceiverIdentity receiver;
 };
 // Adapt the frozen camera into the existing native cluster-index contract.
 // If its grid constants do not match the current native mapping, traverse the
@@ -50,16 +59,23 @@ bool Cluster(float3 absolute, uint gridCapacity, out uint index)
     if (any(uv<=0) || any(uv>=1)) return false;
     return LightLimitFix::GetClusterIndex(uv,view.z,index) && index<gridCapacity;
 }
-State Prepare(float3 absolute, bool authorized)
+State Prepare(float3 absolute, uint3 receiverIdentity, bool authorized)
 {
     State state=(State)0;
+    state.receiver.particleSlot=receiverIdentity.x;
+    state.receiver.emitterIndex=receiverIdentity.y;
+    GPUParticles_DecodeReceiverWord(receiverIdentity.z, state.receiver.policy, state.receiver.receiveChannelMask);
+    state.receiver.flags=3u | 4u;
     if (!authorized || MeshNativePointCounts.w!=SharedData::FrameCountAlwaysActive ||
-        MeshNativePointCounts.w!=MeshSurfaceSourcePublication.y || MeshNativePointCounts.x>1024 ||
-        MeshNativePointCluster.w>MeshNativePointCounts.x || !all(isfinite(absolute)) ||
-        !all(isfinite(MeshNativePointCamera))) return state;
+        MeshNativePointCounts.w!=MeshSurfaceSourcePublication.y || MeshNativePointCluster.w>1024u ||
+        !all(isfinite(absolute)) || !all(isfinite(MeshNativePointCamera))) return state;
     uint lightCount,lightStride; LightLimitFix::lights.GetDimensions(lightCount,lightStride);
+    uint extraLightCount,extraLightStride; MeshNativeExtraLights.GetDimensions(extraLightCount,extraLightStride);
     uint roomCount,roomStride; MeshNativePointRooms.GetDimensions(roomCount,roomStride);
-    if (lightStride!=80 || MeshNativePointCounts.x>lightCount ||
+    uint gpuTotal=GPUParticles_EffectiveClusteredLights(MeshNativePointCluster.w,MeshNativePointParticleLights.x,MeshNativeLightTotalCount);
+    uint extraCount=MeshNativePointParticleLights.w;
+    if (lightStride!=80 || gpuTotal>lightCount ||
+        (extraCount!=0 && (extraLightStride!=80 || extraCount>extraLightCount)) ||
         (MeshNativePointCounts.y!=0 && (roomStride!=96 || MeshNativePointCounts.y>roomCount))) return state;
     // Spatial receiver union, including every overlapping box. Unknown/no box
     // retains the existing provisional no-extra-rejection policy, not all bits.
@@ -78,44 +94,62 @@ State Prepare(float3 absolute, bool authorized)
     if (clustered) {
         // Index validation only, not a second light/BRDF loop. Decide fallback
         // before accumulating any contribution, so a bad list cannot lose lamps.
-        // Indices >= MeshNativePointCluster.w belong to GPU-injected particle lights
-        // appended after the CPU snapshot; Load() skips them without degrading to O(N).
         [loop] for (uint i=0;i<grid.lightCount;++i) {
             uint tableIndex=LightLimitFix::lightList[grid.offset+i];
-            if (tableIndex>=1024) { clustered=false; break; }
+            if (tableIndex>=1024u) { clustered=false; break; }
         }
     }
     state.clustered=clustered;
     state.gridCount=clustered ? grid.lightCount : 0;
     state.offset=clustered ? grid.offset : 0;
-    state.count=clustered ? grid.lightCount+MeshNativePointCounts.x-MeshNativePointCluster.w : MeshNativePointCounts.x;
+    state.gpuTotal=gpuTotal;
+    state.extraCount=extraCount;
+    state.primaryCount=clustered ? grid.lightCount : gpuTotal;
+    state.count=state.primaryCount+extraCount;
     return state;
 }
-bool Load(State state, uint iteration, out uint tableIndex, out LightLimitFix::Light light)
+bool Load(State state, uint iteration, out uint tableIndex, out LightLimitFix::Light light, out uint shadowIndex)
 {
-    tableIndex=0; light=(LightLimitFix::Light)0;
+    tableIndex=0; light=(LightLimitFix::Light)0; shadowIndex=0xFFFFFFFFu;
     if (iteration>=state.count) return false;
-    tableIndex=state.clustered ? (iteration<state.gridCount ? LightLimitFix::lightList[state.offset+iteration] :
-        MeshNativePointCluster.w+iteration-state.gridCount) : iteration;
-    if (state.clustered && iteration<state.gridCount && tableIndex>=MeshNativePointCluster.w) return false;
-    if (tableIndex>=MeshNativePointCounts.x || tableIndex>=1024) return false;
-    light=LightLimitFix::lights[tableIndex];
+    bool isParticleLight=false;
+    if (iteration<state.primaryCount) {
+        tableIndex=state.clustered ? LightLimitFix::lightList[state.offset+iteration] : iteration;
+        if (tableIndex>=state.gpuTotal || tableIndex>=1024u) return false;
+        if (tableIndex>=MeshNativePointCluster.w) {
+            if (!GPUParticles_AcceptSceneLight(tableIndex,state.receiver,MeshNativePointParticleLights.y,MeshNativeLightOwners)) return false;
+            isParticleLight=true;
+            shadowIndex=0xFFFFFFFFu;
+        } else {
+            if (!GPUParticles_AcceptEngineLight(state.receiver)) return false;
+            shadowIndex=tableIndex;
+        }
+        light=LightLimitFix::lights[tableIndex];
+    } else {
+        if (!GPUParticles_AcceptEngineLight(state.receiver)) return false;
+        uint extraIdx=iteration-state.primaryCount;
+        if (extraIdx>=state.extraCount) return false;
+        light=MeshNativeExtraLights[extraIdx];
+        shadowIndex=MeshNativePointCluster.w+extraIdx;
+        tableIndex=shadowIndex;
+    }
     if ((light.lightFlags&LightLimitFix::LightFlags::Disabled)!=0 || !all(isfinite(light.color)) ||
         !all(isfinite(light.positionWS)) || !isfinite(light.radius) || light.radius<=0 ||
         !isfinite(light.fade) || light.fade<=0 || !isfinite(light.invRadius) || light.invRadius<0 ||
         !isfinite(light.sizeBias) || light.sizeBias<0 || !isfinite(light.fadeZone) || light.fadeZone<0) return false;
-    if ((light.lightFlags&LightLimitFix::LightFlags::PortalStrict)!=0 && any(state.rooms!=0) && !any((state.rooms&light.roomFlags)!=0)) return false;
+    if (!isParticleLight && (light.lightFlags&LightLimitFix::LightFlags::PortalStrict)!=0 && any(state.rooms!=0) && !any((state.rooms&light.roomFlags)!=0)) return false;
     // Frozen light positions are relative to PointCamera, not this draw's eye.
     light.positionWS.xyz+=MeshNativePointCamera.xyz-FrameBuffer::CameraPosAdjust.xyz;
     return all(isfinite(light.positionWS));
 }
-float Shadow(uint tableIndex, float3 absolute)
+float Shadow(uint shadowIndex, float3 absolute)
 {
+    if (shadowIndex==0xFFFFFFFFu) return 1;
     uint count,stride; MeshNativePointShadows.GetDimensions(count,stride);
-    if (stride!=96 || tableIndex>=count) return 1;
-    ParticlePointShadow shadow=MeshNativePointShadows[tableIndex];
+    if (stride!=96 || shadowIndex>=count) return 1;
+    ParticlePointShadow shadow=MeshNativePointShadows[shadowIndex];
     if (!all(isfinite(shadow.parameters))) return 1;
-    return LocalLightReceiver::Shadow(tableIndex,absolute,MeshNativePointShadows,MeshNativePointShadowMap,
+    return LocalLightReceiver::Shadow(shadowIndex,absolute,MeshNativePointShadows,MeshNativePointShadowMap,
         MeshNativePointSampler,MeshNativePointCounts.w);
 }
 }

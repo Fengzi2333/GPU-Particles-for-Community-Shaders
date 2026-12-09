@@ -13,10 +13,9 @@ SamplerState SampColorSampler : register(s0);
 #include "GPUParticles/ParticleSceneFog.hlsli"
 
 #if defined(LIGHT_LIMIT_FIX)
-#include "LightLimitFix/LightLimitFix.hlsli"
-#if defined(ISL)
-#include "InverseSquareLighting/InverseSquareLighting.hlsli"
-#endif
+#define GPUPARTICLES_POINT_VOLUME
+#include "GPUParticles/PointLighting.hlsli"
+#undef GPUPARTICLES_POINT_VOLUME
 #endif
 
 #if defined(GPUPARTICLES_TRANSPARENT_MOTION) && GPUPARTICLES_TRANSPARENT_MOTION == 1 && !defined(GPUPARTICLES_CLIP_PROBE)
@@ -76,65 +75,6 @@ float SampleVolumeDensitySafe(float3 uvw, GPUParticlesVolumeMetadata m)
 		return 0.0f;
 	return max(0.0f, volumeDensity.SampleLevel(GPUParticles_MaterialSampler, GPUParticles_VolumeAtlasUVW(uvw, m), 0));
 }
-
-#if defined(LIGHT_LIMIT_FIX)
-float3 VolumeGatherSpatialPointLighting(float3 sampleWS, float2 screenUV, float3 cameraPosWS, out float3 dominantPointDirWS, out bool hasPointDir)
-{
-	dominantPointDirWS = float3(0.0f, 0.0f, 1.0f);
-	hasPointDir = false;
-	const float3 relPos = sampleWS - cameraPosWS;
-	const float3 viewPos = FrameBuffer::WorldToView(relPos);
-	uint clusterIndex = 0u;
-	if (!LightLimitFix::GetClusterIndex(screenUV, viewPos.z, clusterIndex))
-		return 0.0f.xxx;
-
-	const uint gridCount = LightLimitFix::lightGrid[clusterIndex].lightCount;
-	const uint lightOffset = LightLimitFix::lightGrid[clusterIndex].offset;
-	float3 accum = 0.0f.xxx;
-	float3 weightedDir = 0.0f.xxx;
-	[loop] for (uint i = 0u; i < gridCount; ++i)
-	{
-		const uint lightIdx = LightLimitFix::lightList[lightOffset + i];
-		const LightLimitFix::Light light = LightLimitFix::lights[lightIdx];
-		if ((light.lightFlags & LightLimitFix::LightFlags::Disabled) != 0u)
-			continue;
-		if (!isfinite(light.radius) || light.radius <= 0.0f || !isfinite(light.fade) || light.fade <= 0.0f)
-			continue;
-
-		const float3 toLight = light.positionWS.xyz - relPos;
-		const float dist = length(toLight);
-		if (!isfinite(dist) || dist <= 1e-4f || dist >= light.radius)
-			continue;
-
-#if defined(ISL)
-		LightLimitFix::Light evalLight = light;
-		evalLight.invRadius = rcp(evalLight.radius);
-		evalLight.sizeBias = max(isfinite(evalLight.sizeBias) ? evalLight.sizeBias : 0.0f, 1e-4f);
-		if (!isfinite(evalLight.fadeZone) || evalLight.fadeZone < 0.0f)
-			continue;
-		const float atten = InverseSquareLighting::GetAttenuation(dist, evalLight);
-		if (atten < 1e-5f)
-			continue;
-#else
-		const float factor = saturate(dist * light.invRadius);
-		if (factor >= 1.0f)
-			continue;
-		const float atten = 1.0f - factor * factor;
-#endif
-		const bool isLinear = (light.lightFlags & LightLimitFix::LightFlags::Linear) != 0u;
-		const float3 contrib = Color::PointLight(light.color.xyz, isLinear) * atten * light.fade * Color::VanillaNormalization() * 0.25f;
-		accum += contrib;
-		const float lum = dot(contrib, float3(0.2126f, 0.7152f, 0.0722f));
-		weightedDir += (toLight / dist) * lum;
-	}
-	const float dirLenSq = dot(weightedDir, weightedDir);
-	if (dirLenSq > 1e-8f) {
-		dominantPointDirWS = weightedDir * rsqrt(dirLenSq);
-		hasPointDir = true;
-	}
-	return accum;
-}
-#endif
 
 float4 GPUParticles_ShadeVolume(VolumeVSOutput input
 #ifdef GPUPARTICLES_VOLUME_MOTION
@@ -227,7 +167,14 @@ float4 GPUParticles_ShadeVolume(VolumeVSOutput input
 	if (isLit) {
 		const ParticleLightingTerms terms = GPUParticles_GatherLightingTerms(p.position, volumeEye.xyz, input.position.xy, r.lightParams.y);
 #if defined(LIGHT_LIMIT_FIX)
-		pointLight = VolumeGatherSpatialPointLighting(rayMidWS, screenUV, volumeEye.xyz, dominantPointDirWS, hasPointDir);
+		{
+			GPUParticles_LightReceiverIdentity receiver = (GPUParticles_LightReceiverIdentity)0;
+			receiver.emitterIndex = m.slots.z;
+			receiver.particleSlot = slot;
+			GPUParticles_DecodeReceiverWord(GPUParticles_PackReceiverWord(r.lightParams.z), receiver.policy, receiver.receiveChannelMask);
+			receiver.flags = 3u | 4u;
+			pointLight = GPUParticles_GatherPointLighting(rayMidWS, receiver, dominantPointDirWS, hasPointDir);
+		}
 #else
 		pointLight = volumePointLighting[slot].rgb;
 #endif

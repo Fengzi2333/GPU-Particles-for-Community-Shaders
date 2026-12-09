@@ -96,6 +96,57 @@ float3 GPUParticles_CrossOffset(float3 scale, float size, float theta, float pha
 	sincos(phase, s, c);
 	return float3(p.x * c - p.y * s, p.x * s + p.y * c, p.z);
 }
+bool GPUParticles_CrossStateIndex(GPUParticles_CrossEmitterData ce, uint slot, uint stateCount, out uint index)
+{
+	index = 0u;
+	if (ce.modeParams.x == 0xFFFFFFFFu || ce.modeParams.z == 0u ||
+		slot < ce.stateParams.z || slot - ce.stateParams.z >= ce.stateParams.y)
+		return false;
+	index = ce.stateParams.x + (slot - ce.stateParams.z);
+	return index >= ce.stateParams.x && index < stateCount;
+}
+#ifdef __GPUPARTICLES_HLSLI__
+GPUParticles_CrossState GPUParticles_CrossBirthState(GPUParticles_CrossEmitterData ce, float3 velocity, uint seed, float preSimulationTime)
+{
+	GPUParticles_CrossState state = (GPUParticles_CrossState)0;
+	state.baseOrientation = ce.baseOrientation;
+	if (ce.modeParams.x == 2u) {
+		state.baseOrientation = GPUParticles_CrossVelocityOrientation(
+			velocity, state.baseOrientation, state.baseOrientation, ce.velocityParams.x, false);
+	}
+	uint crossSeed = seed ^ 0xB5297A4Du;
+	state.angleRadians = ce.layoutAngles.z + lerp(ce.rotationRanges.x, ce.rotationRanges.y, GPUParticles_Rand(crossSeed));
+	state.angularVelocityRadians = lerp(ce.rotationRanges.z, ce.rotationRanges.w, GPUParticles_Rand(crossSeed));
+	float safePreTime = isfinite(preSimulationTime) ? preSimulationTime : 0.0;
+	state.angleRadians += state.angularVelocityRadians * safePreTime;
+	state.valid = all(isfinite(state.baseOrientation)) && isfinite(state.angleRadians) && isfinite(state.angularVelocityRadians);
+	if (state.valid != 0u) {
+		state.angleRadians = GPUParticles_CrossPhase(state.angleRadians);
+		state.valid = isfinite(state.angleRadians) && abs(state.angleRadians) <= 3.141593;
+	}
+	if (state.valid == 0u)
+		state = (GPUParticles_CrossState)0;
+	return state;
+}
+void GPUParticles_CrossSimulateState(inout GPUParticles_CrossState state, GPUParticles_CrossEmitterData ce, float3 velocity, float deltaTime)
+{
+	if (state.valid == 0u)
+		return;
+	if (ce.modeParams.y == 0u) {
+		state.baseOrientation = ce.modeParams.x == 2u
+			? GPUParticles_CrossVelocityOrientation(velocity, state.baseOrientation, ce.baseOrientation, ce.velocityParams.x, true)
+			: ce.baseOrientation;
+	}
+	state.angleRadians += state.angularVelocityRadians * deltaTime;
+	state.valid = all(isfinite(state.baseOrientation)) && isfinite(state.angleRadians);
+	if (state.valid != 0u) {
+		state.angleRadians = GPUParticles_CrossPhase(state.angleRadians);
+		state.valid = isfinite(state.angleRadians) && abs(state.angleRadians) <= 3.141593;
+	}
+	if (state.valid == 0u)
+		state = (GPUParticles_CrossState)0;
+}
+#endif
 #ifdef GPUPARTICLES_CROSS_UPDATE
 RWStructuredBuffer<GPUParticles_CrossState> GPUParticles_CrossStates : register(u3);
 cbuffer CrossEmitterCB : register(b2)
@@ -106,13 +157,7 @@ bool GPUParticles_CrossIndex(uint slot, out uint index)
 {
 	uint count, stride;
 	GPUParticles_CrossStates.GetDimensions(count, stride);
-	index = 0;
-	if (slot < GPUParticles_CrossEmitter.stateParams.z ||
-		slot - GPUParticles_CrossEmitter.stateParams.z >= GPUParticles_CrossEmitter.stateParams.y)
-		return false;
-	index = GPUParticles_CrossEmitter.stateParams.x + (slot - GPUParticles_CrossEmitter.stateParams.z);
-	return index >= GPUParticles_CrossEmitter.stateParams.x && index < count &&
-	       GPUParticles_CrossEmitter.modeParams.z > 0;
+	return GPUParticles_CrossStateIndex(GPUParticles_CrossEmitter, slot, count, index);
 }
 #endif
 #endif

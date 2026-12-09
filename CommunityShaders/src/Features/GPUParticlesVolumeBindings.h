@@ -13,8 +13,10 @@ namespace GPUParticlesVolume
 		using Ptr = Microsoft::WRL::ComPtr<T>;
 		ID3D11DeviceContext* context;
 		std::array<Ptr<ID3D11ShaderResourceView>, 8> resources;
+		std::array<Ptr<ID3D11ShaderResourceView>, 9> pointResources;
 		std::array<Ptr<ID3D11ShaderResourceView>, 4> vertexResources;
 		Ptr<ID3D11Buffer> constant;
+		Ptr<ID3D11Buffer> pointConstant;
 		Ptr<ID3D11Buffer> vertexConstant;
 		Ptr<ID3D11SamplerState> sampler;
 		Ptr<ID3D11VertexShader> vertex;
@@ -46,8 +48,10 @@ namespace GPUParticlesVolume
 		explicit Bindings(ID3D11DeviceContext* c) : context(c)
 		{
 			for (UINT i = 0; i < 8; ++i) c->PSGetShaderResources(i >= 6 ? i + 10 : i, 1, resources[i].GetAddressOf());
+			c->PSGetShaderResources(60, 9, pointResources[0].GetAddressOf());
 			for (UINT i = 0; i < 4; ++i) c->VSGetShaderResources(i, 1, vertexResources[i].GetAddressOf());
 			c->PSGetConstantBuffers(2, 1, constant.GetAddressOf());
+			c->PSGetConstantBuffers(7, 1, pointConstant.GetAddressOf());
 			c->VSGetConstantBuffers(0, 1, vertexConstant.GetAddressOf());
 			c->PSGetSamplers(1, 1, sampler.GetAddressOf());
 			ID3D11ClassInstance* instances[256]{};
@@ -84,12 +88,17 @@ namespace GPUParticlesVolume
 				auto* resource = resources[i].Get();
 				context->PSSetShaderResources(i >= 6 ? i + 10 : i, 1, &resource);
 			}
+			std::array<ID3D11ShaderResourceView*, 9> rawPoint{};
+			for (size_t i = 0; i < 9; ++i) rawPoint[i] = pointResources[i].Get();
+			context->PSSetShaderResources(60, 9, rawPoint.data());
 			for (UINT i = 0; i < 4; ++i) {
 				auto* resource = vertexResources[i].Get();
 				context->VSSetShaderResources(i, 1, &resource);
 			}
 			auto* cb = constant.Get();
 			context->PSSetConstantBuffers(2, 1, &cb);
+			auto* pcb = pointConstant.Get();
+			context->PSSetConstantBuffers(7, 1, &pcb);
 			auto* vcb = vertexConstant.Get();
 			context->VSSetConstantBuffers(0, 1, &vcb);
 			auto* sm = sampler.Get();
