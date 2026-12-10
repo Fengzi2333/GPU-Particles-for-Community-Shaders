@@ -88,6 +88,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	DirectionalTransmittance,
 	EnableParticleSceneLighting,
 	MaxParticleSceneLights,
+	SceneProxyTemporalWeight,
 	EnableScreenSpaceBounce,
 	TransparentMotionVectors,
 	FrustumCulling,
@@ -2082,53 +2083,87 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	parsed.sceneLight.lightSize = std::clamp(GetIniFloat(ini, "Lighting", "LightSize", parsed.sceneLight.lightSize), 0.01f, 50.0f);
 	parsed.sceneLight.fadeZoneOverride = std::max(GetIniFloat(ini, "Lighting", "LightFadeZone", parsed.sceneLight.fadeZoneOverride), 0.0f);
 	parsed.sceneLight.sizeBiasOverride = std::max(GetIniFloat(ini, "Lighting", "LightSizeBias", parsed.sceneLight.sizeBiasOverride), 0.0f);
-	if (const char* receiveVal = ini.GetValue("Lighting", "ReceiveParticleLights")) {
-		if (EqualsIgnoreCase(receiveVal, "OtherEmitters") || EqualsIgnoreCase(receiveVal, "Other")) {
-			parsed.sceneLight.receiveParticleLights = 0u;
-		} else if (EqualsIgnoreCase(receiveVal, "All")) {
-			parsed.sceneLight.receiveParticleLights = 1u;
-		} else if (EqualsIgnoreCase(receiveVal, "Off") || EqualsIgnoreCase(receiveVal, "None") || EqualsIgnoreCase(receiveVal, "false") || EqualsIgnoreCase(receiveVal, "0")) {
-			parsed.sceneLight.receiveParticleLights = 2u;
-		} else {
-			logger::warn("[GPU Particles] Emitter '{}': [Lighting] ReceiveParticleLights='{}' must be OtherEmitters, All, or Off; using OtherEmitters", parsed.fileName, receiveVal);
-			parsed.sceneLight.receiveParticleLights = 0u;
+	auto stripInlineCommentAndTrim = [](const char* val) -> std::string {
+		if (!val) return {};
+		std::string s(val);
+		if (const size_t commentPos = s.find_first_of(";#"); commentPos != std::string::npos)
+			s.erase(commentPos);
+		const size_t trimBegin = s.find_first_not_of(" \t\r\n");
+		if (trimBegin == std::string::npos) return {};
+		const size_t trimEnd = s.find_last_not_of(" \t\r\n");
+		return s.substr(trimBegin, trimEnd - trimBegin + 1);
+	};
+	if (const char* receiveValRaw = ini.GetValue("Lighting", "ReceiveParticleLights")) {
+		const std::string receiveVal = stripInlineCommentAndTrim(receiveValRaw);
+		if (!receiveVal.empty()) {
+			if (EqualsIgnoreCase(receiveVal.c_str(), "OtherEmitters") || EqualsIgnoreCase(receiveVal.c_str(), "Other")) {
+				parsed.sceneLight.receiveParticleLights = 0u;
+			} else if (EqualsIgnoreCase(receiveVal.c_str(), "All")) {
+				parsed.sceneLight.receiveParticleLights = 1u;
+			} else if (EqualsIgnoreCase(receiveVal.c_str(), "Off") || EqualsIgnoreCase(receiveVal.c_str(), "None") || EqualsIgnoreCase(receiveVal.c_str(), "false") || EqualsIgnoreCase(receiveVal.c_str(), "0")) {
+				parsed.sceneLight.receiveParticleLights = 2u;
+			} else {
+				logger::warn("[GPU Particles] Emitter '{}': [Lighting] ReceiveParticleLights='{}' must be OtherEmitters, All, or Off; using OtherEmitters", parsed.fileName, receiveValRaw);
+				parsed.sceneLight.receiveParticleLights = 0u;
+			}
 		}
 	}
 	auto parseMask = [&](const char* val, uint32_t fallback, const char* keyName) -> uint32_t {
-		if (!val) return fallback;
-		std::string trimmed(val);
-		trimmed.erase(0, trimmed.find_first_not_of(" \t\r\n"));
-		if (!trimmed.empty()) trimmed.erase(trimmed.find_last_not_of(" \t\r\n") + 1);
-		if (trimmed.empty()) return fallback;
-		if (EqualsIgnoreCase(trimmed.c_str(), "all")) return 0xFFu;
-		if (EqualsIgnoreCase(trimmed.c_str(), "none") || EqualsIgnoreCase(trimmed.c_str(), "off")) return 0x00u;
-		if (EqualsIgnoreCase(trimmed.c_str(), "engine")) return 0x01u;
-		if (EqualsIgnoreCase(trimmed.c_str(), "default") || EqualsIgnoreCase(trimmed.c_str(), "particle")) return 0x02u;
-		if (EqualsIgnoreCase(trimmed.c_str(), "fire")) return 0x04u;
-		if (EqualsIgnoreCase(trimmed.c_str(), "frost")) return 0x08u;
-		if (EqualsIgnoreCase(trimmed.c_str(), "magic")) return 0x10u;
-		char* end = nullptr;
-		errno = 0;
-		unsigned long parsedNum = std::strtoul(trimmed.c_str(), &end, 0);
-		if (end != trimmed.c_str() && *end == '\0' && errno != ERANGE && parsedNum <= 0xFFul)
-			return static_cast<uint32_t>(parsedNum);
-		logger::warn("[GPU Particles] Emitter '{}': [Lighting] {}='{}' invalid (expected 0..255, 0x00..0xFF, or channel name); using 0x{:02X}", parsed.fileName, keyName, val, fallback);
-		return fallback;
+		const std::string cleaned = stripInlineCommentAndTrim(val);
+		if (cleaned.empty()) return fallback;
+		uint32_t mask = 0u;
+		size_t pos = 0;
+		while (pos < cleaned.size()) {
+			size_t sep = cleaned.find_first_of("|,+", pos);
+			if (sep == std::string::npos) sep = cleaned.size();
+			std::string tok = cleaned.substr(pos, sep - pos);
+			const size_t tFirst = tok.find_first_not_of(" \t\r\n");
+			if (tFirst != std::string::npos) {
+				const size_t tLast = tok.find_last_not_of(" \t\r\n");
+				tok = tok.substr(tFirst, tLast - tFirst + 1);
+				if (EqualsIgnoreCase(tok.c_str(), "all")) mask |= 0xFFu;
+				else if (EqualsIgnoreCase(tok.c_str(), "none") || EqualsIgnoreCase(tok.c_str(), "off")) mask |= 0x00u;
+				else if (EqualsIgnoreCase(tok.c_str(), "point") || EqualsIgnoreCase(tok.c_str(), "engine") || EqualsIgnoreCase(tok.c_str(), "scene")) mask |= 0x01u;
+				else if (EqualsIgnoreCase(tok.c_str(), "particle") || EqualsIgnoreCase(tok.c_str(), "default")) mask |= 0x02u;
+				else if (EqualsIgnoreCase(tok.c_str(), "fire") || EqualsIgnoreCase(tok.c_str(), "custom1") || EqualsIgnoreCase(tok.c_str(), "ch2")) mask |= 0x04u;
+				else if (EqualsIgnoreCase(tok.c_str(), "frost") || EqualsIgnoreCase(tok.c_str(), "custom2") || EqualsIgnoreCase(tok.c_str(), "ch3")) mask |= 0x08u;
+				else if (EqualsIgnoreCase(tok.c_str(), "magic") || EqualsIgnoreCase(tok.c_str(), "custom3") || EqualsIgnoreCase(tok.c_str(), "ch4")) mask |= 0x10u;
+				else if (EqualsIgnoreCase(tok.c_str(), "custom4") || EqualsIgnoreCase(tok.c_str(), "ch5")) mask |= 0x20u;
+				else if (EqualsIgnoreCase(tok.c_str(), "custom5") || EqualsIgnoreCase(tok.c_str(), "ch6")) mask |= 0x40u;
+				else if (EqualsIgnoreCase(tok.c_str(), "custom6") || EqualsIgnoreCase(tok.c_str(), "ch7")) mask |= 0x80u;
+				else {
+					char* end = nullptr;
+					errno = 0;
+					unsigned long parsedNum = std::strtoul(tok.c_str(), &end, 0);
+					if (end != tok.c_str() && *end == '\0' && errno != ERANGE && parsedNum <= 0xFFul) {
+						mask |= static_cast<uint32_t>(parsedNum);
+					} else {
+						logger::warn("[GPU Particles] Emitter '{}': [Lighting] {} token '{}' invalid (expected channel name, 0..255, or 0x00..0xFF); using 0x{:02X}", parsed.fileName, keyName, tok, fallback);
+						return fallback;
+					}
+				}
+			}
+			pos = sep + 1;
+		}
+		return mask & 0xFFu;
 	};
 	parsed.sceneLight.emitLightChannel = parseMask(ini.GetValue("Lighting", "EmitLightChannel"), parsed.sceneLight.emitLightChannel, "EmitLightChannel");
 	parsed.sceneLight.receiveLightMask = parseMask(ini.GetValue("Lighting", "ReceiveLightMask"), parsed.sceneLight.receiveLightMask, "ReceiveLightMask");
-	if (const char* cacheVal = ini.GetValue("Lighting", "LightCacheMode")) {
-		if (EqualsIgnoreCase(cacheVal, "Auto")) {
-			parsed.sceneLight.lightCacheMode = 0u;
-		} else if (EqualsIgnoreCase(cacheVal, "FrustumProxy") || EqualsIgnoreCase(cacheVal, "Proxy")) {
-			parsed.sceneLight.lightCacheMode = 1u;
-		} else if (EqualsIgnoreCase(cacheVal, "VertexDirect") || EqualsIgnoreCase(cacheVal, "Vertex")) {
-			parsed.sceneLight.lightCacheMode = 2u;
-		} else if (EqualsIgnoreCase(cacheVal, "LocalAtlas") || EqualsIgnoreCase(cacheVal, "Atlas")) {
-			parsed.sceneLight.lightCacheMode = 3u;
-		} else {
-			logger::warn("[GPU Particles] Emitter '{}': [Lighting] LightCacheMode='{}' invalid; using Auto", parsed.fileName, cacheVal);
-			parsed.sceneLight.lightCacheMode = 0u;
+	if (const char* cacheValRaw = ini.GetValue("Lighting", "LightCacheMode")) {
+		const std::string cacheVal = stripInlineCommentAndTrim(cacheValRaw);
+		if (!cacheVal.empty()) {
+			if (EqualsIgnoreCase(cacheVal.c_str(), "Auto")) {
+				parsed.sceneLight.lightCacheMode = 0u;
+			} else if (EqualsIgnoreCase(cacheVal.c_str(), "FrustumProxy") || EqualsIgnoreCase(cacheVal.c_str(), "Proxy")) {
+				parsed.sceneLight.lightCacheMode = 1u;
+			} else if (EqualsIgnoreCase(cacheVal.c_str(), "VertexDirect") || EqualsIgnoreCase(cacheVal.c_str(), "Vertex")) {
+				parsed.sceneLight.lightCacheMode = 2u;
+			} else if (EqualsIgnoreCase(cacheVal.c_str(), "LocalAtlas") || EqualsIgnoreCase(cacheVal.c_str(), "Atlas")) {
+				parsed.sceneLight.lightCacheMode = 3u;
+			} else {
+				logger::warn("[GPU Particles] Emitter '{}': [Lighting] LightCacheMode='{}' invalid; using Auto", parsed.fileName, cacheValRaw);
+				parsed.sceneLight.lightCacheMode = 0u;
+			}
 		}
 	}
 	if (const char* wrapVal = ini.GetValue("Lighting", "DirWrap")) {
@@ -3385,6 +3420,7 @@ void GPUParticles::UploadEmitterRenderData(const ParticleLighting::Frame& frame)
 
 	for (uint32_t index = 0; index < staticCount; ++index) {
 		const auto& definition = emitters[index];
+		const uint32_t localAtlasSlotPlusOne = index < instanceLocalAtlasSlotPlusOne.size() ? instanceLocalAtlasSlotPlusOne[index] : 0u;
 		emitterRenderDataScratch[index].lightParams = float4(
 			frame.EffectiveLit(definition.litAmount),
 			frame.directionalShadow.available ? 1.0f : 0.0f,
@@ -3394,7 +3430,8 @@ void GPUParticles::UploadEmitterRenderData(const ParticleLighting::Frame& frame)
 				definition.sceneLight.emitLight,
 				definition.renderMode == RenderMode::Mesh,
 				definition.litAmount > 0.0f,
-				definition.sceneLight.receiveLightMask),
+				definition.sceneLight.receiveLightMask,
+				localAtlasSlotPlusOne),
 			0.0f);
 		emitterRenderDataScratch[index].materialParams.w = definition.sceneLight.dirWrap;
 	}
@@ -3403,6 +3440,8 @@ void GPUParticles::UploadEmitterRenderData(const ParticleLighting::Frame& frame)
 	}
 	for (const auto& participant : dynamicRenderParticipants) {
 		if (participant.globalInstanceId < totalCount) {
+			const uint32_t localAtlasSlotPlusOne = participant.globalInstanceId < instanceLocalAtlasSlotPlusOne.size() ?
+				instanceLocalAtlasSlotPlusOne[participant.globalInstanceId] : 0u;
 			emitterRenderDataScratch[participant.globalInstanceId].lightParams = float4(
 				frame.EffectiveLit(participant.litAmount),
 				frame.directionalShadow.available ? 1.0f : 0.0f,
@@ -3412,7 +3451,8 @@ void GPUParticles::UploadEmitterRenderData(const ParticleLighting::Frame& frame)
 					participant.emitsLight,
 					participant.renderMode == static_cast<uint32_t>(RenderMode::Mesh),
 					participant.litAmount > 0.0f,
-					participant.receiveLightMask),
+					participant.receiveLightMask,
+					localAtlasSlotPlusOne),
 				0.0f);
 			emitterRenderDataScratch[participant.globalInstanceId].materialParams.w = participant.dirWrap;
 		}
@@ -3651,6 +3691,29 @@ void GPUParticles::DrawSettings()
 	if (ImGui::SliderInt(T(TKEY("max_scene_lights"), "Max Particle Scene Lights"), &maxSceneLights, 0, 256)) {
 		settings.MaxParticleSceneLights = static_cast<uint32_t>(std::clamp(maxSceneLights, 0, 256));
 	}
+	ImGui::SliderFloat(T(TKEY("scene_proxy_temporal_weight"), "Scene Light Proxy Temporal Smoothing"), &settings.SceneProxyTemporalWeight, 0.0f, 0.90f, "%.2f");
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("scene_proxy_temporal_weight_tooltip"), "Blends the scene point-light 3D proxy with reprojected previous-frame irradiance (0 disables temporal smoothing)."));
+	}
+	{
+		const char* proxyDebugLabels[] = {
+			"Off",
+			"Proxy Irradiance Only",
+			"Routing Path Colors",
+			"Temporal Reprojection"
+		};
+		int proxyDbg = static_cast<int>(std::min(lightProxyDebugMode, 3u));
+		if (ImGui::Combo(T(TKEY("light_proxy_debug_view"), "Light Proxy Debug View"), &proxyDbg, proxyDebugLabels, 4)) {
+			lightProxyDebugMode = static_cast<uint32_t>(std::clamp(proxyDbg, 0, 3));
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("light_proxy_debug_view_tooltip"),
+				"Session-only visualization for sprite/Cross/Ribbon point lighting.\n"
+				"- Proxy Irradiance Only: shows direct local proxy + VS Seg C without sun/ambient/emissive/T5 bounce.\n"
+				"- Routing Path Colors: Green=LocalAtlas, Yellow=SceneProxy+VS Seg C, Magenta=Scene+ParticleProxy, Blue=SceneProxy only, Gray=Unlit.\n"
+				"- Temporal Reprojection: Red=history blend weight, Green=reactive diff, Blue=fresh/unreprojected, Cyan=SceneProxy inactive."));
+		}
+	}
 	{
 		uint32_t sceneLightEmitterCount = 0;
 		for (const auto& emitter : emitters) {
@@ -3660,6 +3723,12 @@ void GPUParticles::DrawSettings()
 		const bool llfLoaded = globals::features::lightLimitFix.loaded;
 		ImGui::Text(T(TKEY("scene_lighting_status"), "Particle scene lighting: emitters=%u; cap=%u; LightLimitFix=%s"),
 			sceneLightEmitterCount, settings.MaxParticleSceneLights, llfLoaded ? "Ready" : "Not loaded");
+		ImGui::Text(T(TKEY("light_proxy_status"), "Light proxy: scene=%s (temporal=%s, w=%.2f) | particle=%s | localAtlas=%u"),
+			lightProxy.lastSceneValid ? "on" : "off",
+			lightProxy.lastSceneTemporalUsed ? "on" : "off",
+			settings.SceneProxyTemporalWeight,
+			lightProxy.lastParticleValid ? "on" : "off",
+			lightProxy.lastLocalAtlasSlots);
 	}
 	ImGui::Checkbox(T(TKEY("screen_space_bounce"), "Screen-Space Bounce"), &settings.EnableScreenSpaceBounce);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
@@ -3791,6 +3860,20 @@ void GPUParticles::DrawSettings()
 				ImGui::SetTooltip("%s", emitter.attachLabel.c_str());
 		} else {
 			ImGui::TextDisabled("| node: -");
+		}
+
+		if (emitter.litAmount > 0.0f || emitter.sceneLight.emitLight) {
+			static constexpr const char* kCacheModeNames[] = { "Auto", "FrustumProxy", "VertexDirect", "LocalAtlas" };
+			const char* cacheName = kCacheModeNames[std::min(emitter.sceneLight.lightCacheMode, 3u)];
+			const uint32_t atlasSlot = emitterIndex < instanceLocalAtlasSlotPlusOne.size() ? instanceLocalAtlasSlotPlusOne[emitterIndex] : 0u;
+			ImGui::SameLine();
+			if (atlasSlot > 0u) {
+				ImGui::Text("| emitCh:0x%02X recv:0x%02X %s(slot=%u)",
+					emitter.sceneLight.emitLightChannel, emitter.sceneLight.receiveLightMask, cacheName, atlasSlot - 1u);
+			} else {
+				ImGui::Text("| emitCh:0x%02X recv:0x%02X %s",
+					emitter.sceneLight.emitLightChannel, emitter.sceneLight.receiveLightMask, cacheName);
+			}
 		}
 
 		ImGui::SameLine();
@@ -5762,6 +5845,15 @@ void GPUParticles::LoadSettings(json& o_json)
 			*found = static_cast<uint32_t>(std::clamp<int64_t>(val, 0, 256));
 		}
 	}
+	if (auto found = effective.find("SceneProxyTemporalWeight"); found != effective.end()) {
+		if (!found->is_number()) {
+			*found = 0.75f;
+			logger::warn("[GPU Particles] SceneProxyTemporalWeight must be a number; using 0.75");
+		} else {
+			const float val = found->get<float>();
+			*found = std::isfinite(val) ? std::clamp(val, 0.0f, 0.90f) : 0.75f;
+		}
+	}
 	if (auto found = effective.find("EnableScreenSpaceBounce"); found != effective.end() && !found->is_boolean()) {
 		*found = false;
 		logger::warn("[GPU Particles] EnableScreenSpaceBounce must be a boolean; keeping baseline lighting");
@@ -5809,6 +5901,7 @@ void GPUParticles::RestoreDefaultSettings()
 	const bool hadMotionVectors = settings.TransparentMotionVectors;
 	const uint32_t previousBounceSlots = settings.DynamicSurfaceBounceSlots;
 	settings = {};
+	lightProxyDebugMode = 0u;
 	if (hadMotionVectors) ClearShaderCache();
 	if (previousBounceSlots != settings.DynamicSurfaceBounceSlots) particlePoolRebuildPending = true;
 	runtimeKernel.SetCollisionOverflowPolicy(
@@ -5879,6 +5972,8 @@ void GPUParticles::SetupResources()
 	ApplyShaderCacheClear();
 	pointLighting = {};
 	lightProxy.Reset();
+	instanceLocalAtlasSlotPlusOne.clear();
+	frameLocalAtlasSlots.clear();
 	sceneLightInject = {};
 	logger::info("[GPU Particles] SetupResources begin");
 	CreateParticleBuffer();
@@ -9692,6 +9787,10 @@ void GPUParticles::Draw()
 
 		ID3D11RenderTargetView* renderTargets[] = { main.RTV, motionTarget };
 		context->OMSetRenderTargets(motionTarget ? 2u : 1u, renderTargets, mainDSV);
+		if (lightProxyDebugMode != 0u) {
+			constexpr float kDebugBlack[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			context->ClearRenderTargetView(main.RTV, kDebugBlack);
+		}
 
 		// Clip probe (see kClipProbeWords). Cleared before the draw and bound as output merger UAVs at
 		// slots 1 and 2, which is where RenderPS.hlsl publishes one fragment's view space position. The
@@ -9772,8 +9871,9 @@ void GPUParticles::Draw()
 
 		bool wantsSceneProxy = false;
 		bool wantsParticleProxy = false;
-		const auto accumulateProxyDemand = [&](RenderMode mode, uint32_t entries, float litAmount, uint32_t policy, uint32_t mask, bool emitsLight, uint32_t cacheMode) {
+		const auto accumulateProxyDemand = [&](uint32_t globalInstanceId, RenderMode mode, uint32_t entries, float litAmount, uint32_t policy, uint32_t mask, bool emitsLight, uint32_t cacheMode) {
 			if (mode == RenderMode::Volume || mode == RenderMode::Mesh || !entries || litAmount <= 0.0f) return;
+			if (globalInstanceId < instanceLocalAtlasSlotPlusOne.size() && instanceLocalAtlasSlotPlusOne[globalInstanceId] > 0u) return;
 			if ((mask & 0x01u) != 0u) wantsSceneProxy = true;
 			const bool routeToVS =
 				(policy != 2u) &&
@@ -9782,14 +9882,15 @@ void GPUParticles::Draw()
 				 ((mask & ~0x03u) != 0u));
 			if (!routeToVS && policy != 2u && (mask & 0x02u) != 0u) wantsParticleProxy = true;
 		};
-		for (const auto& e : emitters) {
-			accumulateProxyDemand(e.renderMode, EmitterSortEntryCount(e), e.litAmount,
+		for (uint32_t ei = 0; ei < static_cast<uint32_t>(emitters.size()); ++ei) {
+			const auto& e = emitters[ei];
+			accumulateProxyDemand(ei, e.renderMode, EmitterSortEntryCount(e), e.litAmount,
 				e.sceneLight.receiveParticleLights, e.sceneLight.receiveLightMask,
 				e.sceneLight.emitLight, e.sceneLight.lightCacheMode);
 		}
 		for (const auto& p : dynamicRenderParticipants) {
 			const uint32_t entries = p.renderMode == static_cast<uint32_t>(RenderMode::Ribbon) ? p.ribbonEntries : p.quota;
-			accumulateProxyDemand(static_cast<RenderMode>(p.renderMode), entries, p.litAmount,
+			accumulateProxyDemand(p.globalInstanceId, static_cast<RenderMode>(p.renderMode), entries, p.litAmount,
 				p.receiveParticleLights, p.receiveLightMask,
 				p.emitsLight, p.lightCacheMode);
 		}
@@ -9823,6 +9924,8 @@ void GPUParticles::Draw()
 			bakeInput.lightGamma = globals::features::linearLighting.settings.lightGamma;
 			bakeInput.pointLightMult = globals::features::linearLighting.settings.pointLightMult;
 		}
+		bakeInput.sceneTemporalWeight = settings.SceneProxyTemporalWeight;
+		bakeInput.debugMode = lightProxyDebugMode;
 		const auto bakeResult = lightProxy.Bake(
 			globals::d3d::device,
 			context,
@@ -9830,7 +9933,8 @@ void GPUParticles::Draw()
 			frozenOk && wantsSceneProxy,
 			frozenOk && wantsParticleProxy,
 			globals::features::inverseSquareLighting.loaded,
-			hasActiveParticleLights);
+			hasActiveParticleLights,
+			frozenOk ? std::span<const GPUParticlesLightProxy::LocalAtlasSlotInput>(frameLocalAtlasSlots) : std::span<const GPUParticlesLightProxy::LocalAtlasSlotInput>{});
 
 		ID3D11Buffer* proxyCB = lightProxy.SampleConstantsCB();
 		context->VSSetConstantBuffers(9, 1, &proxyCB);
@@ -9842,6 +9946,7 @@ void GPUParticles::Draw()
 		};
 		context->VSSetShaderResources(16, 3, vsSegCViews);
 		const auto proxySrvs = lightProxy.ProxySRVs();
+		const auto localAtlasSrvs = lightProxy.LocalAtlasSRVs();
 		ID3D11ShaderResourceView* psProxyViews[4]{
 			bakeResult.sceneValid ? proxySrvs[0] : nullptr,
 			bakeResult.sceneValid ? proxySrvs[1] : nullptr,
@@ -9849,6 +9954,12 @@ void GPUParticles::Draw()
 			bakeResult.particleValid ? proxySrvs[3] : nullptr
 		};
 		context->PSSetShaderResources(24, 4, psProxyViews);
+		ID3D11ShaderResourceView* psLocalAtlasViews[3]{
+			bakeResult.localAtlasValid ? localAtlasSrvs[0] : nullptr,
+			bakeResult.localAtlasValid ? localAtlasSrvs[1] : nullptr,
+			bakeResult.localAtlasValid ? localAtlasSrvs[2] : nullptr
+		};
+		context->PSSetShaderResources(47, 3, psLocalAtlasViews);
 
 		// Keep the existing RGB transport to the sprite/Cross VS and Ribbon endpoint interpolation
 		// for T5 screen-space bounce (direct light now travels through the dual-bucket 3D proxy / Seg C VS).
@@ -10323,7 +10434,7 @@ void GPUParticles::Draw()
 		volumeVisibilityAttempt.cameraGate = GPUParticlesVolume::VolumeCameraGate(volumeVisibilityTests, cameraResolvedThisFrame, volumeCameraMirrorValid,
 			haveViewport && drawGate.HasViewport() && globals::state && drawGate.CapturedFrame() == globals::state->frameCount && drawGate.Viewport().IsUsable() &&
 			viewport.MaxDepth > viewport.MinDepth && emitterRenderDataBuffer);
-		if (volumeVisibilityAttempt.cameraGate) {
+		if (lightProxyDebugMode == 0u && volumeVisibilityAttempt.cameraGate) {
 			std::vector<GPUParticlesVolume::Renderer::Request> volumeRequests;
 			for (uint32_t index = 0; index < emitters.size(); ++index) {
 				const auto& definition = emitters[index];

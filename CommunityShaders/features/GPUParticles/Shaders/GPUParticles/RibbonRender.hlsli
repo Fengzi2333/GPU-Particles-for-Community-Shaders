@@ -192,7 +192,8 @@ void RibbonRenderPrepared(uint vertexID,uint segmentIndex,uint plane,out VSOutpu
  uint ribbonEndpoint = ((vertexID & 2u) != 0u) ? segment.endpointB : segment.endpointA;
  uint ribbonSlot = (config.mode.x == 1) ? (config.ranges.z + (ribbonEndpoint - config.render.x)) : 0u;
  uint ribbonFlags = (config.mode.x == 1) ? 3u : 1u;
- output.pointLighting=lerp(pointA,pointB,t) + GPUParticles_EvaluateSegCVs(absolute, config.render.w, ribbonSlot, ribbonFlags, ribbonLightCtrl, ribbonLit);
+ const float3 bounceRgb = (((GPUParticles_VsProxyInfo.w >> 8u) & 7u) == 1u) ? 0.0f.xxx : lerp(pointA,pointB,t);
+ output.pointLighting=bounceRgb + GPUParticles_EvaluateSegCVs(absolute, config.render.w, ribbonSlot, ribbonFlags, ribbonLightCtrl, ribbonLit);
  // SourceHistory points are fixed world-space history. ParticleChain uses
  // the live positions' source slots, not the sorted segment indices.
  if(config.mode.x==1 && (GPUParticles_Flags & (1u << 28u))!=0) {

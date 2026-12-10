@@ -39,7 +39,7 @@
 | [l3-lighting.md](./design/l3-lighting.md) | L3a IBL 已于 2026-10-30 用户实机验收完成；L3b 于 2026-11-03 在当前已测环境验收完成 |
 | [l3b-point-lighting.md](./design/l3b-point-lighting.md) | L3b 集群点光及局部阴影已于 2026-11-03 实机验收落档；合同、历史离线证据与覆盖边界 |
 | [particle-scene-lighting.md](./design/particle-scene-lighting.md) | F3 粒子照亮环境（`1-26-0`/`1-26-1` 注入 + `1-51-0`/`1-52-0` 全 6 形态接收收编与 3D 代理 Phase 1 均已实机验收落档） |
-| [particle-light-proxy-architecture.md](./design/particle-light-proxy-architecture.md) | F3 扩展四层架构（**Phase 1 `1-52-0` 已实机验收落档**；Phase 2 时域平滑与 `LocalLightAtlas3D` 规划中）：光源通道掩码契约、数据面解耦 `PrepareFrozenPointInputs`、双桶视锥 3D 代理与例外 `VS Seg C` 直算 |
+| [particle-light-proxy-architecture.md](./design/particle-light-proxy-architecture.md) | F3 扩展四层架构（**Phase 1 `1-52-0` 与 Step C `1-53-0` ~ `1-53-2` 均已实机验收落档**）：光源通道掩码契约、数据面解耦 `PrepareFrozenPointInputs`、双桶视锥 3D 代理、时域重投影平滑、`LocalLightAtlas3D` 与单通道隔离调试视图 |
 | [particle-lighting-architecture.md](./design/particle-lighting-architecture.md) | 整个粒子受光五层架构；真实 include 后端与失败重试门禁已补齐，修复包随 L3b 在当前已测环境实机验收闭合 |
 | [lighting-parameter-audit.md](./design/lighting-parameter-audit.md) | 光照 / 阴影参数审计与诊断历史；当前以末尾 1-13-4 阴影采样稳定合同为准，相关能力已实机验收 |
 

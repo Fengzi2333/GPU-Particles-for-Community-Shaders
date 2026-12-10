@@ -1,7 +1,7 @@
 # F3 扩展架构：多形态统一局部光契约、数据面解耦与双桶 3D 光照代理
 
-> **状态**：**Phase 1（`1-52-0`：Step A 数据面冻结解耦 + Step B 通道掩码契约、双桶视锥 3D 代理、全 6 形态收编与首轮 CTD/渲染修复）已实现，并于 2026-12-09 完成当前已测环境实机验收并落档**（详见[实机验收记录](../issues/particle-scene-lighting.md#5-全-6-形态粒子光接收收编1-51-0与-f3-3d-光照代理-phase-11-52-02026-12-09-实机验收落档)）；**Step C / Phase 2（`SceneProxy3D` 历史帧重投影平滑与 `LocalLightAtlas3D`）仍属后续规划**。  
-> **当前代码基线**：[`1-52-0`](../../CommunityShaders/features/GPUParticles/Shaders/Features/GPUParticles.ini) 已实现全部 6 类形态对 F3 粒子光与场景点光的统一契约接收（`Opaque Mesh` 走 `MeshNativeReceiver`、`Transparent Mesh` 走 `MeshSurfaceLighting`、`Volume` 走 `VolumeFroxelLightCS` / `VolumePS`、`Billboard` / `CrossBillboard` / `Ribbon` 默认走 `GPUParticlesLightProxy` 双桶 3D 代理 + 例外走 `VS Seg C` 直算；已下线 `PointLightingCS` / `RibbonPointLightingCS` 运行时派发）。  
+> **状态**：**Phase 1（`1-52-0`）与 Step C / Phase 2（`1-53-0` ~ `1-53-2`：`SceneProxy3D` 时域重投影平滑、`LocalLightAtlas3D`、可读通道掩码语法与严格单通道隔离 `Light Proxy Debug View`）均已实现，并于 2026-12-10 完成当前已测环境实机验收并落档**（详见[实机验收记录](../issues/particle-scene-lighting.md#6-step-c--phase-21-53-0--1-53-22026-12-10-实机验收落档)）。  
+> **当前代码基线**：[`1-53-2`](../../CommunityShaders/features/GPUParticles/Shaders/Features/GPUParticles.ini) 已实现全部 6 类形态对 F3 粒子光与场景点光的统一契约接收（`Opaque Mesh` 走 `MeshNativeReceiver`、`Transparent Mesh` 走 `MeshSurfaceLighting`、`Volume` 走 `VolumeFroxelLightCS` / `VolumePS`、`Billboard` / `CrossBillboard` / `Ribbon` 默认走 `GPUParticlesLightProxy` 双桶 3D 代理 + 例外走 `VS Seg C` 直算或 `LocalLightAtlas3D`；已下线 `PointLightingCS` / `RibbonPointLightingCS` 运行时派发）。  
 > **前置契约**：[F3 粒子照亮环境](./particle-scene-lighting.md)、[L3b 集群点光](./l3b-point-lighting.md)、[T5 屏幕空间反弹](./surface-bounce.md)、[统一实例数据接口](./unified-instance-pipeline.md)。
 
 ---
@@ -59,8 +59,8 @@
 - `bits 2..7`（`0x04..0x80`）：内容作者自定义语义通道（如火焰、冰霜、幽灵、法术专属光）。
 
 #### INI `[Lighting]` 扩展（完全向后兼容既有配置）
-- `EmitLightChannel = 0x02`（默认 `bit 1`，支持十六进制掩码或预置通道名）；
-- `ReceiveLightMask = 0xFF`（默认全收；现有 `ReceiveParticleLights = OtherEmitters | All | Off` 继续保留并协同过滤）；
+- `EmitLightChannel = 0x02`（默认 `bit 1`，支持 `|` / `,` / `+` 分隔语义名 `point`/`engine`/`scene`、`particle`/`default`、`fire`/`frost`/`magic`/`custom4..6`、`all`/`none` 或十六进制/十进制掩码，并剥离 `;`/`#` 行内注释）；
+- `ReceiveLightMask = 0xFF`（默认全收，同上支持可读语义名组合；现有 `ReceiveParticleLights = OtherEmitters | All | Off` 继续保留并协同过滤）；
 - `LightCacheMode = Auto | FrustumProxy | VertexDirect | LocalAtlas`（默认 `Auto`）。
 
 #### 侧车 `GPUParticles_SceneLightOwner`（8 B → 16 B）
@@ -150,9 +150,10 @@ struct GPUParticles_SceneLightOwner
   - 扩展 `ScopedParticleStateBackup`（[GPUParticlesStateBackup.h](file:///d:/Documents/SSEMod/NewMod/CommunityShaders/src/Features/GPUParticlesStateBackup.h)）或新增代理守卫 RAII，确保 pass 退出时完整保存并恢复 `PS t24..t27`、`VS t16..t18` 及 `VS/PS b9`（`D3D11ScopedPostFxBackup` 不涵盖 `t16+` 与 `b2+`）。
 - 同步修复 [RenderVS.hlsl](file:///d:/Documents/SSEMod/NewMod/CommunityShaders/features/GPUParticles/Shaders/GPUParticles/RenderVS.hlsl#L181-L210) 在 `GPUPARTICLES_RIBBON_RENDER + GPUPARTICLES_CROSS_BILLBOARD + GPUPARTICLES_SORTED_LIST` 混排下的双重整除 `instanceID` 遗留问题。
 
-#### 3.3.4 Phase 2 可选进阶：`LocalLightAtlas3D`
-- **共享块图集**：单张 `Texture3D`（如 `128×128×64` 划分为 64 个带 1 体素 padding 的 `16³` 槽位，8 B/体素仅 4 MB）挂载到现有资源框架，不破坏排序合批。
-- **低争用 AABB 归约**：利用 [SimulateBatchedCS.hlsl](file:///d:/Documents/SSEMod/NewMod/CommunityShaders/features/GPUParticles/Shaders/GPUParticles/SimulateBatchedCS.hlsl#L41-L48) 每个 64 线程组同属同一个 `chunk.instanceSlot` 的特性，在组内先做 `groupshared` 64→1 局部包围盒归约，再通过 `u4`（CS 5.0 `u0..u7` 当前仅占 `u0..u3`）向全局缓冲提交每组仅 1 次有序 `uint` `InterlockedMin/Max`，彻底消除全局原子争用；不回填已停用路线的逐发射器 `SimulateCS.hlsl`。
+#### 3.3.4 Phase 2：`LocalLightAtlas3D` 与单通道隔离调试视图
+- **共享块图集**：单张 `Texture3D`（`64×64×64`，划分 `4×4×4` 共 64 个带 1 体素 padding 的 `16³` 槽位）通过 `PS t47..t49`（`LocalAtlasIrradiance` / `LocalAtlasDirection` / `LocalAtlasBounds`，避开 `DynamicCubemaps.hlsli` 的 `t30` 冲突）挂载到现有资源框架，不破坏排序合批。
+- **低争用 AABB 归约**：利用 [SimulateBatchedCS.hlsl](file:///d:/Documents/SSEMod/NewMod/CommunityShaders/features/GPUParticles/Shaders/GPUParticles/SimulateBatchedCS.hlsl#L41-L48) 每个 64 线程组同属同一个 `chunk.instanceSlot` 的特性，在组内先做 `groupshared` 64→1 局部包围盒归约，再通过 `u4` / `t3` 向全局缓冲提交每组仅 1 次有序 `uint` `InterlockedMin/Max`，彻底消除全局原子争用；不回填已停用路线的逐发射器 `SimulateCS.hlsl`。
+- **单通道隔离 `Light Proxy Debug View`**：遵循 [`AGENTS.md`](../../AGENTS.md#L127) Debug View 单通道隔离原则，开启 `Proxy Irradiance Only` / `Routing Path Colors` / `Temporal Reprojection` 时清黑 `main.RTV`、跳过 Volume pass、丢弃非目标透明 Mesh，并在 `RenderPS.hlsl` 绕过贴图色/tint/自发光/常规光照/雾衰减直接输出纯单通道值。
 
 ---
 
@@ -179,6 +180,7 @@ struct GPUParticles_SceneLightOwner
    - 实现 `GPUParticlesLightProxy.h` + `LightProxyBakeCS.hlsl`（`SceneProxy3D` + `ParticleProxy3D`、冻结相机 `InvPointViewProj`、1P 坍缩、DRS 容积+半体素钳制、小半径 `1.25f * voxelSize` 奈奎斯特防闪烁、Seg B `PointCluster.w + extraIdx` 阴影索引）；
    - 将 `RenderPS` / `RenderVS` / `MeshRenderPS` / `MeshRenderVS` 切到双桶 3D 采样 + 例外 `VS t16..t18` Seg C 直算（修复 `LinearLighting` `1/π` 归一化、`SourceHistory` Ribbon demand 统计、无 Opaque 场景下 Transparent Mesh 点光发布及 `PublishMeshPointInputs` 9 槽 `span` 防越界、`ParticleChain` 端点选择、`CrossBillboard`/平铺 `Ribbon` `dirWrap` 门控），清理 `PointCenterPlan` 的 `firstMesh < legacyEnd` 并修正 `mesh_integration_probe`、隔离 `DebugVisualizeBounce`、完善 `ScopedParticleStateBackup`、从运行时摘除 `PointLightingCS` / `RibbonPointLightingCS` / `PointResults`；
    - 通过 WARP 探针（`particle_light_proxy_warp_probe` 19 checks、`particle_scene_light_reception_warp_probe`、`particle_lighting_point_execution_probe` 13 checks）、FXC 校验与用户实机验收，详见[实机验收记录](../issues/particle-scene-lighting.md#5-全-6-形态粒子光接收收编1-51-0与-f3-3d-光照代理-phase-11-52-02026-12-09-实机验收落档)。
-3. **Step C（稳定化与可选进阶）** —— ⬜ **规划中（未实现）**：
-   - 为 `SceneProxy3D` 补全历史帧重投影平滑；
-   - 视高过绘局部自定义通道实机需求接入 `LocalLightAtlas3D`（`SimulateBatchedCS` `groupshared` + `u4` 归约 + `16³` 块烘焙）。
+3. **Step C（稳定化与 `LocalLightAtlas3D` / 调试隔离）** —— ✅ **已完成（`1-53-0` ~ `1-53-2` 于 2026-12-10 当前已测环境实机验收通过）**：
+   - 为 `SceneProxy3D` 补全双缓冲乒乓历史帧重投影平滑（`SceneProxyTemporalWeight`）；
+   - 落地 `LocalLightAtlas3D`（`SimulateBatchedCS` `groupshared` + `u4`/`t3` 归约 + `16³` 块烘焙 + `PS t47..t49` 零渗漏采样）；
+   - 新增可读 `|` 分隔通道掩码解析与严格单通道隔离 `Light Proxy Debug View`（`1-53-2`），通过 2,162 项 FXC、3 套 WARP 探针与用户实机验收，详见[实机验收记录](../issues/particle-scene-lighting.md#6-step-c--phase-21-53-0--1-53-22026-12-10-实机验收落档)。

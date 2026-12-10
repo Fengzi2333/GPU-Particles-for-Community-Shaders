@@ -28,6 +28,7 @@ float4 GPUParticles_ShadeMesh(MeshRenderOutput input, bool rasterFront)
     if (input.meshFlags.x==0) discard;
 #else
     if (input.meshFlags.x==0) return GPUParticles_ShadeSprite(MeshLegacyPixelInput(input));
+    if (((GPUParticles_ProxyInfo.w >> 8u) & 7u) != 0u) discard;
 #endif
     if (!MeshDrawCurrent(GPUParticles_FrameIndex)) discard;
     uint count,stride; MeshSurfaces.GetDimensions(count,stride);

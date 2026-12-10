@@ -26,6 +26,12 @@ struct GPUParticles_SceneLightOwner
 	uint flags;       // reserved
 };
 
+struct GPUParticles_LocalAtlasResolvedBounds
+{
+	float4 aabbMin; // xyz = world min, w = validFlag (> 0.5)
+	float4 aabbMax; // xyz = world max, w = voxelSize
+};
+
 struct GPUParticles_LightReceiverIdentity
 {
 	uint emitterIndex;
@@ -157,6 +163,8 @@ bool GPUParticles_AcceptSceneLight(
 
 bool GPUParticles_RouteSegCToVertex(float encoded)
 {
+	if (GPUParticles_DecodeLocalAtlasSlotPlusOne(encoded) != 0u)
+		return false;
 	uint policy = GPUParticles_DecodeReceiveLights(encoded);
 	if (policy == GPUPARTICLES_RECEIVE_LIGHTS_OFF)
 		return false;

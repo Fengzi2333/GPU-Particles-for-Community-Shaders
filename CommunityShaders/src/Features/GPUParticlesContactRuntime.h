@@ -602,7 +602,7 @@ void GPUParticles::AdvanceDynamicContactInstances(float)
 		uint32_t requested = 0u;
 		if (rec.state == GPUParticlesKernel::InstanceState::Active && rec.overrides.active) {
 			manualBursts = rec.pendingBurstCount;
-			const uint64_t manualCount = static_cast<uint64_t>(manualBursts) * static_cast<uint64_t>(def->burstCount > 0 ? def->burstCount : 1u);
+			const uint64_t manualCount = static_cast<uint64_t>(manualBursts);
 			requested = AdvanceEmissionSchedule(
 				*def, rec.emissionClock, stepDt, travelDistance, surfaceArea,
 				rec.overrides.rateScale, quota, manualCount).totalSpawnCount;

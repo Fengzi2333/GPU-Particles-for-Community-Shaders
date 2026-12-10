@@ -112,8 +112,54 @@ namespace
 	{
 		M4 invViewProj;
 		uint32_t voxelDims[4]{};
+		M4 prevView;
+		M4 prevProjection;
+		F4 prevCamera;
+		F4 prevDepth;
+		F4 prevUvScale;
+		F4 prevHalfTexel;
 	};
-	static_assert(sizeof(ProxyBakeParamsGpu) == 80);
+	static_assert(sizeof(ProxyBakeParamsGpu) == 272);
+
+	struct alignas(16) LocalAtlasSlotInputGpu
+	{
+		F4 fallbackCenterRadius;
+		U4 config;
+	};
+	static_assert(sizeof(LocalAtlasSlotInputGpu) == 32);
+
+	struct alignas(16) LocalAtlasResolvedBoundsGpu
+	{
+		F4 aabbMin;
+		F4 aabbMax;
+	};
+	static_assert(sizeof(LocalAtlasResolvedBoundsGpu) == 32);
+
+	struct alignas(16) InstanceSimDataGpu
+	{
+		F4 positionAndRadius;
+		F4 prevPositionAndSpread;
+		F4 directionAndSpeedMin;
+		F4 gravityAndSpeedMax;
+		F4 lifeAndShapeBias;
+		F4 halfExtentsAndJitter;
+		F4 nativeBirthVelocity;
+		U4 slotParams;
+		U4 shapeParams;
+		F4 overrides;
+	};
+	static_assert(sizeof(InstanceSimDataGpu) == 160);
+
+	struct ActiveSlabChunkGpu { uint32_t chunkBase, instanceSlot; };
+	static_assert(sizeof(ActiveSlabChunkGpu) == 8);
+
+	struct alignas(16) SimulateBatchedCBGpu
+	{
+		float deltaTime{};
+		uint32_t activeChunkCount{};
+		uint32_t padding[2]{};
+	};
+	static_assert(sizeof(SimulateBatchedCBGpu) == 16);
 
 	struct LightGpu
 	{
@@ -150,7 +196,7 @@ namespace
 
 int main(int argc, char** argv)
 try {
-	if (argc < 6) return 2;
+	if (argc < 8) return 2;
 	int checks = 0, failed = 0;
 	auto check = [&](bool ok, const char* name) {
 		++checks;
@@ -165,6 +211,8 @@ try {
 	const auto vsCode = ReadFile(argv[3]);
 	const auto psCode = ReadFile(argv[4]);
 	const auto froxelCode = ReadFile(argv[5]);
+	const auto bakeLocalAtlasCode = ReadFile(argv[6]);
+	const auto simBatchedCode = ReadFile(argv[7]);
 
 	// Reflection contract verification
 	{
@@ -424,7 +472,7 @@ try {
 		ComPtr<ID3D11ShaderResourceView> listSRV;
 		auto listBuf = makeStructured(1, sizeof(uint32_t), &slot0, listSRV);
 
-		std::array<EmitterRenderDataGpu, 4> erd{};
+		std::array<EmitterRenderDataGpu, 12> erd{};
 		for (auto& e : erd) {
 			for (int i = 0; i < 4; ++i) { e.sizeKeys[i] = { 1, 0, 0, 0 }; e.colorKeys[i] = { 1, 1, 1, 1 }; }
 			e.slotParams = { 0u, emitterIdx, 0u, 1u };
@@ -436,7 +484,7 @@ try {
 			e.materialTextureIndices = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
 		}
 		ComPtr<ID3D11ShaderResourceView> erdSRV;
-		auto erdBuf = makeStructured(4, sizeof(EmitterRenderDataGpu), erd.data(), erdSRV);
+		auto erdBuf = makeStructured(static_cast<UINT>(erd.size()), sizeof(EmitterRenderDataGpu), erd.data(), erdSRV);
 
 		ComPtr<ID3D11ShaderResourceView> bounceSRV;
 		auto bounceBuf = makeStructured(1, sizeof(F4), &bounceColor, bounceSRV);
@@ -541,6 +589,220 @@ try {
 	const float expectedChan4LL = std::pow(2.0f, 1.8f) * 0.318309886f;
 	check(std::abs(resChan4LL.y - expectedChan4LL) < 1e-3f && resChan4LL.x < 1e-4f && resChan4LL.z < 1e-4f,
 		"LinearLighting VS Seg C applies 1/PI VanillaNormalization identically to LightProxyBakeCS");
+
+	// Reset LinearLighting back to 0 for Step C tests
+	sp.depth.w = 0.0f; sp.uvScale.w = 1.0f; sp.halfTexel.w = 1.0f;
+	context->UpdateSubresource(sampleCB.Get(), 0, nullptr, &sp, 0, 0);
+
+	// 9. Step C-1: SceneProxy3D Temporal Reprojection Smoothing (ping-pong Texture3D)
+	ComPtr<ID3D11ShaderResourceView> prevSceneIrrSRV, prevSceneDirSRV;
+	ComPtr<ID3D11UnorderedAccessView> prevSceneIrrUAV, prevSceneDirUAV;
+	auto prevSceneIrrTex = make3D(allocW, allocH, allocD, DXGI_FORMAT_R11G11B10_FLOAT, prevSceneIrrSRV, prevSceneIrrUAV);
+	auto prevSceneDirTex = make3D(allocW, allocH, allocD, DXGI_FORMAT_R8G8B8A8_SNORM, prevSceneDirSRV, prevSceneDirUAV);
+	const float prevRed[4]{ 2.0f, 0.0f, 0.0f, 0.0f };
+	const float prevDirInit[4]{ 0.0f, 0.0f, 1.0f, 0.0f };
+	context->ClearUnorderedAccessViewFloat(prevSceneIrrUAV.Get(), prevRed);
+	context->ClearUnorderedAccessViewFloat(prevSceneDirUAV.Get(), prevDirInit);
+	{
+		ID3D11ShaderResourceView* nullPsProxy[4]{};
+		context->PSSetShaderResources(24, 4, nullPsProxy);
+		ID3D11ShaderResourceView* nullPsAtlas[3]{};
+		context->PSSetShaderResources(47, 3, nullPsAtlas);
+		pp.depth.z = 1.0f;
+		context->UpdateSubresource(pointCB.Get(), 0, nullptr, &pp, 0, 0);
+		bp.voxelDims[3] = 1u; // temporalValid = 1
+		bp.prevView = view;
+		bp.prevProjection = proj;
+		bp.prevCamera = camPos;
+		bp.prevDepth = { nearZ, farZ, 1.0f, 0.75f };
+		bp.prevUvScale = { float(activeW) / float(allocW), float(activeH) / float(allocH), float(activeD) / float(allocD), 0.0f };
+		bp.prevHalfTexel = { 0.5f / float(allocW), 0.5f / float(allocH), 0.5f / float(allocD), 0.0f };
+		context->UpdateSubresource(bakeCB.Get(), 0, nullptr, &bp, 0, 0);
+
+		ID3D11Buffer* cbs[]{ pointCB.Get(), bakeCB.Get() };
+		ID3D11Buffer* zeroPtr = zeroCB.Get();
+		context->CSSetConstantBuffers(0, 2, cbs);
+		context->CSSetConstantBuffers(5, 1, &zeroPtr);
+		context->CSSetConstantBuffers(6, 1, &zeroPtr);
+		ID3D11ShaderResourceView* srvs[]{ srvLights.Get(), srvList.Get(), srvGrid.Get(), srvShadows.Get(), srvRooms.Get(), nullptr, srvExtra.Get(), srvTotal.Get(), srvOwners.Get(), prevSceneIrrSRV.Get(), prevSceneDirSRV.Get() };
+		context->CSSetShaderResources(1, 11, srvs);
+		auto* sm = sampler.Get();
+		context->CSSetSamplers(0, 1, &sm);
+		ID3D11UnorderedAccessView* uScene[]{ sceneIrrUAV.Get(), sceneDirUAV.Get() };
+		context->CSSetUnorderedAccessViews(0, 2, uScene, nullptr);
+		context->CSSetShader(bakeSceneCS.Get(), nullptr, 0);
+		context->Dispatch(1, 1, activeD);
+		ID3D11UnorderedAccessView* nullUav[2]{};
+		context->CSSetUnorderedAccessViews(0, 2, nullUav, nullptr);
+		ID3D11ShaderResourceView* nullCsHist[2]{};
+		context->CSSetShaderResources(10, 2, nullCsHist);
+	}
+	const F4 resTemporalOn = drawAndRead(centerWorld, 1u, ctrlOff, 0.0f, { 0,0,0,0 }, 0u);
+	check(resTemporalOn.x > 0.2f && resTemporalOn.z > 0.05f,
+		"SceneProxy3D temporal reprojection blends previous-frame red history with current blue irradiance");
+
+	// Reset bakeCB back to non-temporal
+	bp.voxelDims[3] = 0u;
+	context->UpdateSubresource(bakeCB.Get(), 0, nullptr, &bp, 0, 0);
+
+	// 10. Step C-2: LocalLightAtlas3D End-to-End (SimulateBatchedCS u4/t3 AABB reduction -> LightProxyBakeCS LOCAL_ATLAS -> RenderPS t28..t30)
+	ComPtr<ID3D11ComputeShader> bakeLocalAtlasCS, simBatchedCS;
+	HR(device->CreateComputeShader(bakeLocalAtlasCode.data(), bakeLocalAtlasCode.size(), nullptr, &bakeLocalAtlasCS));
+	HR(device->CreateComputeShader(simBatchedCode.data(), simBatchedCode.size(), nullptr, &simBatchedCS));
+
+	const UINT atlasDim = 64;
+	ComPtr<ID3D11ShaderResourceView> atlasIrrSRV, atlasDirSRV;
+	ComPtr<ID3D11UnorderedAccessView> atlasIrrUAV, atlasDirUAV;
+	auto atlasIrrTex = make3D(atlasDim, atlasDim, atlasDim, DXGI_FORMAT_R11G11B10_FLOAT, atlasIrrSRV, atlasIrrUAV);
+	auto atlasDirTex = make3D(atlasDim, atlasDim, atlasDim, DXGI_FORMAT_R8G8B8A8_SNORM, atlasDirSRV, atlasDirUAV);
+
+	// 2 batched instances: instance 0 -> atlas slot 1 (emitterIndex=5, OtherEmitters, mask=0x04), instance 1 -> atlas slot 2 (emitterIndex=9, OtherEmitters, mask=0x04)
+	std::array<ParticleDataGpu, 2> simParticles{};
+	simParticles[0] = { centerWorld, 0.1f, {0,0,0}, 2.0f, 10.0f, {1,1,1}, 5u, {0,0,0} };
+	simParticles[1] = { { centerWorld.x + 10.0f, centerWorld.y, centerWorld.z }, 0.1f, {0,0,0}, 2.0f, 10.0f, {1,1,1}, 9u, {0,0,0} };
+	D3D11_BUFFER_DESC pBufDesc{};
+	pBufDesc.ByteWidth = sizeof(simParticles); pBufDesc.Usage = D3D11_USAGE_DEFAULT;
+	pBufDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+	pBufDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; pBufDesc.StructureByteStride = sizeof(ParticleDataGpu);
+	D3D11_SUBRESOURCE_DATA pSub{ simParticles.data(), 0, 0 };
+	ComPtr<ID3D11Buffer> simParticleBuf; HR(device->CreateBuffer(&pBufDesc, &pSub, &simParticleBuf));
+	ComPtr<ID3D11ShaderResourceView> simParticleSRV;
+	ComPtr<ID3D11UnorderedAccessView> simParticleUAV;
+	{
+		D3D11_SHADER_RESOURCE_VIEW_DESC sd2{}; sd2.Format = DXGI_FORMAT_UNKNOWN; sd2.ViewDimension = D3D11_SRV_DIMENSION_BUFFER; sd2.Buffer.NumElements = 2;
+		HR(device->CreateShaderResourceView(simParticleBuf.Get(), &sd2, &simParticleSRV));
+		D3D11_UNORDERED_ACCESS_VIEW_DESC ud2{}; ud2.Format = DXGI_FORMAT_UNKNOWN; ud2.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud2.Buffer.NumElements = 2;
+		HR(device->CreateUnorderedAccessView(simParticleBuf.Get(), &ud2, &simParticleUAV));
+	}
+
+	std::array<uint32_t, 2> deadListData{ 0u, 0u };
+	std::array<uint32_t, 2> deadCountData{ 0u, 0u };
+	D3D11_BUFFER_DESC u32Desc{};
+	u32Desc.ByteWidth = sizeof(uint32_t) * 2; u32Desc.Usage = D3D11_USAGE_DEFAULT;
+	u32Desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS; u32Desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; u32Desc.StructureByteStride = sizeof(uint32_t);
+	D3D11_SUBRESOURCE_DATA dlSub{ deadListData.data(), 0, 0 }, dcSub{ deadCountData.data(), 0, 0 };
+	ComPtr<ID3D11Buffer> simDeadListBuf, simDeadCountBuf;
+	HR(device->CreateBuffer(&u32Desc, &dlSub, &simDeadListBuf));
+	HR(device->CreateBuffer(&u32Desc, &dcSub, &simDeadCountBuf));
+	ComPtr<ID3D11UnorderedAccessView> simDeadListUAV, simDeadCountUAV;
+	{
+		D3D11_UNORDERED_ACCESS_VIEW_DESC ud2{}; ud2.Format = DXGI_FORMAT_UNKNOWN; ud2.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud2.Buffer.NumElements = 2;
+		HR(device->CreateUnorderedAccessView(simDeadListBuf.Get(), &ud2, &simDeadListUAV));
+		HR(device->CreateUnorderedAccessView(simDeadCountBuf.Get(), &ud2, &simDeadCountUAV));
+	}
+
+	std::array<InstanceSimDataGpu, 2> simInstances{};
+	simInstances[0].slotParams = { 0u, 1u, 0u, 0u };
+	simInstances[1].slotParams = { 1u, 1u, 1u, 1u };
+	std::array<ActiveSlabChunkGpu, 2> simChunks{ { {0u, 0u}, {1u, 1u} } };
+	std::array<uint32_t, 2> atlasInstanceMap{ 1u, 2u }; // 1-based slots
+	ComPtr<ID3D11ShaderResourceView> srvSimInst, srvSimChunks, srvAtlasInstMap;
+	auto bSimInst = makeStructured(2, sizeof(InstanceSimDataGpu), simInstances.data(), srvSimInst);
+	auto bSimChunks = makeStructured(2, sizeof(ActiveSlabChunkGpu), simChunks.data(), srvSimChunks);
+	auto bAtlasInstMap = makeStructured(2, sizeof(uint32_t), atlasInstanceMap.data(), srvAtlasInstMap);
+
+	std::array<uint32_t, 12> boundsInit{};
+	boundsInit.fill(0xFFFFFFFFu);
+	D3D11_BUFFER_DESC boundsDesc{};
+	boundsDesc.ByteWidth = sizeof(boundsInit); boundsDesc.Usage = D3D11_USAGE_DEFAULT;
+	boundsDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+	boundsDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; boundsDesc.StructureByteStride = sizeof(uint32_t);
+	D3D11_SUBRESOURCE_DATA bndSub{ boundsInit.data(), 0, 0 };
+	ComPtr<ID3D11Buffer> boundsU32Buf, boundsReadBuf;
+	HR(device->CreateBuffer(&boundsDesc, &bndSub, &boundsU32Buf));
+	boundsDesc.Usage = D3D11_USAGE_STAGING; boundsDesc.BindFlags = 0; boundsDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ; boundsDesc.MiscFlags = 0;
+	HR(device->CreateBuffer(&boundsDesc, nullptr, &boundsReadBuf));
+	ComPtr<ID3D11ShaderResourceView> boundsU32SRV;
+	ComPtr<ID3D11UnorderedAccessView> boundsU32UAV;
+	{
+		D3D11_SHADER_RESOURCE_VIEW_DESC sd2{}; sd2.Format = DXGI_FORMAT_UNKNOWN; sd2.ViewDimension = D3D11_SRV_DIMENSION_BUFFER; sd2.Buffer.NumElements = 12;
+		HR(device->CreateShaderResourceView(boundsU32Buf.Get(), &sd2, &boundsU32SRV));
+		D3D11_UNORDERED_ACCESS_VIEW_DESC ud2{}; ud2.Format = DXGI_FORMAT_UNKNOWN; ud2.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud2.Buffer.NumElements = 12;
+		HR(device->CreateUnorderedAccessView(boundsU32Buf.Get(), &ud2, &boundsU32UAV));
+	}
+
+	SimulateBatchedCBGpu simCBData{ 0.016f, 2u, { 2u, 0u } };
+	auto simCB = makeCB(sizeof(SimulateBatchedCBGpu), &simCBData);
+	{
+		ID3D11Buffer* cbs[]{ simCB.Get() };
+		ID3D11ShaderResourceView* srvs[]{ srvSimInst.Get(), srvSimChunks.Get(), nullptr, srvAtlasInstMap.Get() };
+		ID3D11UnorderedAccessView* uavs[]{ simParticleUAV.Get(), simDeadListUAV.Get(), simDeadCountUAV.Get(), nullptr, boundsU32UAV.Get() };
+		context->CSSetShader(simBatchedCS.Get(), nullptr, 0);
+		context->CSSetConstantBuffers(0, 1, cbs);
+		context->CSSetShaderResources(0, 4, srvs);
+		context->CSSetUnorderedAccessViews(0, 5, uavs, nullptr);
+		context->Dispatch(2, 1, 1);
+		ID3D11UnorderedAccessView* nullUavs[5]{};
+		ID3D11ShaderResourceView* nullSrvs[4]{};
+		context->CSSetUnorderedAccessViews(0, 5, nullUavs, nullptr);
+		context->CSSetShaderResources(0, 4, nullSrvs);
+	}
+	context->CopyResource(boundsReadBuf.Get(), boundsU32Buf.Get());
+	D3D11_MAPPED_SUBRESOURCE bMap{};
+	HR(context->Map(boundsReadBuf.Get(), 0, D3D11_MAP_READ, 0, &bMap));
+	const auto* bOut = static_cast<const uint32_t*>(bMap.pData);
+	const bool boundsPopulated = bOut[0] != 0xFFFFFFFFu && bOut[6] != 0xFFFFFFFFu;
+	context->Unmap(boundsReadBuf.Get(), 0);
+	check(boundsPopulated, "SimulateBatchedCS u4 groupshared reduction populates LocalAtlasBoundsU32 for both slots");
+
+	std::array<LocalAtlasSlotInputGpu, 2> slotInputs{};
+	slotInputs[0] = { { centerWorld.x, centerWorld.y, centerWorld.z, 32.0f }, { 5u, 0u, 0x04u, 0u } }; // emitter 5 (owns light[2]!)
+	slotInputs[1] = { { centerWorld.x + 10.0f, centerWorld.y, centerWorld.z, 32.0f }, { 9u, 0u, 0x04u, 0u } }; // emitter 9 (receives light[2]!)
+	ComPtr<ID3D11ShaderResourceView> srvSlotInputs;
+	auto bSlotInputs = makeStructured(2, sizeof(LocalAtlasSlotInputGpu), slotInputs.data(), srvSlotInputs);
+
+	D3D11_BUFFER_DESC rbDesc{};
+	rbDesc.ByteWidth = sizeof(LocalAtlasResolvedBoundsGpu) * 2; rbDesc.Usage = D3D11_USAGE_DEFAULT;
+	rbDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+	rbDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; rbDesc.StructureByteStride = sizeof(LocalAtlasResolvedBoundsGpu);
+	ComPtr<ID3D11Buffer> resolvedBoundsBuf;
+	HR(device->CreateBuffer(&rbDesc, nullptr, &resolvedBoundsBuf));
+	ComPtr<ID3D11ShaderResourceView> resolvedBoundsSRV;
+	ComPtr<ID3D11UnorderedAccessView> resolvedBoundsUAV;
+	{
+		D3D11_SHADER_RESOURCE_VIEW_DESC sd2{}; sd2.Format = DXGI_FORMAT_UNKNOWN; sd2.ViewDimension = D3D11_SRV_DIMENSION_BUFFER; sd2.Buffer.NumElements = 2;
+		HR(device->CreateShaderResourceView(resolvedBoundsBuf.Get(), &sd2, &resolvedBoundsSRV));
+		D3D11_UNORDERED_ACCESS_VIEW_DESC ud2{}; ud2.Format = DXGI_FORMAT_UNKNOWN; ud2.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud2.Buffer.NumElements = 2;
+		HR(device->CreateUnorderedAccessView(resolvedBoundsBuf.Get(), &ud2, &resolvedBoundsUAV));
+	}
+
+	{
+		ProxyBakeParamsGpu atlasBp{};
+		atlasBp.invViewProj = invViewProj;
+		atlasBp.voxelDims[0] = 2u;
+		context->UpdateSubresource(bakeCB.Get(), 0, nullptr, &atlasBp, 0, 0);
+		ID3D11Buffer* cbs[]{ pointCB.Get(), bakeCB.Get() };
+		ID3D11Buffer* zeroPtr = zeroCB.Get();
+		context->CSSetConstantBuffers(0, 2, cbs);
+		context->CSSetConstantBuffers(5, 1, &zeroPtr);
+		context->CSSetConstantBuffers(6, 1, &zeroPtr);
+		ID3D11ShaderResourceView* srvs[]{ srvLights.Get(), srvList.Get(), srvGrid.Get(), srvShadows.Get(), srvRooms.Get(), nullptr, srvExtra.Get(), srvTotal.Get(), srvOwners.Get(), srvSlotInputs.Get(), boundsU32SRV.Get() };
+		context->CSSetShaderResources(1, 11, srvs);
+		auto* sm = sampler.Get();
+		context->CSSetSamplers(0, 1, &sm);
+		ID3D11UnorderedAccessView* uAtlas[]{ atlasIrrUAV.Get(), atlasDirUAV.Get(), resolvedBoundsUAV.Get() };
+		context->CSSetUnorderedAccessViews(0, 3, uAtlas, nullptr);
+		context->CSSetShader(bakeLocalAtlasCS.Get(), nullptr, 0);
+		context->Dispatch(2, 2, 4);
+		ID3D11UnorderedAccessView* nullUav[3]{};
+		context->CSSetUnorderedAccessViews(0, 3, nullUav, nullptr);
+		ID3D11ShaderResourceView* nullCsSrvs[11]{};
+		context->CSSetShaderResources(1, 11, nullCsSrvs);
+	}
+
+	sp.info[3] |= 16u; // kFlagLocalAtlasValid
+	context->UpdateSubresource(sampleCB.Get(), 0, nullptr, &sp, 0, 0);
+	ID3D11ShaderResourceView* psAtlasViews[3]{ atlasIrrSRV.Get(), atlasDirSRV.Get(), resolvedBoundsSRV.Get() };
+	context->PSSetShaderResources(47, 3, psAtlasViews);
+
+	const float ctrlAtlasSelf = PackLightControlPayload(0u, 3u, false, false, true, 0x04u, 1u); // slot 0 (emitter 5 -> blocks own 0x04 light)
+	const float ctrlAtlasRecv = PackLightControlPayload(0u, 3u, false, false, true, 0x04u, 2u); // slot 1 (emitter 9 -> receives 0x04 green)
+	const F4 resAtlasSelf = drawAndRead(centerWorld, 5u, ctrlAtlasSelf, 0.0f, { 0,0,0,0 }, 0u);
+	const F4 resAtlasRecv = drawAndRead({ centerWorld.x + 10.0f, centerWorld.y, centerWorld.z }, 9u, ctrlAtlasRecv, 0.0f, { 0,0,0,0 }, 0u);
+	check(resAtlasSelf.x < 1e-4f && resAtlasSelf.y < 1e-4f && resAtlasSelf.z < 1e-4f,
+		"LocalLightAtlas3D slot 0 blocks same-emitter custom channel 0x04 light under OtherEmitters");
+	check(resAtlasRecv.y > 0.5f && resAtlasRecv.x < 1e-4f && resAtlasRecv.z < 1e-4f,
+		"LocalLightAtlas3D slot 1 receives cross-emitter custom channel 0x04 green light with zero bleed");
 
 	// Debug layer verification
 	unsigned debugIssues = 0;

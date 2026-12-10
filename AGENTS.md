@@ -124,6 +124,7 @@ tools\cs-fetch-submodules.bat rem 按固定 commit 钉住拉取 extern/Streamlin
 - **L4 的消费接入原则**：复用现有太阳矩阵来源与 CS 阴影/受光链路；新增显式 opt-in 的公共组合入口，旧入口默认 native-only。太阳直射只乘一次 T，环境/IBL/发光/局部光不受影响；保留水面与体积路径分离、散射专用权重及 EHF 已接受的时间降噪，不把 T 隐式加入 `GetWorldShadow()`。
 - **重构不偷换质量目标**：接口收敛不等于硬边修复或真实软阴影，不借重构擅自改投影覆盖、分辨率、质量参数或预算。新增过滤须独立验证介质语义、边界和成本；移植 CS 的过滤骨架不等于其深度算法可直接复用。
 - **验收依据**：以实际 shader 数值、生产/消费回归、故障负对照和资源/字节码保护检查证明兼容；不以源码字符串或“调用了 CS 函数”代替行为验证。必要的实机与 GPU 性能由用户执行，不提前声称通过。
+- **Debug View 必须严格单通道隔离**：任何 Debug View 只能保留被调试的那一个通道，画面其余一切一律清黑/屏蔽——进入 Debug View 时须将主颜色缓冲清为纯黑 `(0, 0, 0, 1)`，跳过非目标渲染 pass（如 Volume / 非目标 Mesh），且目标 shader 必须绕过所有无关项（基础贴图 RGB、颜色曲线/tint RGB、太阳光、环境光/IBL、自发光、雾、T5 Bounce 等），仅输出被调试的纯通道值（仅保留精灵轮廓覆盖与深度遮挡）。例如 `Proxy Irradiance Only` 画面中只应有纯 `Proxy Irradiance`，其余地方全部为黑。
 
 具体 L4 契约见[透射场生产设计](docs/design/l4-transmittance-production-plan.md)与[消费接入设计](docs/design/l4-transmittance-consumption-plan.md)；CS 能力事实见[能力对照](docs/reference/CS-feature-map.md)。
 

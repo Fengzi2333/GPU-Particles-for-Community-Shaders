@@ -1155,6 +1155,8 @@ public:
 		bool EnableParticleSceneLighting = true;
 		/** @brief Global cap on GPU particle lights injected per frame into LightLimitFix. */
 		uint32_t MaxParticleSceneLights = 64;
+		/** @brief Temporal reprojection smoothing weight for SceneProxy3D (0 = off, up to 0.90). */
+		float SceneProxyTemporalWeight = 0.75f;
 		/** @brief Opt-in particle-center diffuse gather from the main view's SSGI inputs. */
 		bool EnableScreenSpaceBounce = false;
 		/** @brief Session-only debug view isolating pure T5 screen-space bounce light. */
@@ -3154,6 +3156,9 @@ private:
 		ParticleLighting::TermState localShadowVerdict{};
 	};
 	GPUParticlesLightProxy::Manager lightProxy;
+	uint32_t lightProxyDebugMode = 0u; // Session-only: 0=Off, 1=ProxyIrradianceOnly, 2=RoutingPathColors, 3=TemporalReprojection
+	std::vector<uint32_t> instanceLocalAtlasSlotPlusOne;
+	std::vector<GPUParticlesLightProxy::LocalAtlasSlotInput> frameLocalAtlasSlots;
 	struct PointLightingResources
 	{
 		std::unique_ptr<Buffer> extraLights, shadows, rooms;

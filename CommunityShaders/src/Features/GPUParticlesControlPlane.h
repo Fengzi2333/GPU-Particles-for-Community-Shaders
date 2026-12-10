@@ -570,7 +570,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			rec.state == GPUParticlesKernel::InstanceState::Active && rec.overrides.active && !a_paused && a_simDt > 0.0f) {
 			const float travelDistance = hadPrevPos ? (worldPos - prevPos).Length() : 0.0f;
 			const float surfaceArea = def->spawnRateArea > 0.0f ? ResolveEmissionSurfaceArea(*def, presetIndex) : 0.0f;
-			const uint64_t manualBurst = static_cast<uint64_t>(rec.pendingBurstCount) * static_cast<uint64_t>(def->burstCount > 0 ? def->burstCount : 1u);
+			const uint64_t manualBurst = static_cast<uint64_t>(rec.pendingBurstCount);
 			rec.pendingBurstCount = 0;
 			spawnCount = AdvanceEmissionSchedule(
 				*def, rec.emissionClock, a_simDt, travelDistance, surfaceArea,
@@ -706,6 +706,46 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 	// Partition active instances (pinned static + dynamic) into Billboard vs CrossBillboard vs Mesh buckets.
 	// ParticleChain dynamic Ribbons share billboardSimScratch for unified Phase 2 SimulateBatchedCS,
 	// while Phase 1 (EmitCS with birth receipts) and Phase 3 (FinishDynamicRibbonChain) bracket it.
+	instanceLocalAtlasSlotPlusOne.assign(simTableCapacity, 0u);
+	frameLocalAtlasSlots.clear();
+	auto assignLocalAtlasSlot = [&](uint32_t globalInstanceId, RenderMode mode, float litAmount, uint32_t cacheMode,
+									uint32_t receivePolicy, uint32_t receiveMask, const float3& worldPos, float fallbackRadius) {
+		if (globalInstanceId >= simTableCapacity || mode == RenderMode::Volume || mode == RenderMode::Mesh ||
+			litAmount <= 0.0f || cacheMode != 3u)
+			return;
+		if (frameLocalAtlasSlots.size() >= GPUParticlesLightProxy::kMaxLocalAtlasSlots)
+			return;
+		const uint32_t slotIndex = static_cast<uint32_t>(frameLocalAtlasSlots.size());
+		GPUParticlesLightProxy::LocalAtlasSlotInput slotInput{};
+		slotInput.fallbackCenterRadius[0] = worldPos.x;
+		slotInput.fallbackCenterRadius[1] = worldPos.y;
+		slotInput.fallbackCenterRadius[2] = worldPos.z;
+		slotInput.fallbackCenterRadius[3] = std::max(fallbackRadius, 32.0f);
+		slotInput.config[0] = globalInstanceId;
+		slotInput.config[1] = receivePolicy;
+		slotInput.config[2] = receiveMask;
+		slotInput.config[3] = 0u;
+		frameLocalAtlasSlots.push_back(slotInput);
+		instanceLocalAtlasSlotPlusOne[globalInstanceId] = slotIndex + 1u;
+	};
+	for (uint32_t ei = 0; ei < staticCount; ++ei) {
+		const auto& e = emitters[ei];
+		const float maxExt = std::max({ e.shape.halfExtents.x, e.shape.halfExtents.y, e.shape.halfExtents.z, e.radius });
+		const float conservativeRadius = maxExt + std::max(e.speedMax, 0.0f) * std::max(e.lifeMax, 0.0f);
+		assignLocalAtlasSlot(ei, e.renderMode, e.litAmount, e.sceneLight.lightCacheMode,
+			e.sceneLight.receiveParticleLights, e.sceneLight.receiveLightMask, e.previousWorldPosition, conservativeRadius);
+	}
+	for (const auto& p : dynamicRenderParticipants) {
+		if (p.globalInstanceId >= simTableCapacity)
+			continue;
+		const auto& sim = dynamicSimDataScratch[p.globalInstanceId];
+		const float3 worldPos(sim.positionAndRadius[0], sim.positionAndRadius[1], sim.positionAndRadius[2]);
+		const float maxExt = std::max({ sim.halfExtentsAndJitter[0], sim.halfExtentsAndJitter[1], sim.halfExtentsAndJitter[2], sim.positionAndRadius[3] });
+		const float conservativeRadius = maxExt + std::max(sim.gravityAndSpeedMax[3], 0.0f) * std::max(sim.lifeAndShapeBias[1], 0.0f);
+		assignLocalAtlasSlot(p.globalInstanceId, static_cast<RenderMode>(p.renderMode), p.litAmount, p.lightCacheMode,
+			p.receiveParticleLights, p.receiveLightMask, worldPos, conservativeRadius);
+	}
+
 	std::vector<GPUParticlesBatch::InstanceSimData> billboardSimScratch(simTableCapacity);
 	std::vector<GPUParticlesBatch::InstanceSimData> crossSimScratch(simTableCapacity);
 	std::vector<GPUParticlesBatch::InstanceSimData> meshSimScratch(simTableCapacity);
@@ -879,15 +919,35 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 	}
 
 	// Phase 2 (Simulate): unified SimulateBatchedCS across all dynamic Billboards and ParticleChain Ribbons.
+	const bool wantAtlasReduction = !frameLocalAtlasSlots.empty();
+	bool atlasReductionPrepared = false;
+	if (wantAtlasReduction && (!dynamicActiveSlabsScratch.empty() || !dynamicCrossActiveSlabsScratch.empty())) {
+		atlasReductionPrepared = lightProxy.PrepareLocalAtlasReduction(
+			globals::d3d::device, a_context, instanceLocalAtlasSlotPlusOne, !a_paused && a_simDt > 0.0f);
+	}
+	const uint32_t localAtlasSlotCountForSim = atlasReductionPrepared ? static_cast<uint32_t>(frameLocalAtlasSlots.size()) : 0u;
+
 	if (!dynamicActiveSlabsScratch.empty() && simulateBatchedCS && simulateBatchedCB && dynamicActiveSlabsBuffer && dynamicActiveSlabsBuffer->srv) {
-		SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), { 0u, 0u } };
+		SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), { localAtlasSlotCountForSim, 0u } };
 		simulateBatchedCB->Update(simCb);
 		ID3D11Buffer* cbs[1] = { simulateBatchedCB->CB() };
 		ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->srv.get(), dynamicActiveSlabsBuffer->srv.get() };
 		a_context->CSSetShader(simulateBatchedCS.get(), nullptr, 0);
 		a_context->CSSetConstantBuffers(0, 1, cbs);
 		a_context->CSSetShaderResources(0, 2, srvs);
+		if (atlasReductionPrepared) {
+			ID3D11UnorderedAccessView* atlasUav[1] = { lightProxy.LocalAtlasReductionUAV() };
+			ID3D11ShaderResourceView* atlasMapSrv[1] = { lightProxy.LocalAtlasInstanceMapSRV() };
+			a_context->CSSetUnorderedAccessViews(4, 1, atlasUav, nullptr);
+			a_context->CSSetShaderResources(3, 1, atlasMapSrv);
+		}
 		a_context->Dispatch(static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), 1u, 1u);
+		if (atlasReductionPrepared) {
+			ID3D11UnorderedAccessView* nullAtlasUav[1] = { nullptr };
+			ID3D11ShaderResourceView* nullAtlasMapSrv[1] = { nullptr };
+			a_context->CSSetUnorderedAccessViews(4, 1, nullAtlasUav, nullptr);
+			a_context->CSSetShaderResources(3, 1, nullAtlasMapSrv);
+		}
 	}
 
 	if (!dynamicCrossActiveSlabsScratch.empty() && crossAvailable && crossStateBuffer && crossStateBuffer->uav) {
@@ -911,14 +971,26 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			}
 
 			if (simulateBatchedCrossCS && simulateBatchedCB && dynamicCrossActiveSlabsBuffer && dynamicCrossActiveSlabsBuffer->srv) {
-				SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicCrossActiveSlabsScratch.size()), { 0u, 0u } };
+				SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicCrossActiveSlabsScratch.size()), { localAtlasSlotCountForSim, 0u } };
 				simulateBatchedCB->Update(simCb);
 				ID3D11Buffer* cbs[1] = { simulateBatchedCB->CB() };
 				ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->srv.get(), dynamicCrossActiveSlabsBuffer->srv.get() };
 				a_context->CSSetShader(simulateBatchedCrossCS.get(), nullptr, 0);
 				a_context->CSSetConstantBuffers(0, 1, cbs);
 				a_context->CSSetShaderResources(0, 2, srvs);
+				if (atlasReductionPrepared) {
+					ID3D11UnorderedAccessView* atlasUav[1] = { lightProxy.LocalAtlasReductionUAV() };
+					ID3D11ShaderResourceView* atlasMapSrv[1] = { lightProxy.LocalAtlasInstanceMapSRV() };
+					a_context->CSSetUnorderedAccessViews(4, 1, atlasUav, nullptr);
+					a_context->CSSetShaderResources(3, 1, atlasMapSrv);
+				}
 				a_context->Dispatch(static_cast<uint32_t>(dynamicCrossActiveSlabsScratch.size()), 1u, 1u);
+				if (atlasReductionPrepared) {
+					ID3D11UnorderedAccessView* nullAtlasUav[1] = { nullptr };
+					ID3D11ShaderResourceView* nullAtlasMapSrv[1] = { nullptr };
+					a_context->CSSetUnorderedAccessViews(4, 1, nullAtlasUav, nullptr);
+					a_context->CSSetShaderResources(3, 1, nullAtlasMapSrv);
+				}
 			}
 
 			ID3D11UnorderedAccessView* nullCrossUav[1] = { nullptr };

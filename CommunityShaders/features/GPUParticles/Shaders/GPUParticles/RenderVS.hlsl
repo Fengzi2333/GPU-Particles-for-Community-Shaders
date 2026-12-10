@@ -406,7 +406,8 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 			GPUParticles_PointResults.GetDimensions(crossPointCount, crossPointStride);
 			float crossLit = 0.0f, crossLightCtrl = 0.0f;
 			GPUParticles_LoadEmitterLightParams(particleEmitterIndex, crossLit, crossLightCtrl);
-			crossOutput.pointLighting = (slotIndex < crossPointCount ? GPUParticles_PointResults[slotIndex].rgb : 0.0f.xxx) +
+			const bool isolateProxyDirect = ((GPUParticles_VsProxyInfo.w >> 8u) & 7u) == 1u;
+			crossOutput.pointLighting = (!isolateProxyDirect && slotIndex < crossPointCount ? GPUParticles_PointResults[slotIndex].rgb : 0.0f.xxx) +
 				GPUParticles_EvaluateSegCVs(particle.position, particleEmitterIndex, slotIndex, 3u, crossLightCtrl, crossLit);
 			return crossOutput;
 		}
@@ -586,7 +587,8 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	GPUParticles_PointResults.GetDimensions(pointCount, pointStride);
 	float bbLit = 0.0f, bbLightCtrl = 0.0f;
 	GPUParticles_LoadEmitterLightParams(particleEmitterIndex, bbLit, bbLightCtrl);
-	output.pointLighting = (slotIndex < pointCount ? GPUParticles_PointResults[slotIndex].rgb : 0.0f.xxx) +
+	const bool isolateProxyDirect = ((GPUParticles_VsProxyInfo.w >> 8u) & 7u) == 1u;
+	output.pointLighting = (!isolateProxyDirect && slotIndex < pointCount ? GPUParticles_PointResults[slotIndex].rgb : 0.0f.xxx) +
 		GPUParticles_EvaluateSegCVs(particle.position, particleEmitterIndex, slotIndex, 3u, bbLightCtrl, bbLit);
 	output.cameraWS = GPUParticles_CameraPosAdjust.xyz;
 	// The clip probe payload: exactly the view space position this shader computed, unprojected and

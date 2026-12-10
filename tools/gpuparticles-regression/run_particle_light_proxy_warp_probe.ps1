@@ -32,6 +32,12 @@ if ($LASTEXITCODE -ne 0) { throw "fxc bake scene failed: $LASTEXITCODE" }
 & $fxc /nologo /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_PROXY_BAKE_PARTICLE=1 @inc /Fo "$build\proxy_bake_particle.bin" "$cs\features\GPUParticles\Shaders\GPUParticles\LightProxyBakeCS.hlsl"
 if ($LASTEXITCODE -ne 0) { throw "fxc bake particle failed: $LASTEXITCODE" }
 
+& $fxc /nologo /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_PROXY_BAKE_LOCAL_ATLAS=1 @inc /Fo "$build\proxy_bake_local_atlas.bin" "$cs\features\GPUParticles\Shaders\GPUParticles\LightProxyBakeCS.hlsl"
+if ($LASTEXITCODE -ne 0) { throw "fxc bake local atlas failed: $LASTEXITCODE" }
+
+& $fxc /nologo /T cs_5_0 /E main /D COMPUTESHADER @inc /Fo "$build\simulate_batched.bin" "$cs\features\GPUParticles\Shaders\GPUParticles\SimulateBatchedCS.hlsl"
+if ($LASTEXITCODE -ne 0) { throw "fxc simulate batched failed: $LASTEXITCODE" }
+
 & $fxc /nologo /T vs_5_0 /E main /D GPUPARTICLES_SORTED_LIST=1 @inc /Fo "$build\render_vs_sorted.bin" "$cs\features\GPUParticles\Shaders\GPUParticles\RenderVS.hlsl"
 if ($LASTEXITCODE -ne 0) { throw "fxc render vs failed: $LASTEXITCODE" }
 
@@ -50,7 +56,9 @@ try {
         "$build\proxy_bake_particle.bin" `
         "$build\render_vs_sorted.bin" `
         "$build\render_ps.bin" `
-        "$build\volume_froxel_light.bin"
+        "$build\volume_froxel_light.bin" `
+        "$build\proxy_bake_local_atlas.bin" `
+        "$build\simulate_batched.bin"
     exit $LASTEXITCODE
 } finally {
     Pop-Location
