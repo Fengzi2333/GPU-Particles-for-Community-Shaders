@@ -232,11 +232,15 @@ namespace
 		assert(!kernel.PendingGpuPoolWipe());
 	}
 
-	void TestWorldPositionSurvivesOverridesWithoutPosition()
+	void TestWorldPositionHostKeepsItsPosition()
 	{
 		RuntimeKernel kernel(16);
 		kernel.ConfigurePool(0u, 2u, 0u, { .sceneLights = 4 });
 		kernel.Archetypes().Replace(MakeSampleRegistry());
+		const auto at = [](const InstanceRecord* a_rec, float a_x, float a_y, float a_z) {
+			const float* pos = a_rec ? a_rec->FixedWorldPos() : nullptr;
+			return pos && pos[0] == a_x && pos[1] == a_y && pos[2] == a_z;
+		};
 
 		SpawnRequest req{};
 		req.presetName = "spark_small";
@@ -250,38 +254,42 @@ namespace
 		DynamicOverrides tint{};
 		tint.colorTint[0] = 0.5f;
 		assert(kernel.EnqueueOverrides(t, tint));
-
 		std::vector<PendingSlabClear> clears;
 		bool fullWipe = false;
 		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
 		const auto* rec = kernel.GetRecord(t);
-		assert(rec != nullptr);
-		assert(rec->overrides.colorTint[0] == 0.5f);
-		assert(rec->overrides.hasWorldPos);
-		assert(rec->overrides.worldPos[0] == 100.0f && rec->overrides.worldPos[1] == -200.0f && rec->overrides.worldPos[2] == 300.0f);
+		assert(rec != nullptr && rec->overrides.colorTint[0] == 0.5f);
+		assert(at(rec, 100.0f, -200.0f, 300.0f));
 
+		// A moved host stays where it was moved when the next override names no position.
 		DynamicOverrides move{};
 		move.hasWorldPos = true;
 		move.worldPos[0] = 1.0f;
 		move.worldPos[1] = 2.0f;
 		move.worldPos[2] = 3.0f;
 		assert(kernel.EnqueueOverrides(t, move));
+		assert(kernel.EnqueueOverrides(t, tint));
 		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
 		rec = kernel.GetRecord(t);
-		assert(rec != nullptr && rec->overrides.worldPos[0] == 1.0f && rec->overrides.worldPos[2] == 3.0f);
+		assert(at(rec, 1.0f, 2.0f, 3.0f));
+		assert(!rec->overrides.hasWorldPos);
 
+		// A pinned target host follows its target again once an override drops the position.
 		SpawnRequest hosted{};
 		hosted.presetName = "spark_small";
 		hosted.hostKind = HostKind::ObjectRefHandle;
 		hosted.targetHandle = 0x42u;
 		const InstanceToken h = kernel.SpawnInstanceSync(hosted);
 		assert(h != kInvalidToken);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(kernel.GetRecord(h) && kernel.GetRecord(h)->FixedWorldPos() == nullptr);
 		assert(kernel.EnqueueOverrides(h, move));
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(at(kernel.GetRecord(h), 1.0f, 2.0f, 3.0f));
 		assert(kernel.EnqueueOverrides(h, tint));
 		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
 		rec = kernel.GetRecord(h);
-		assert(rec != nullptr && rec->overrides.hasWorldPos && rec->overrides.worldPos[1] == 2.0f);
-		assert(rec->overrides.colorTint[0] == 0.5f);
+		assert(rec != nullptr && rec->FixedWorldPos() == nullptr && rec->overrides.colorTint[0] == 0.5f);
 	}
 
 	void TestConcurrentArchetypeSnapshotVsReload()
@@ -739,7 +747,7 @@ int main()
 	TestSubpoolAtomicRollback();
 	TestSameFrameOrderingDrainingPauseAndAntiABA();
 	TestHardKillTagOverwriteAndTwoStepCleanup();
-	TestWorldPositionSurvivesOverridesWithoutPosition();
+	TestWorldPositionHostKeepsItsPosition();
 	TestConcurrentArchetypeSnapshotVsReload();
 	TestSidecarArenaBudgetAndArchetypeDesc();
 	TestTier1ContactArenaPreemptionAndDowngrade();

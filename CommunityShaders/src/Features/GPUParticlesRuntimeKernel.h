@@ -980,6 +980,8 @@ namespace GPUParticlesKernel
 		ContactSlabAllocation contactSlab{};
 		float contactPendingDt = 0.0f;
 		DynamicOverrides overrides{};
+		/** @brief Where a WorldPosition host stands; overrides.worldPos applies only while overrides.hasWorldPos is set. */
+		float hostWorldPos[3] = { 0.0f, 0.0f, 0.0f };
 		uint32_t pendingBurstCount = 0;
 		uint32_t logicalQuota = 0;
 		float ttlRemaining = -1.0f;
@@ -993,6 +995,14 @@ namespace GPUParticlesKernel
 		[[nodiscard]] uint32_t EffectiveQuota() const noexcept
 		{
 			return (logicalQuota > 0 && logicalQuota < slab.quota) ? logicalQuota : slab.quota;
+		}
+
+		/** @brief The position this instance is given: its override's, else a WorldPosition host's own; nullptr follows the target. */
+		[[nodiscard]] const float* FixedWorldPos() const noexcept
+		{
+			if (overrides.hasWorldPos)
+				return overrides.worldPos;
+			return hostKind == HostKind::WorldPosition ? hostWorldPos : nullptr;
 		}
 	};
 
@@ -1226,13 +1236,10 @@ namespace GPUParticlesKernel
 					break;
 				case CommandKind::SetDynamicOverrides:
 					if (auto* rec = FindActiveRecord(cmd.token)) {
-						const DynamicOverrides previous = rec->overrides;
 						rec->overrides = cmd.overrides;
-						// An override without a position leaves the current one (a world-position host's spawn point, a pin).
-						if (!cmd.overrides.hasWorldPos && previous.hasWorldPos) {
-							std::copy(std::begin(previous.worldPos), std::end(previous.worldPos), std::begin(rec->overrides.worldPos));
-							rec->overrides.hasWorldPos = true;
-						}
+						// Moving a world-position host moves its base: the next override without a position keeps it there.
+						if (rec->hostKind == HostKind::WorldPosition && cmd.overrides.hasWorldPos)
+							std::copy(std::begin(cmd.overrides.worldPos), std::end(cmd.overrides.worldPos), std::begin(rec->hostWorldPos));
 					}
 					break;
 				case CommandKind::TriggerBurst:
@@ -1600,10 +1607,9 @@ namespace GPUParticlesKernel
 			rec.desiredSimBackend = desiredBackend;
 			rec.simBackend = chosenBackend;
 			rec.contactSlab = contactSlab;
-			rec.overrides.worldPos[0] = a_cmd.spawn.worldPos[0];
-			rec.overrides.worldPos[1] = a_cmd.spawn.worldPos[1];
-			rec.overrides.worldPos[2] = a_cmd.spawn.worldPos[2];
-			rec.overrides.hasWorldPos = (a_cmd.spawn.hostKind == HostKind::WorldPosition);
+			rec.hostWorldPos[0] = a_cmd.spawn.worldPos[0];
+			rec.hostWorldPos[1] = a_cmd.spawn.worldPos[1];
+			rec.hostWorldPos[2] = a_cmd.spawn.worldPos[2];
 			rec.lastWorldPos[0] = a_cmd.spawn.worldPos[0];
 			rec.lastWorldPos[1] = a_cmd.spawn.worldPos[1];
 			rec.lastWorldPos[2] = a_cmd.spawn.worldPos[2];
