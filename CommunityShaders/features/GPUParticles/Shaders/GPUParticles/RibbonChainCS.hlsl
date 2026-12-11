@@ -37,7 +37,7 @@ void RibbonFail(inout RibbonChainStream stream) {stream.valid=0;InterlockedAdd(R
  }
  if(stream.count!=liveCount||(stream.count==0)!=(stream.head==R_INVALID)||previous!=stream.tail){RibbonFail(stream);return;}
  [loop]for(uint birth=0;birth<RibbonEmitter.birth.z;++birth){
-  RibbonBirthReceipt receipt=RibbonReceipts[birth];uint2 sequence=RibbonAdd(RibbonEmitter.birth.xy,birth);
+  RibbonBirthReceipt receipt=RibbonReceipts[base+birth];uint2 sequence=RibbonAdd(RibbonEmitter.birth.xy,birth);
   if(!RibbonEqual(receipt.sequence,sequence)||receipt.valid>1){RibbonFail(stream);return;}
   if(receipt.valid==0){InterlockedAdd(RibbonCounters[0],1);continue;}
   if(receipt.slot<RibbonEmitter.ranges.z||receipt.slot-RibbonEmitter.ranges.z>=quota){RibbonFail(stream);return;}

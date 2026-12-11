@@ -39,7 +39,8 @@ void GPUParticles::InvalidateRibbon(bool allowRebuild)
  GPUParticlesReloadTrace::Scope trace("InvalidateRibbon");
  GPUParticlesReloadTrace::Mark("InvalidateRibbon.allowRebuild",allowRebuild);
  ribbonRuntime.available=false;ribbonRuntime.frame=UINT32_MAX;ribbonRuntime.pending=allowRebuild;
- ribbonConsumer.ready=false;ribbonConsumer.pointReady=false;
+ runtimeKernel.SetRibbonStreamLimit(0u);
+ runtimeKernel.ConfigureSidecarPool(GPUParticlesKernel::SidecarKind::RibbonChain,0u,0u,48u);
  GPUParticlesReloadTrace::Mark("InvalidateRibbon.consumerDestroy.before",allowRebuild);
  if(allowRebuild)ribbonConsumer={};
  GPUParticlesReloadTrace::Mark("InvalidateRibbon.consumerDestroy.after",allowRebuild);
@@ -74,16 +75,61 @@ void GPUParticles::PrepareRibbonResources()
    data.publication={0,uint32_t(candidate.mainGeneration),uint32_t(candidate.mainGeneration>>32),GPUParticlesRibbon::PublicationFlags(dense)};
    flow.phase=config.angle*0.017453292519943295;
    if(history){flow.history.Initialize(config,dense,generation);historyCount+=count+1;}
-   else{chainCount+=count;++streamCount;birthCount=std::max(birthCount,count);}
+   else{chainCount+=count;++streamCount;birthCount+=count;}
    endpointCount+=count+(history?1u:0u);segmentCount+=count*config.subdivisions;
    candidate.flows.push_back(std::move(flow));definition.ribbonDense=dense;
+  }
+  candidate.staticFlowCount=static_cast<uint32_t>(candidate.flows.size());
+  bool hasChainPreset=false;
+  if(candidate.staticFlowCount>0 && dynamicSuperblocks>0){
+   uint32_t maxHist=16u, maxChain=64u, maxSub=1u;
+   for(const auto& definition:emitters){
+    if(definition.renderMode!=RenderMode::Ribbon)continue;
+    if(definition.ribbon.source==GPUParticlesRibbon::SourceKind::SourceHistory)
+     maxHist=std::max(maxHist,std::clamp(definition.ribbon.historyCapacity,16u,256u));
+    else{
+     hasChainPreset=true;
+     maxChain=std::max(maxChain,std::clamp(definition.quota,1u,256u));
+    }
+    maxSub=std::max(maxSub,std::clamp(definition.ribbon.subdivisions,1u,8u));
+   }
+   for(uint32_t d=0; d<RibbonRuntime::kMaxDynamicRibbonFlows; ++d){
+    const uint32_t addEndpoints=std::max(maxHist+1u,hasChainPreset?maxChain:0u);
+    const uint32_t addSegments=std::max(maxHist,hasChainPreset?maxChain:0u)*maxSub;
+    const uint32_t addChain=hasChainPreset?maxChain:0u;
+    const uint32_t addStream=hasChainPreset?1u:0u;
+    if(uint64_t(endpointCount)+addEndpoints>GPUParticlesRibbon::MaximumPoints ||
+       uint64_t(segmentCount)+addSegments>GPUParticlesRibbon::MaximumSegments)break;
+    const uint64_t nextBytes=64ull*(historyCount+maxHist+1u)+48ull*(chainCount+addChain)+32ull*(streamCount+addStream)+
+     16ull*(chainCount+addChain)+80ull*(endpointCount+addEndpoints)+16ull*(segmentCount+addSegments)+
+     208ull*(candidate.flows.size()+1)+224ull;
+    if(nextBytes>256ull*1024*1024)break;
+    RibbonRuntime::DynamicRibbonBinding binding{};
+    binding.historyBase=historyCount; binding.historyCapacity=maxHist;
+    binding.chainBase=chainCount; binding.chainCapacity=addChain;
+    binding.endpointBase=endpointCount; binding.segmentBase=segmentCount; binding.maxSubdivisions=maxSub;
+    historyCount+=maxHist+1u;
+    chainCount+=addChain; streamCount+=addStream; birthCount=chainCount;
+    endpointCount+=addEndpoints; segmentCount+=addSegments;
+    RibbonFlow dynFlow{};
+    dynFlow.data.mode={0u,0u,0u,0u};
+    dynFlow.data.ranges={binding.historyBase,1u,0u,0u};
+    dynFlow.data.render={binding.endpointBase,binding.segmentBase,1u,UINT32_MAX};
+    dynFlow.data.generation={0u,0u,uint32_t(candidate.resourceGeneration),uint32_t(candidate.resourceGeneration>>32)};
+    dynFlow.data.publication={0u,uint32_t(candidate.mainGeneration),uint32_t(candidate.mainGeneration>>32),0u};
+    candidate.flows.push_back(std::move(dynFlow));
+    candidate.dynamicBindings.push_back(binding);
+   }
   }
   if(candidate.flows.empty()){
    GPUParticlesReloadTrace::Mark("PrepareRibbonResources.emptyCommit.before",0);
    ribbonRuntime=std::move(candidate);
+   runtimeKernel.SetRibbonStreamLimit(0u);
+   runtimeKernel.ConfigureSidecarPool(GPUParticlesKernel::SidecarKind::RibbonChain,0u,0u,48u);
    GPUParticlesReloadTrace::Mark("PrepareRibbonResources.emptyCommit.after",0);
    return;
   }
+  candidate.endpointCount=endpointCount;
   const uint64_t rows=candidate.flows.size();
   const uint64_t bytes=64ull*historyCount+48ull*chainCount+32ull*streamCount+16ull*birthCount+80ull*endpointCount+16ull*segmentCount+208ull*rows+224;
   candidate.allocatedBytes=64ull*historyCount+48ull*chainCount+32ull*streamCount+16ull*birthCount+64ull*endpointCount+16ull*segmentCount+192ull*rows+224;
@@ -132,7 +178,7 @@ void GPUParticles::PrepareRibbonResources()
   candidate.segment=compile(L"Data\\Shaders\\GPUParticles\\RibbonSegmentsCS.hlsl",{});
   GPUParticlesReloadTrace::Mark("PrepareRibbonResources.compile.segment.after");
   uint32_t streamIndex=0;
-  for(auto& flow:candidate.flows)if(flow.data.mode.x==1){
+  for(size_t fi=0;fi<candidate.flows.size();++fi){auto& flow=candidate.flows[fi];if(flow.data.mode.x==1 || (fi>=candidate.staticFlowCount && hasChainPreset)){
    D3D11_SHADER_RESOURCE_VIEW_DESC srv{};srv.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;srv.Buffer.FirstElement=streamIndex;srv.Buffer.NumElements=1;
    GPUParticlesReloadTrace::Mark("PrepareRibbonResources.streamSRV.before",streamIndex);
    DX::ThrowIfFailed(globals::d3d::device->CreateShaderResourceView(candidate.streams->resource.get(),&srv,flow.streamInput.put()));Util::SetResourceName(flow.streamInput.get(),"GPUParticles::RibbonStreamInput");
@@ -141,10 +187,13 @@ void GPUParticles::PrepareRibbonResources()
    GPUParticlesReloadTrace::Mark("PrepareRibbonResources.streamUAV.before",uav.Buffer.FirstElement);
    DX::ThrowIfFailed(globals::d3d::device->CreateUnorderedAccessView(candidate.streams->resource.get(),&uav,flow.streamOutput.put()));Util::SetResourceName(flow.streamOutput.get(),"GPUParticles::RibbonStreamOutput");
    GPUParticlesReloadTrace::Mark("PrepareRibbonResources.streamUAV.after",uav.Buffer.FirstElement);
-  }
+  }}
   candidate.available=true;
   GPUParticlesReloadTrace::Mark("PrepareRibbonResources.commit.before",candidate.flows.size());
   ribbonRuntime=std::move(candidate);
+  if(hasChainPreset) runtimeKernel.ConfigureSidecarPool(GPUParticlesKernel::SidecarKind::RibbonChain,0u,1u,48u);
+  else runtimeKernel.ConfigureSidecarPool(GPUParticlesKernel::SidecarKind::RibbonChain,0u,0u,48u);
+  runtimeKernel.SetRibbonStreamLimit(static_cast<uint32_t>(ribbonRuntime.dynamicBindings.size()));
   GPUParticlesReloadTrace::Mark("PrepareRibbonResources.commit.after",ribbonRuntime.flows.size());
  }catch(const std::exception& error){InvalidateRibbon(false);logger::error("[GPU Particles] Ribbon resource/shader transaction failed: {}; other shapes continue; explicit invalidation required",error.what());}
  catch(...){InvalidateRibbon(false);logger::error("[GPU Particles] Ribbon resource transaction failed; other shapes continue");}
@@ -192,7 +241,7 @@ void GPUParticles::AdvanceRibbonSources(float deltaTime,bool paused)
  GPUParticlesReloadTrace::Scope trace("AdvanceRibbonSources");
  if(!ribbonRuntime.available)return;
  try{
-  for(auto& flow:ribbonRuntime.flows){auto& data=flow.data;auto& definition=emitters[data.render.w];auto source=TryResolveRibbonSource(definition,flow);
+  for(size_t fi=0;fi<ribbonRuntime.staticFlowCount && fi<ribbonRuntime.flows.size();++fi){auto& flow=ribbonRuntime.flows[fi];auto& data=flow.data;auto& definition=emitters[data.render.w];auto source=TryResolveRibbonSource(definition,flow);
    if(ribbonIdentityCounter==UINT64_MAX)throw std::overflow_error("Ribbon source generation exhausted");
    uint64_t generation=uint64_t(data.generation.x)|(uint64_t(data.generation.y)<<32);
    if(data.mode.x==0){
@@ -210,11 +259,103 @@ void GPUParticles::AdvanceRibbonSources(float deltaTime,bool paused)
    data.publication.x=globals::state->frameCount;data.birth={0,0,0,definition.ribbon.maxSamples};
    flow.sourceValid=source.valid;flow.sourceIdentity=source.identity;flow.wasPaused=paused;
   }
+  const auto& kernelInstances=runtimeKernel.Instances();
+  for(auto& binding:ribbonRuntime.dynamicBindings){
+   if(!binding.active)continue;
+   const uint32_t bSlot=GPUParticlesKernel::TokenSlot(binding.token);
+   const bool alive=(bSlot<kernelInstances.size() && kernelInstances[bSlot].token==binding.token &&
+    (kernelInstances[bSlot].state==GPUParticlesKernel::InstanceState::Active || kernelInstances[bSlot].state==GPUParticlesKernel::InstanceState::Draining));
+   if(!alive){
+    binding.active=false;
+    const uint32_t dense=ribbonRuntime.staticFlowCount+static_cast<uint32_t>(&binding-ribbonRuntime.dynamicBindings.data());
+    if(dense<ribbonRuntime.flows.size()){
+     ribbonRuntime.flows[dense].data.sourceValid=0u;
+     ribbonRuntime.flows[dense].data.publication.w&=~1u;
+    }
+   }
+  }
+  for(uint32_t slot=0;slot<static_cast<uint32_t>(kernelInstances.size());++slot){
+   const auto& rec=kernelInstances[slot];
+   if(rec.state!=GPUParticlesKernel::InstanceState::Active && rec.state!=GPUParticlesKernel::InstanceState::Draining)continue;
+   uint32_t presetIndex=UINT32_MAX;
+   for(uint32_t ei=0;ei<static_cast<uint32_t>(emitters.size());++ei){if(emitters[ei].name==rec.presetName){presetIndex=ei;break;}}
+   if(presetIndex==UINT32_MAX || emitters[presetIndex].renderMode!=RenderMode::Ribbon)continue;
+   const auto& def=emitters[presetIndex];
+   const auto& config=def.ribbon;
+   const bool isHistory=config.source==GPUParticlesRibbon::SourceKind::SourceHistory;
+   size_t dynSlot=SIZE_MAX;
+   for(size_t d=0;d<ribbonRuntime.dynamicBindings.size();++d){if(ribbonRuntime.dynamicBindings[d].active && ribbonRuntime.dynamicBindings[d].token==rec.token){dynSlot=d;break;}}
+   bool newlyClaimed=false;
+   if(dynSlot==SIZE_MAX){
+    for(size_t d=0;d<ribbonRuntime.dynamicBindings.size();++d){
+     if(!ribbonRuntime.dynamicBindings[d].active && (isHistory || ribbonRuntime.dynamicBindings[d].chainCapacity>0)){
+      dynSlot=d; newlyClaimed=true; break;
+     }
+    }
+   }
+   if(dynSlot==SIZE_MAX)continue;
+   auto& binding=ribbonRuntime.dynamicBindings[dynSlot];
+   const uint32_t dense=ribbonRuntime.staticFlowCount+static_cast<uint32_t>(dynSlot);
+   if(dense>=ribbonRuntime.flows.size())continue;
+   auto& flow=ribbonRuntime.flows[dense];
+   auto& data=flow.data;
+   const uint32_t globalId=DynamicInstanceBase()+slot;
+   const uint32_t logicalQuota=rec.EffectiveQuota();
+   const uint32_t count=isHistory?std::min(config.historyCapacity,binding.historyCapacity):std::min(logicalQuota,binding.chainCapacity);
+   const uint32_t subdiv=std::min(config.subdivisions,binding.maxSubdivisions);
+   if(newlyClaimed){
+    binding.active=true; binding.token=rec.token; binding.presetEmitterIndex=presetIndex;
+    binding.globalInstanceId=globalId; binding.slotBase=rec.slab.slotBase; binding.quota=isHistory?logicalQuota:count;
+    uint64_t gen=++ribbonIdentityCounter;
+    data.mode={uint32_t(config.source),config.facing,config.widthDriver,config.colorDriver};
+    data.ranges={isHistory?binding.historyBase:binding.chainBase,count,rec.slab.slotBase,isHistory?logicalQuota:count};
+    data.render={binding.endpointBase,binding.segmentBase,subdiv,globalId};
+    data.generation={uint32_t(gen),uint32_t(gen>>32),uint32_t(ribbonRuntime.resourceGeneration),uint32_t(ribbonRuntime.resourceGeneration>>32)};
+    data.sampling={config.sampleTime,config.sampleDistance,config.lifetime,config.breakDistance};
+    data.geometry={config.segmentLength,config.joinLimit,config.repeatLength,0};
+    data.reference=config.reference; data.uvMode=config.uvMode;
+    data.publication={0,uint32_t(ribbonRuntime.mainGeneration),uint32_t(ribbonRuntime.mainGeneration>>32),GPUParticlesRibbon::PublicationFlags(dense)};
+    flow.phase=config.angle*0.017453292519943295;
+    flow.sourceValid=false; flow.resetNeeded=!isHistory; flow.sequence=0;
+    if(isHistory){
+     auto dynCfg=config; dynCfg.historyCapacity=count;
+     flow.history.Initialize(dynCfg,dense,gen);
+    }
+   }
+   float3 worldPos{};
+   GPUParticlesRibbon::Source source{};
+   if(ResolveDynamicHostPosition(rec,worldPos)){
+    source.position={worldPos.x,worldPos.y,worldPos.z};
+    source.identity=rec.token;
+    source.valid=GPUParticlesRibbon::Finite(source.position);
+   }
+   uint64_t generation=uint64_t(data.generation.x)|(uint64_t(data.generation.y)<<32);
+   if(data.mode.x==0){
+    auto dynCfg=config; dynCfg.historyCapacity=count;
+    flow.history.Advance(dynCfg,source,deltaTime,paused,++ribbonIdentityCounter);
+    generation=flow.history.generation;
+   }else{
+    bool discontinuity=!flow.sourceValid||flow.sourceIdentity!=source.identity;
+    if(!paused&&!flow.wasPaused&&source.valid&&flow.sourceValid&&GPUParticlesRibbon::Distance(data.currentSource,source.position)>config.breakDistance)discontinuity=true;
+    if(discontinuity&&source.valid){generation=++ribbonIdentityCounter;flow.resetNeeded=true;flow.sequence=0;}
+    if(!paused)flow.phase=std::remainder(flow.phase+config.speed*0.017453292519943295*deltaTime,6.283185307179586);
+   }
+   data.previousSource=paused||flow.wasPaused||!flow.sourceValid?source.position:data.currentSource;
+   data.currentSource=source.position; data.sourceValid=source.valid?1u:0u; data.orientation=source.orientation;
+   data.geometry.w=float(data.mode.x==0?flow.history.phase:flow.phase); data.deltaTime=paused?0:deltaTime;
+   data.generation.x=uint32_t(generation); data.generation.y=uint32_t(generation>>32);
+   data.publication.x=globals::state->frameCount; data.birth={0,0,0,config.maxSamples};
+   flow.sourceValid=source.valid; flow.sourceIdentity=source.identity; flow.wasPaused=paused;
+  }
   if(ribbonRuntime.history){
    GPUParticlesReloadTrace::Mark("AdvanceRibbonSources.historyMap.before");
    D3D11_MAPPED_SUBRESOURCE mapping{};DX::ThrowIfFailed(globals::d3d::context->Map(ribbonRuntime.history->resource.get(),0,D3D11_MAP_WRITE_DISCARD,0,&mapping));
    GPUParticlesReloadTrace::Mark("AdvanceRibbonSources.historyMap.after");
-   for(const auto& flow:ribbonRuntime.flows)if(flow.data.mode.x==0)std::memcpy(static_cast<std::byte*>(mapping.pData)+size_t(flow.data.ranges.x)*64,flow.history.points.data(),flow.history.points.size()*64);
+   for(size_t fi=0;fi<ribbonRuntime.flows.size();++fi){
+    const auto& flow=ribbonRuntime.flows[fi];
+    if(flow.data.mode.x==0 && !flow.history.points.empty() && (fi<ribbonRuntime.staticFlowCount || ribbonRuntime.dynamicBindings[fi-ribbonRuntime.staticFlowCount].active))
+     std::memcpy(static_cast<std::byte*>(mapping.pData)+size_t(flow.data.ranges.x)*64,flow.history.points.data(),flow.history.points.size()*64);
+   }
    GPUParticlesReloadTrace::Mark("AdvanceRibbonSources.historyUnmap.before");
    globals::d3d::context->Unmap(ribbonRuntime.history->resource.get(),0);
    GPUParticlesReloadTrace::Mark("AdvanceRibbonSources.historyUnmap.after");
@@ -268,14 +409,58 @@ void GPUParticles::FinishRibbonChain(EmitterDefinition& definition)
  }catch(...){InvalidateRibbon(false);}
 }
 
+bool GPUParticles::BeginDynamicRibbonBirths(uint32_t dense,uint32_t maxSamples,uint64_t requested,uint32_t& spawnCount)
+{
+ const uint32_t submitted=spawnCount;spawnCount=0;if(!ribbonRuntime.available||dense>=ribbonRuntime.flows.size())return false;
+ try{
+  auto context=globals::d3d::context;auto& flow=ribbonRuntime.flows[dense];auto& data=flow.data;
+  if(flow.sequence>UINT64_MAX-requested)throw std::overflow_error("Ribbon logical sequence exhausted");
+  uint64_t sequence=flow.sequence;flow.sequence+=requested;
+  spawnCount=data.sourceValid?submitted:0u;
+  data.birth={uint32_t(sequence),uint32_t(sequence>>32),spawnCount,maxSamples};
+  ribbonRuntime.constants->Update(data);
+  ID3D11Buffer* cb=ribbonRuntime.constants->CB();context->CSSetConstantBuffers(3,1,&cb);
+  if(flow.resetNeeded){
+   ID3D11UnorderedAccessView* resetViews[5]{particleBuffer->uav.get(),deadListBuffer->uav.get(),deadCountBuffer->uav.get(),ribbonRuntime.slots->uav.get(),flow.streamOutput.get()};
+   RibbonProduction::Unbind(context);context->CSSetUnorderedAccessViews(0,5,resetViews,nullptr);context->CSSetShader(ribbonRuntime.reset.get(),nullptr,0);
+   context->Dispatch(1,1,1);
+   RibbonProduction::Unbind(context);flow.resetNeeded=false;
+  }
+  ID3D11UnorderedAccessView* receipt=ribbonRuntime.receipts->uav.get();context->CSSetUnorderedAccessViews(3,1,&receipt,nullptr);return true;
+ }catch(...){spawnCount=0;InvalidateRibbon(false);return false;}
+}
+
+void GPUParticles::FinishDynamicRibbonChain(uint32_t dense)
+{
+ if(!ribbonRuntime.available||dense>=ribbonRuntime.flows.size())return;
+ try{
+  auto context=globals::d3d::context;auto& flow=ribbonRuntime.flows[dense];
+  ribbonRuntime.constants->Update(flow.data);
+  ID3D11Buffer* cb=ribbonRuntime.constants->CB();
+  RibbonProduction::Unbind(context);
+  context->CSSetConstantBuffers(3,1,&cb);
+  ID3D11ShaderResourceView* reads[2]{particleBuffer->srv.get(),ribbonRuntime.receipts->srv.get()};context->CSSetShaderResources(0,2,reads);
+  ID3D11UnorderedAccessView* writes[3]{ribbonRuntime.slots->uav.get(),flow.streamOutput.get(),ribbonRuntime.counters->uav.get()};context->CSSetUnorderedAccessViews(3,3,writes,nullptr);
+  context->CSSetShader(ribbonRuntime.chain.get(),nullptr,0);
+  context->Dispatch(1,1,1);
+  RibbonProduction::Unbind(context);
+ }catch(...){InvalidateRibbon(false);}
+}
+
 void GPUParticles::PublishRibbonFrame(bool advanced)
 {
  GPUParticlesReloadTrace::Scope trace("PublishRibbonFrame");
  if(!ribbonRuntime.available)return;
  try{
   auto context=globals::d3d::context;
-  for(size_t index=0;index<ribbonRuntime.flows.size();++index){auto& flow=ribbonRuntime.flows[index];auto& data=flow.data;data.publication.x=globals::state->frameCount;
+  for(size_t index=0;index<ribbonRuntime.flows.size();++index){
+   auto& flow=ribbonRuntime.flows[index];auto& data=flow.data;
+   if(index>=ribbonRuntime.staticFlowCount && !ribbonRuntime.dynamicBindings[index-ribbonRuntime.staticFlowCount].active){
+    data.sourceValid=0u; data.publication.w&=~1u; continue;
+   }
+   data.publication.x=globals::state->frameCount;
    data.publication.y=uint32_t(frameLifecycle.Generation());data.publication.z=uint32_t(frameLifecycle.Generation()>>32);
+   data.publication.w=GPUParticlesRibbon::PublicationFlags(static_cast<uint32_t>(index));
    if(!advanced)continue;
    GPUParticlesReloadTrace::Mark("PublishRibbonFrame.UpdateCB.before",index);
    ribbonRuntime.constants->Update(data);

@@ -13,7 +13,7 @@ using Microsoft::WRL::ComPtr;
 static void Check(HRESULT hr){if(FAILED(hr))throw hr;}
 struct V{float x{},y{},z{},w{};};
 struct Shadow{float transform[16]{};V parameters;unsigned metadata[4]{};};
-struct Parameters{float matrices[32]{};V camera,depth;unsigned cluster[4]{},counts[4]{};};
+struct Parameters{float matrices[32]{};V camera,depth;unsigned cluster[4]{},counts[4]{},particleLights[4]{};};
 struct Buffer{ComPtr<ID3D11Buffer> resource;ComPtr<ID3D11ShaderResourceView> srv;ComPtr<ID3D11UnorderedAccessView> uav;};
 int main(int argc,char** argv)try{
  if(argc!=3)return 2;bool capacity=std::string(argv[2])=="capacity";
@@ -30,12 +30,13 @@ int main(int argc,char** argv)try{
   // A small partial upload avoids allocating a 256 MiB CPU mirror of the pool.
   std::vector<float> tail(65*16);for(unsigned i=0;i<65;++i){tail[i*16+7]=10;tail[i*16+8]=1;}
   D3D11_BOX tailBox{(maximum-65)*64,0,0,maximum*64,1,1};context->UpdateSubresource(input.resource.Get(),0,&tailBox,tail.data(),0,0);
-  float lightData[20]{};lightData[0]=lightData[3]=1;lightData[4]=10;auto light=make(1,80,lightData,false);auto* lightView=light.srv.Get();context->CSSetShaderResources(1,1,&lightView);
+  float lightData[20]{};lightData[0]=lightData[3]=1;lightData[4]=10;auto light=make(1,80,lightData,false);auto* lightView=light.srv.Get();context->CSSetShaderResources(1,1,&lightView);context->CSSetShaderResources(7,1,&lightView);
+  std::vector<float> erd(68,0.f);erd[48]=1.f;erd[49]=1.f;auto renderBuf=make(1,272,erd.data(),false);auto* erdView=renderBuf.srv.Get();context->CSSetShaderResources(10,1,&erdView);
   auto* particles=input.srv.Get();context->CSSetShaderResources(0,1,&particles);auto* out=output.uav.Get();context->CSSetUnorderedAccessViews(0,1,&out,nullptr);
   D3D11_BUFFER_DESC d{};d.ByteWidth=(maximum+64)*16;d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;ComPtr<ID3D11Buffer> staging;Check(device->CreateBuffer(&d,nullptr,&staging));
   for(unsigned count:{63u,64u,65535u*64,65535u*64+1,maximum-1,maximum}){
    const UINT sentinel[4]={0x3f800000,0x3f800000,0x3f800000,0x3f800000};context->ClearUnorderedAccessViewUint(out,sentinel);
-   Parameters p{};p.counts[0]=1;p.counts[2]=count;context->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
+   Parameters p{};p.particleLights[3]=1;p.counts[2]=count;context->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
    const auto shape=ParticleLightState::PointDispatch(count);context->Dispatch(shape.x,shape.y,1);
    context->CopyResource(staging.Get(),output.resource.Get());D3D11_MAPPED_SUBRESOURCE m{};Check(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&m));
    const float* values=static_cast<const float*>(m.pData);unsigned missed=0,overwritten=0;

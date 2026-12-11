@@ -23,8 +23,8 @@ struct Particle {V position,velocity,sizeColor;U emitter;};
 struct Light {V color;float radius{},invRadius{},fadeZone{},sizeBias{};V position;U rooms;U flags;};
 struct Shadow {M transform;V params;U metadata;};
 struct Room {V center,extent,axis[3];U metadata;};
-struct Params {M view,projection;V camera,depth;U cluster,counts;};
-static_assert(sizeof(Particle)==64 && sizeof(Light)==80 && sizeof(Shadow)==96 && sizeof(Room)==96 && sizeof(Params)==192);
+struct Params {M view,projection;V camera,depth;U cluster,counts,particleLights;};
+static_assert(sizeof(Particle)==64 && sizeof(Light)==80 && sizeof(Shadow)==96 && sizeof(Room)==96 && sizeof(Params)==208);
 static double Distance(V a,V b){return std::sqrt(std::pow(double(a.x)-b.x,2)+std::pow(double(a.y)-b.y,2)+std::pow(double(a.z)-b.z,2));}
 static float Clamp(float v){return std::max(0.f,std::min(1.f,v));}
 int main(int argc,char** argv) try {
@@ -63,7 +63,7 @@ int main(int argc,char** argv) try {
  od.Usage=D3D11_USAGE_STAGING;od.BindFlags=0;od.MiscFlags=0;od.StructureByteStride=0;od.CPUAccessFlags=D3D11_CPU_ACCESS_READ;Check(dev->CreateBuffer(&od,nullptr,&staging));
  unsigned checks=0,failures=0,cases=0;
  auto run=[&](const char* name,std::vector<Particle> particles,std::vector<Light> lights,std::vector<Shadow> shadows,std::vector<Room> rooms,bool linear=false,bool haveMap=true,bool clustered=false,bool invalidGrid=false,bool thirdPerson=true,unsigned clusterCell=7) {
-  ++cases;setLinear(linear);Params p{};p.view=Identity();p.projection=Identity();p.camera={100,200,300,0};p.depth={1,16,thirdPerson?1.f:0.f,0};p.cluster={2,2,2,uint32_t(lights.size())};p.counts={uint32_t(lights.size()),uint32_t(rooms.size()),uint32_t(particles.size()),77};
+  ++cases;setLinear(linear);Params p{};p.view=Identity();p.projection=Identity();p.camera={100,200,300,0};p.depth={1,16,thirdPerson?1.f:0.f,0};p.cluster={2,2,2,uint32_t(lights.size())};p.counts={uint32_t(lights.size()),uint32_t(rooms.size()),uint32_t(particles.size()),77};p.particleLights={uint32_t(lights.size()),0,0,0};
   // A non-symmetric camera rotation, and a shifted projection. CPU oracle below still
   // works in absolute world distance; a wrong cluster projection selects an empty cell.
   p.view.a[0]=0;p.view.a[1]=-1;p.view.a[4]=1;p.view.a[5]=0;p.projection.a[3]=.1f;
@@ -76,8 +76,15 @@ int main(int argc,char** argv) try {
   if(clustered){grid[clusterCell]={0,uint32_t(lights.size()),{0,0}};for(unsigned i=0;i<lights.size();++i)list[i]=i;}
   else for(auto& g:grid)g={0,256,{0,0}}; // full cluster selects checked all-table fallback
   if(invalidGrid)for(auto& g:grid)g={1000,2,{0,0}};
+  std::vector<Light> dummyExtra(1);
+  uint32_t totalLightCountVal = uint32_t(lights.size());
+  struct Owner { uint32_t e, s; } dummyOwner{};
+  struct RenderDataRow { V data[17]; } renderRow{};
+  renderRow.data[12] = { 1.f, 1.f, 0.f, 0.f }; // lightParams: lit=1, shadow=1, policy=Other, isMesh=0
+  std::vector<RenderDataRow> renderRows(16, renderRow);
   auto a=structured(particles.data(),sizeof(Particle),UINT(particles.size()));auto b=structured(lights.data(),sizeof(Light),UINT(lights.size()));auto d=structured(list.data(),4,UINT(list.size()));auto e=structured(grid.data(),sizeof(Grid),8);auto f=structured(shadows.data(),sizeof(Shadow),UINT(shadows.size()));auto g=structured(rooms.data(),sizeof(Room),UINT(rooms.size()));
-  ID3D11ShaderResourceView* views[]={a.view.Get(),b.view.Get(),d.view.Get(),e.view.Get(),f.view.Get(),g.view.Get(),haveMap?mapView.Get():nullptr};ctx->CSSetShaderResources(0,7,views);ctx->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
+  auto ex=structured(dummyExtra.data(),sizeof(Light),1);auto tc=structured(&totalLightCountVal,4,1);auto ow=structured(&dummyOwner,sizeof(Owner),1);auto rd=structured(renderRows.data(),sizeof(RenderDataRow),UINT(renderRows.size()));
+  ID3D11ShaderResourceView* views[]={a.view.Get(),b.view.Get(),d.view.Get(),e.view.Get(),f.view.Get(),g.view.Get(),haveMap?mapView.Get():nullptr,ex.view.Get(),tc.view.Get(),ow.view.Get(),rd.view.Get()};ctx->CSSetShaderResources(0,11,views);ctx->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
   auto* out=uav.Get();ctx->CSSetUnorderedAccessViews(0,1,&out,nullptr);const UINT sentinel[4]={0x7fc00000,0x7fc00000,0x7fc00000,0};ctx->ClearUnorderedAccessViewUint(out,sentinel);ctx->Dispatch(1,1,1);
   ID3D11UnorderedAccessView* noOut{};ctx->CSSetUnorderedAccessViews(0,1,&noOut,nullptr);ctx->CopyResource(staging.Get(),output.Get());D3D11_MAPPED_SUBRESOURCE m{};Check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&m));
   for(unsigned slot=0;slot<particles.size();++slot){auto particle=particles[slot];double expected[3]{};
@@ -106,7 +113,7 @@ int main(int argc,char** argv) try {
    }
    const auto got=static_cast<V*>(m.pData)[slot];float values[4]={got.x,got.y,got.z,got.w};for(int channel=0;channel<4;++channel){++checks;double want=channel==3?0:expected[channel];if(!std::isfinite(values[channel])||std::abs(values[channel]-want)>2e-4*std::max(1.,std::abs(want))){++failures;printf("FAIL %s slot=%u channel=%d got=%g oracle=%g\n",name,slot,channel,values[channel],want);}}
   }
-  ctx->Unmap(staging.Get(),0);ID3D11ShaderResourceView* empty[7]{};ctx->CSSetShaderResources(0,7,empty);
+  ctx->Unmap(staging.Get(),0);ID3D11ShaderResourceView* empty[11]{};ctx->CSSetShaderResources(0,11,empty);
  };
  auto particle=[](float x=100,float y=200,float z=304){Particle p{};p.position={x,y,z,0};p.velocity.w=10;p.sizeColor.x=1;return p;};
  auto light=[](){Light l{};l.color={.4f,.6f,.8f,.5f};l.radius=10;l.invRadius=.1f;l.fadeZone=.2f;l.sizeBias=4;l.position={0,0,4,0};return l;};

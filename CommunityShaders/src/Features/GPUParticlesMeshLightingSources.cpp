@@ -28,7 +28,8 @@ namespace GPUParticlesMesh
         const auto& snapshot = globals::features::lightLimitFix.particleSnapshot;
         if (shared && point.uploaded && point.frame == frame.frame && globals::features::lightLimitFix.loaded &&
             snapshot.publication.Ready(frame.frame, LightLimitFix::MAX_LIGHTS) && point.constants && point.sampler &&
-            point.resources[0] && point.resources[1] && point.resources[2] && point.resources[4]) {
+            point.resources[0] && point.resources[1] && point.resources[2] && point.resources[4] &&
+            point.resources[6] && point.resources[7]) {
             inputs.point = point;
             inputs.publication.flags |= 16;
         }
@@ -43,7 +44,7 @@ namespace GPUParticlesMesh
             throw std::invalid_argument("Mesh point sampler unavailable");
         context_->PSGetConstantBuffers(7, 1, saved_.point.constants.GetAddressOf());
         context_->PSGetSamplers(3, 1, saved_.point.sampler.GetAddressOf());
-        for (UINT index = 0; index < 6; ++index)
+        for (UINT index = 0; index < 9; ++index)
             context_->PSGetShaderResources(60 + index, 1, saved_.point.resources[index].GetAddressOf());
         for (UINT index = 0; index < 2; ++index)
             context_->PSGetShaderResources(30 + index, 1, saved_.specular[index].GetAddressOf());
@@ -56,7 +57,7 @@ namespace GPUParticlesMesh
         context_->PSSetConstantBuffers(7, 1, &constants);
         auto* sampler = inputs.point.sampler ? inputs.point.sampler.Get() : neutralPointSampler;
         context_->PSSetSamplers(3, 1, &sampler);
-        for (UINT index = 0; index < 6; ++index) {
+        for (UINT index = 0; index < 9; ++index) {
             auto* view = inputs.point.resources[index].Get();
             context_->PSSetShaderResources(60 + index, 1, &view);
         }

@@ -1,4 +1,5 @@
 #include "GPUParticlesRuntimeKernel.h"
+#include "GPUParticlesBinderCore.h"
 
 #include <cassert>
 #include <cstdio>
@@ -303,6 +304,433 @@ namespace
 		}
 		reader.join();
 	}
+
+	void TestSidecarArenaBudgetAndArchetypeDesc()
+	{
+		// Byte-budget clamping: 10 superblocks requested * 4096 * 48B = 1.92 MiB, clamped by 256 KiB budget -> 1 superblock (4096 slots).
+		SidecarSlabArena arena;
+		arena.Configure(0u, 10u, 48u, 256ull * 1024ull);
+		assert(arena.ElementStride() == 48u);
+		assert(arena.SuperblockCount() == 1u);
+		assert(arena.TotalSlots() == 4096u);
+
+		// RuntimeKernel generic SidecarSlabArena + PromotePendingAsset + usesMainPool=false
+		RuntimeKernel kernel(16);
+		kernel.ConfigurePool(0u, 4u, 0u, SubpoolLimits{});
+		kernel.ConfigureSidecarPool(SidecarKind::MeshState, 128u, 1u, 48u);
+		kernel.ConfigureSidecarPool(SidecarKind::RibbonChain, 0u, 1u, 48u);
+
+		std::vector<ArchetypeSummary> items;
+		{
+			ArchetypeSummary mesh;
+			mesh.name = "dyn_mesh";
+			mesh.requestedQuota = 64u;
+			mesh.quantizedQuota = 64u;
+			mesh.lifeMax = 2.0f;
+			mesh.needsAsyncAsset = true;
+			mesh.subpoolDemand.meshInstances = 1u;
+			mesh.desc = { SidecarKind::MeshState, 48u, 1u, false, true };
+			items.push_back(mesh);
+
+			ArchetypeSummary historyRibbon;
+			historyRibbon.name = "dyn_history_ribbon";
+			historyRibbon.requestedQuota = 0u;
+			historyRibbon.quantizedQuota = 0u;
+			historyRibbon.ribbonLifetime = 1.5f;
+			historyRibbon.desc = { SidecarKind::None, 0u, 4u, false, false };
+			items.push_back(historyRibbon);
+		}
+		kernel.Archetypes().Replace(std::make_shared<const ArchetypeRegistry>(std::move(items)));
+
+		SpawnRequest meshReq{};
+		meshReq.presetName = "dyn_mesh";
+		meshReq.hostKind = HostKind::WorldPosition;
+		const InstanceToken meshTok = kernel.SpawnInstanceSync(meshReq);
+		assert(meshTok != kInvalidToken);
+
+		SpawnRequest ribbonReq{};
+		ribbonReq.presetName = "dyn_history_ribbon";
+		ribbonReq.hostKind = HostKind::WorldPosition;
+		const InstanceToken ribbonTok = kernel.SpawnInstanceSync(ribbonReq);
+		assert(ribbonTok != kInvalidToken);
+
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+
+		const auto* meshRec = kernel.GetRecord(meshTok);
+		assert(meshRec != nullptr);
+		assert(meshRec->state == InstanceState::PendingAsset);
+		assert(meshRec->slab.valid && meshRec->slab.quota == 64u);
+		assert(meshRec->sidecarKind == SidecarKind::MeshState);
+		assert(meshRec->sidecarSlab.valid && meshRec->sidecarSlab.slotBase == 128u && meshRec->sidecarSlab.quota == 64u);
+		assert(kernel.SidecarArena(SidecarKind::MeshState).AllocatedSlots() == 64u);
+		assert(kernel.SidecarArena(SidecarKind::MeshState).AllocatedBytes() == 64ull * 48ull);
+		assert(kernel.PromotePendingAsset(meshTok));
+		assert(kernel.GetRecord(meshTok)->state == InstanceState::Active);
+
+		const auto* ribbonRec = kernel.GetRecord(ribbonTok);
+		assert(ribbonRec != nullptr);
+		assert(ribbonRec->state == InstanceState::Active);
+		assert(!ribbonRec->slab.valid);
+		assert(!ribbonRec->sidecarSlab.valid);
+		assert(clears.size() == 1); // Only meshRec allocated main-pool slab
+
+		// Drain & reap frees both main slab and MeshState sidecar arena
+		assert(kernel.EnqueueStop(meshTok, false));
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(kernel.SidecarArena(SidecarKind::MeshState).AllocatedSlots() == 0u);
+		assert(kernel.SidecarArena(SidecarKind::MeshState).AllocatedBytes() == 0ull);
+	}
+
+	void TestTier1ContactArenaPreemptionAndDowngrade()
+	{
+		RuntimeKernel kernel(16u);
+		kernel.ConfigurePool(0u, 2u, 0u, { 128u, 4u, 4u, 0u, 8u, 64u });
+		kernel.ConfigureSidecarPool(SidecarKind::MeshState, 0u, 1u, 48u);
+		kernel.ConfigureContactPool(128u, CollisionOverflowPolicy::PreemptThenReject);
+
+		std::vector<ArchetypeSummary> items;
+		{
+			ArchetypeSummary s{};
+			s.name = "contact_spark_64";
+			s.requestedQuota = 64u;
+			s.quantizedQuota = 64u;
+			s.lifeMax = 1.0f;
+			s.subpoolDemand.surfaceBounceSlots = 64u;
+			s.desc = { SidecarKind::None, 0u, 1u, false, true, SimBackend::CpuNativePick };
+			items.push_back(s);
+		}
+		{
+			ArchetypeSummary s{};
+			s.name = "contact_mesh_64";
+			s.requestedQuota = 64u;
+			s.quantizedQuota = 64u;
+			s.lifeMax = 1.0f;
+			s.needsAsyncAsset = true;
+			s.subpoolDemand.meshInstances = 1u;
+			s.subpoolDemand.surfaceBounceSlots = 64u;
+			s.desc = { SidecarKind::MeshState, 48u, 1u, true, true, SimBackend::CpuNativePick };
+			items.push_back(s);
+		}
+		{
+			ArchetypeSummary s{};
+			s.name = "future_sdf";
+			s.requestedQuota = 64u;
+			s.quantizedQuota = 64u;
+			s.lifeMax = 1.0f;
+			s.desc = { SidecarKind::None, 0u, 1u, false, true, SimBackend::GpuDistanceField };
+			items.push_back(s);
+		}
+		kernel.Archetypes().Replace(std::make_shared<const ArchetypeRegistry>(std::move(items)));
+
+		auto step = [&](float dt = 0.016f) {
+			std::vector<PendingSlabClear> clears;
+			bool fullWipe = false;
+			kernel.ConsumeAndAdvance(dt, false, clears, fullWipe);
+		};
+
+		// Admission of two 64-slot Tier-1 contact instances saturating 128 budget
+		SpawnRequest low1{};
+		low1.presetName = "contact_spark_64";
+		low1.priority = 0u;
+		const InstanceToken low1Tok = kernel.SpawnInstanceSync(low1);
+		SpawnRequest low2{};
+		low2.presetName = "contact_spark_64";
+		low2.priority = 1u;
+		const InstanceToken low2Tok = kernel.SpawnInstanceSync(low2);
+		step();
+
+		const auto* rLow1 = kernel.GetRecord(low1Tok);
+		const auto* rLow2 = kernel.GetRecord(low2Tok);
+		assert(rLow1 && rLow1->simBackend == SimBackend::CpuNativePick && rLow1->contactSlab.valid && rLow1->contactSlab.offset == 0u);
+		assert(rLow2 && rLow2->simBackend == SimBackend::CpuNativePick && rLow2->contactSlab.valid && rLow2->contactSlab.offset == 64u);
+		assert(kernel.Subpools().Used().surfaceBounceSlots == 128u);
+		assert(kernel.ContactArena().FreeSlots() == 0u);
+
+		// RejectSpawn policy cleanly declines overflow without disturbing existing Tier-1 owners
+		SpawnRequest rej{};
+		rej.presetName = "contact_spark_64";
+		rej.priority = 3u;
+		rej.hasCollisionOverflowOverride = true;
+		rej.collisionOverflowOverride = CollisionOverflowPolicy::RejectSpawn;
+		const InstanceToken rejTok = kernel.SpawnInstanceSync(rej);
+		step();
+		assert(kernel.GetRecord(rejTok) == nullptr);
+		assert(kernel.ConsumeContactRejection(rejTok));
+		assert(!kernel.ConsumeContactRejection(rejTok));
+		assert(kernel.Subpools().Used().surfaceBounceSlots == 128u);
+
+		// DowngradeToGpu falls back cleanly to GpuBatched with 0 bounce slots consumed
+		SpawnRequest dg{};
+		dg.presetName = "contact_spark_64";
+		dg.priority = 3u;
+		dg.hasCollisionOverflowOverride = true;
+		dg.collisionOverflowOverride = CollisionOverflowPolicy::DowngradeToGpu;
+		const InstanceToken dgTok = kernel.SpawnInstanceSync(dg);
+		step();
+		const auto* rDg = kernel.GetRecord(dgTok);
+		assert(rDg && rDg->state == InstanceState::Active && rDg->desiredSimBackend == SimBackend::CpuNativePick &&
+			rDg->simBackend == SimBackend::GpuBatched && !rDg->contactSlab.valid);
+		assert(kernel.Subpools().Used().surfaceBounceSlots == 128u);
+
+		// PreemptThenReject evicts strictly lowest priority (low1 prio 0 < low2 prio 1),
+		// moves victim immediately to DrainOnly + Draining, and frees its [0..64) Tier-1 slab for high1
+		SpawnRequest high1{};
+		high1.presetName = "contact_mesh_64";
+		high1.priority = 3u;
+		const InstanceToken high1Tok = kernel.SpawnInstanceSync(high1);
+		step();
+		rLow1 = kernel.GetRecord(low1Tok);
+		rLow2 = kernel.GetRecord(low2Tok);
+		const auto* rHigh1 = kernel.GetRecord(high1Tok);
+		assert(rLow1 && rLow1->state == InstanceState::Draining && rLow1->simBackend == SimBackend::DrainOnly && !rLow1->contactSlab.valid);
+		assert(rLow2 && rLow2->state == InstanceState::Active && rLow2->simBackend == SimBackend::CpuNativePick);
+		assert(rHigh1 && rHigh1->simBackend == SimBackend::CpuNativePick && rHigh1->contactSlab.valid && rHigh1->contactSlab.offset == 0u);
+		assert(kernel.Subpools().Used().surfaceBounceSlots == 128u);
+
+		// Reaping DrainOnly victim must NOT double-release surfaceBounceSlots
+		step(1.5f);
+		assert(kernel.GetRecord(low1Tok) == nullptr);
+		assert(kernel.Subpools().Used().surfaceBounceSlots == 128u);
+
+		// Preempt low2 (prio 1) with high2 (prio 3)
+		SpawnRequest high2{};
+		high2.presetName = "contact_spark_64";
+		high2.priority = 3u;
+		const InstanceToken high2Tok = kernel.SpawnInstanceSync(high2);
+		step();
+		assert(kernel.GetRecord(high2Tok) && kernel.GetRecord(high2Tok)->simBackend == SimBackend::CpuNativePick);
+		assert(kernel.GetRecord(low2Tok)->simBackend == SimBackend::DrainOnly);
+
+		// Under PreemptThenReject, equal-priority saturation MUST reject honestly (no silent downgrade)
+		SpawnRequest high3{};
+		high3.presetName = "contact_spark_64";
+		high3.priority = 3u;
+		const InstanceToken high3Tok = kernel.SpawnInstanceSync(high3);
+		step();
+		assert(kernel.GetRecord(high3Tok) == nullptr);
+		assert(kernel.ConsumeContactRejection(high3Tok));
+
+		// Under PreemptThenDowngrade, equal-priority saturation explicitly downgrades to GpuBatched with telemetry
+		SpawnRequest high4{};
+		high4.presetName = "contact_spark_64";
+		high4.priority = 3u;
+		high4.hasCollisionOverflowOverride = true;
+		high4.collisionOverflowOverride = CollisionOverflowPolicy::PreemptThenDowngrade;
+		const InstanceToken high4Tok = kernel.SpawnInstanceSync(high4);
+		step();
+		const auto* rHigh4 = kernel.GetRecord(high4Tok);
+		assert(rHigh4 && rHigh4->desiredSimBackend == SimBackend::CpuNativePick && rHigh4->simBackend == SimBackend::GpuBatched && !rHigh4->contactSlab.valid);
+
+		// Reserved GpuDistanceField socket degrades cleanly to GpuBatched
+		SpawnRequest sdfReq{};
+		sdfReq.presetName = "future_sdf";
+		const InstanceToken sdfTok = kernel.SpawnInstanceSync(sdfReq);
+		step();
+		assert(kernel.GetRecord(sdfTok) && kernel.GetRecord(sdfTok)->simBackend == SimBackend::GpuBatched);
+	}
+
+	void TestSpatialPreemptionHysteresis()
+	{
+		RuntimeKernel kernel(16u);
+		kernel.ConfigurePool(0u, 4u, 0u);
+		kernel.ConfigureContactPool(256u, CollisionOverflowPolicy::PreemptThenReject);
+
+		std::vector<ArchetypeSummary> items;
+		items.push_back(ArchetypeSummary{
+			.name = "prop_128",
+			.requestedQuota = 128u,
+			.quantizedQuota = 128u,
+			.lifeMax = 1.0f,
+			.subpoolDemand = { .surfaceBounceSlots = 128u },
+			.desc = { SidecarKind::None, 0u, 1u, false, true, SimBackend::CpuNativePick }
+		});
+		kernel.Archetypes().Replace(std::make_shared<const ArchetypeRegistry>(std::move(items)));
+
+		const float focus[3] = { 0.0f, 0.0f, 0.0f };
+		auto step = [&]() {
+			std::vector<PendingSlabClear> clears;
+			bool fullWipe = false;
+			kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe, focus);
+		};
+
+		SpawnRequest farA{};
+		farA.presetName = "prop_128";
+		farA.priority = 1u;
+		farA.worldPos[0] = 1200.0f;
+		farA.hasInitialWorldPos = true;
+		const InstanceToken farATok = kernel.SpawnInstanceSync(farA);
+
+		SpawnRequest farB{};
+		farB.presetName = "prop_128";
+		farB.priority = 1u;
+		farB.worldPos[0] = 900.0f;
+		farB.hasInitialWorldPos = true;
+		const InstanceToken farBTok = kernel.SpawnInstanceSync(farB);
+		step();
+		assert(kernel.GetRecord(farATok)->simBackend == SimBackend::CpuNativePick);
+		assert(kernel.GetRecord(farBTok)->simBackend == SimBackend::CpuNativePick);
+
+		// Within 150 hysteresis of farA (1100 + 150 > 1200) -> rejected cleanly
+		SpawnRequest hystBlocked{};
+		hystBlocked.presetName = "prop_128";
+		hystBlocked.priority = 1u;
+		hystBlocked.worldPos[0] = 1100.0f;
+		hystBlocked.hasInitialWorldPos = true;
+		const InstanceToken hystTok = kernel.SpawnInstanceSync(hystBlocked);
+		step();
+		assert(kernel.GetRecord(hystTok) == nullptr);
+		assert(kernel.ConsumeContactRejection(hystTok));
+
+		// Close candidate at distance 100 -> preempts farthest (farA at 1200, NOT farB at 900)
+		SpawnRequest nearCand{};
+		nearCand.presetName = "prop_128";
+		nearCand.priority = 1u;
+		nearCand.worldPos[0] = 100.0f;
+		nearCand.hasInitialWorldPos = true;
+		const InstanceToken nearTok = kernel.SpawnInstanceSync(nearCand);
+		step();
+
+		const auto* rFarA = kernel.GetRecord(farATok);
+		const auto* rFarB = kernel.GetRecord(farBTok);
+		const auto* rNear = kernel.GetRecord(nearTok);
+		assert(rFarA && rFarA->simBackend == SimBackend::DrainOnly && rFarA->state == InstanceState::Draining && !rFarA->contactSlab.valid);
+		assert(rFarB && rFarB->simBackend == SimBackend::CpuNativePick && rFarB->state == InstanceState::Active);
+		assert(rNear && rNear->simBackend == SimBackend::CpuNativePick && rNear->contactSlab.valid);
+	}
+
+	void TestOrthogonalOverflowMaxQuotaAndRetryGate()
+	{
+		RuntimeKernel kernel(16u);
+		kernel.ConfigurePool(0u, 4u, 0u);
+		kernel.ConfigureContactPool(256u, CollisionOverflowPolicy::PreemptThenReject);
+
+		std::vector<ArchetypeSummary> items;
+		items.push_back(ArchetypeSummary{
+			.name = "big_contact_512",
+			.requestedQuota = 512u,
+			.quantizedQuota = 512u,
+			.lifeMax = 1.0f,
+			.subpoolDemand = { .surfaceBounceSlots = 512u },
+			.desc = { SidecarKind::None, 0u, 1u, false, true, SimBackend::CpuNativePick }
+		});
+		kernel.Archetypes().Replace(std::make_shared<const ArchetypeRegistry>(std::move(items)));
+
+		// Test 1: direct request of 512 against 256 pool rejects & increments infeasibleTotal + rejectedTotal
+		SpawnRequest tooBig{};
+		tooBig.presetName = "big_contact_512";
+		const InstanceToken bigTok = kernel.SpawnInstanceSync(tooBig);
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+		const float focus0[3] = { 0.0f, 0.0f, 0.0f };
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe, focus0);
+		assert(kernel.GetRecord(bigTok) == nullptr);
+		assert(kernel.ContactTelemetry().infeasibleTotal == 1ull);
+		assert(kernel.ContactTelemetry().rejectedTotal == 1ull);
+		assert(kernel.ConsumeContactRejection(bigTok));
+
+		// Test 2: parse JSON with maxQuota=128 & PreemptThenDowngrade
+		const char* jsonText = R"({
+			"rules": [
+				{
+					"id": "rule_too_big",
+					"kind": "model",
+					"preset": "big_contact_512",
+					"priority": "prop",
+					"activateDistance": 2000
+				},
+				{
+					"id": "rule_capped_128",
+					"kind": "model",
+					"preset": "big_contact_512",
+					"priority": "prop",
+					"maxQuota": 128,
+					"collisionOverflow": "preempt",
+					"activateDistance": 2000
+				},
+				{
+					"id": "rule_explicit_downgrade",
+					"kind": "model",
+					"preset": "big_contact_512",
+					"priority": "prop",
+					"maxQuota": 128,
+					"collisionOverflow": "preemptthendowngrade",
+					"activateDistance": 2000
+				}
+			]
+		})";
+		std::vector<GPUParticlesBinder::BindingRule> rules;
+		std::vector<std::string> warnings;
+		GPUParticlesBinder::ParseBindingsJson(jsonText, "test.json", rules, warnings);
+		assert(warnings.empty() && rules.size() == 3u);
+		assert(rules[0].maxQuota == 0u);
+		assert(rules[1].maxQuota == 128u && rules[1].collisionOverflowOverride == CollisionOverflowPolicy::PreemptThenReject);
+		assert(rules[2].maxQuota == 128u && rules[2].collisionOverflowOverride == CollisionOverflowPolicy::PreemptThenDowngrade);
+
+		// Saturate 256 pool with 2 higher-priority (priority=3) 128-slot instances
+		SpawnRequest hi{};
+		hi.presetName = "big_contact_512";
+		hi.maxQuotaOverride = 128u;
+		hi.priority = 3u;
+		const InstanceToken hi1 = kernel.SpawnInstanceSync(hi);
+		const InstanceToken hi2 = kernel.SpawnInstanceSync(hi);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe, focus0);
+		assert(kernel.GetRecord(hi1)->logicalQuota == 128u && kernel.GetRecord(hi1)->simBackend == SimBackend::CpuNativePick);
+		assert(kernel.GetRecord(hi2)->logicalQuota == 128u && kernel.GetRecord(hi2)->simBackend == SimBackend::CpuNativePick);
+
+		// Register infeasible rule (512 > 256) + capped rule (128, PreemptThenReject) in BindingScheduler at dist=500
+		GPUParticlesBinder::BindingScheduler scheduler;
+		{
+			GPUParticlesBinder::DormantBinding d0{};
+			d0.bindingKey = 1ull;
+			d0.preset = rules[0].preset;
+			d0.priority = rules[0].priority;
+			d0.worldPos[0] = 500.0f;
+			scheduler.UpsertDormant(std::move(d0));
+
+			GPUParticlesBinder::DormantBinding d1{};
+			d1.bindingKey = 2ull;
+			d1.preset = rules[1].preset;
+			d1.priority = rules[1].priority;
+			d1.maxQuota = rules[1].maxQuota;
+			d1.hasCollisionOverflowOverride = true;
+			d1.collisionOverflowOverride = rules[1].collisionOverflowOverride;
+			d1.worldPos[0] = 500.0f;
+			scheduler.UpsertDormant(std::move(d1));
+		}
+
+		// Tick 100 frames at pos=0: d0 never even spawns (infeasibleTotal stays 1); d1 rejects ONCE -> rejectedTotal becomes 2 and NEVER climbs across 100 frames!
+		for (int frame = 0; frame < 100; ++frame) {
+			scheduler.TickSpatialAndAdmission(focus0, 16u, kernel);
+			kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe, focus0);
+		}
+		assert(kernel.ContactTelemetry().infeasibleTotal == 1ull);
+		assert(kernel.ContactTelemetry().rejectedTotal == 2ull);
+
+		// Evict one hi instance -> ContactStateEpoch advances -> scheduler retries automatically and admits d1!
+		kernel.EnqueueEvict(hi1);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe, focus0);
+		scheduler.TickSpatialAndAdmission(focus0, 16u, kernel);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe, focus0);
+		assert(scheduler.ActiveCount() == 1u);
+		assert(kernel.ContactTelemetry().cpuActiveCount == 2u); // hi2 (128) + d1 (128)
+
+		// Explicit PreemptThenDowngrade at equal/higher distance (600 > d1@500) cannot preempt -> cleanly downgrades and increments downgradedTotal == 1
+		SpawnRequest dgExplicit{};
+		dgExplicit.presetName = "big_contact_512";
+		dgExplicit.maxQuotaOverride = 128u;
+		dgExplicit.priority = 1u;
+		dgExplicit.worldPos[0] = 600.0f;
+		dgExplicit.hasInitialWorldPos = true;
+		dgExplicit.hasCollisionOverflowOverride = true;
+		dgExplicit.collisionOverflowOverride = CollisionOverflowPolicy::PreemptThenDowngrade;
+		const InstanceToken dgTok = kernel.SpawnInstanceSync(dgExplicit);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe, focus0);
+		const auto* rDgExp = kernel.GetRecord(dgTok);
+		assert(rDgExp && rDgExp->desiredSimBackend == SimBackend::CpuNativePick && rDgExp->simBackend == SimBackend::GpuBatched);
+		assert(kernel.ContactTelemetry().downgradedTotal == 1ull);
+	}
 }
 
 int main()
@@ -313,6 +741,10 @@ int main()
 	TestHardKillTagOverwriteAndTwoStepCleanup();
 	TestWorldPositionSurvivesOverridesWithoutPosition();
 	TestConcurrentArchetypeSnapshotVsReload();
+	TestSidecarArenaBudgetAndArchetypeDesc();
+	TestTier1ContactArenaPreemptionAndDowngrade();
+	TestSpatialPreemptionHysteresis();
+	TestOrthogonalOverflowMaxQuotaAndRetryGate();
 	std::printf("RUNTIME_KERNEL_UNIT_TESTS=PASS\n");
 	return 0;
 }

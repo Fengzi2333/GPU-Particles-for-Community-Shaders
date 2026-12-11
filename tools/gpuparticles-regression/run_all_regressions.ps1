@@ -71,6 +71,7 @@ $runners = @(
 	@{ Script = 'run_particle_lighting_frame_probe.ps1'; Name = 'lighting-frame' },
 	@{ Script = 'run_particle_lighting_sources_probe.ps1'; Name = 'lighting-sources-bindings' },
 	@{ Script = 'run_particle_lighting_point_execution_probe.ps1'; Name = 'lighting-point-execution' },
+	@{ Script = 'run_particle_light_proxy_warp_probe.ps1'; Name = 'lighting-light-proxy-warp' },
 	@{ Script = 'run_particle_lighting_material_probe.ps1'; Name = 'lighting-frame-material' },
 	@{ Script = 'run_l3b_probe.ps1';                 Name = 'l3b-point-lighting' },
 	@{ Script = 'run_l3a_lighting_probe.ps1';        Name = 'l3a-lighting' },

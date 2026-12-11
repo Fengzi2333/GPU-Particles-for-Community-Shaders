@@ -95,7 +95,7 @@ GPUParticles::ScreenSpaceBounceTransport GPUParticles::EvaluateScreenSpaceBounce
 	using namespace GPUParticlesScreenSpaceBounce;
 	const auto* state = globals::state;
 	const auto* inputs = globals::features::screenSpaceGI.GetDiffuseGatherInputs(state->frameCount);
-	if (!inputs || inputs->mainTarget != mainTarget || !inputs->pointClamp || !inputs->linearClamp || !emitterRenderDataBuffer || !emitterRenderDataBuffer->SRV())
+	if (!inputs || inputs->mainTarget != mainTarget || !inputs->pointClamp || !inputs->linearClamp || !emitterRenderDataBuffer || !emitterRenderDataBuffer->srv)
 		return {};
 
 	const uint32_t legacyCount = LegacyPointSlotCount(); // the validated non-Mesh pool prefix
@@ -147,7 +147,7 @@ GPUParticles::ScreenSpaceBounceTransport GPUParticles::EvaluateScreenSpaceBounce
 			ComputeBindings restore(context);
 			ID3D11Buffer* constants[]{ screenSpaceBounce.constants->CB(), inputs->constants };
 			ID3D11ShaderResourceView* scene[]{ inputs->workingDepth, nullptr, inputs->radiance, nullptr };
-			ID3D11ShaderResourceView* particles[]{ inputs->normals, positions, direct, emitterRenderDataBuffer->SRV(), ribbonEmitters };
+			ID3D11ShaderResourceView* particles[]{ inputs->normals, positions, direct, emitterRenderDataBuffer->srv.get(), ribbonEmitters };
 			ID3D11SamplerState* samplers[]{ inputs->pointClamp, inputs->linearClamp };
 			auto* output = result->uav.get();
 			context->CSSetConstantBuffers(0, 2, constants);
@@ -172,6 +172,6 @@ GPUParticles::ScreenSpaceBounceTransport GPUParticles::EvaluateScreenSpaceBounce
 	transport.centers = evaluate(false, centerCount, particleBuffer ? particleBuffer->srv.get() : nullptr, directCenters, nullptr);
 	if (endpointCount)
 		transport.endpoints = evaluate(true, endpointCount, ribbonRuntime.endpoints->srv.get(),
-			ribbonConsumer.pointReady && ribbonConsumer.points ? ribbonConsumer.points->srv.get() : nullptr, ribbonRuntime.emitters->srv.get()) != nullptr;
+			nullptr, ribbonRuntime.emitters->srv.get()) != nullptr;
 	return transport;
 }

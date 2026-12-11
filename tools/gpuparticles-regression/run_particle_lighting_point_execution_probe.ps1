@@ -28,7 +28,7 @@ Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
 Push-Location $build
 try {
- & cl.exe /nologo /EHsc /std:c++17 /W4 /WX /I "$build" /I "$cs\src\Features" "$dir\particle_lighting_point_execution_probe.cpp" /Fe:point-execution.exe /link d3d11.lib d3dcompiler.lib
+ & cl.exe /nologo /EHsc /std:c++20 /W4 /WX /I "$build" /I "$cs\src\Features" "$dir\particle_lighting_point_execution_probe.cpp" /Fe:point-execution.exe /link d3d11.lib d3dcompiler.lib
  if ($LASTEXITCODE -ne 0) { throw 'point execution probe compilation failed' }
  & .\point-execution.exe
  exit $LASTEXITCODE

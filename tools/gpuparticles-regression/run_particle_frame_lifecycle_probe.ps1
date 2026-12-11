@@ -82,6 +82,7 @@ $fixturePath="$build\particle_frame_under_test.h"
 $lifecycle=[IO.File]::ReadAllText("$cs\src\Features\GPUParticlesFrameLifecycle.h")
 New-Item -ItemType Directory -Path "$build\GPUParticles", "$build\Common" -Force | Out-Null
 foreach($file in @('EmitCS.hlsl','SimulateCS.hlsl')) {Copy-Item "$cs\features\GPUParticles\Shaders\GPUParticles\$file" "$build\$file"}
+Copy-Item "$cs\features\GPUParticles\Shaders\GPUParticles\EmitCommon.hlsli" "$build\GPUParticles\EmitCommon.hlsli"
 Copy-Item "$cs\features\GPUParticles\Shaders\GPUParticles\GPUParticles.hlsli" "$build\GPUParticles\GPUParticles.hlsli"
 Copy-Item "$cs\package\Shaders\Common\Random.hlsli" "$build\Common\Random.hlsli"
 $vs = 'C:\Program Files\Microsoft Visual Studio\18\Community'

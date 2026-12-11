@@ -201,6 +201,24 @@ int wmain(int argc,wchar_t** argv)
 		Check(SUCCEEDED(metadataStatus) && hugeMetadata.width==16384 && hugeMetadata.height==16384,"huge metadata negative control generated without huge payload allocation");auto hugeRejected=testEncoded(huge,1024*1024);Check(!hugeRejected && hugeRejected.error().code==Asset::ErrorCode::Limit,"metadata-only extreme resource refused by GPU budget before allocation");
 		Check(!testEncoded(red,268435456,1),"tiny CPU budget rejects before source/decode allocations");
 		uint64_t invalidBytes=0;Check(!Atlas::MipBytes(16385,1,1,invalidBytes) && !Atlas::MipBytes(1,1,2049,invalidBytes),"hardware dimension and layer limits reject metadata-only extremes");
+		{
+			Atlas::ColdCache coldCache{};
+			auto cachedBuilt=Atlas::Build(device.device.Get(),device.context.Get(),inputs,reader,required,peak,134217728,&coldCache);
+			Check(bool(cachedBuilt) && coldCache.device.Get()==device.device.Get() && coldCache.textureBytes>0,"ColdCache populated on Atlas::Build");
+			auto hotInputs=inputs;
+			hotInputs[0].constants.baseOpacity.w=0.42f;
+			hotInputs[0].constants.emission.x=3.5f;
+			Atlas::Prepared reused{};
+			Check(Atlas::TryReuseColdCache(device.device.Get(),coldCache,hotInputs,reused) &&
+				reused.arrays[0].texture.Get()==cachedBuilt->arrays[0].texture.Get() &&
+				reused.surfaces[0].baseOpacity.w==0.42f && reused.surfaces[0].emission.x==3.5f &&
+				reused.surfaces[0].textures0.x==cachedBuilt->surfaces[0].textures0.x,
+				"TryReuseColdCache reuses texture arrays across hot material changes");
+			auto missInputs=inputs;
+			missInputs[0].textures[0].path="textures/nonexistent_cache_miss.dds";
+			Atlas::Prepared missed{};
+			Check(!Atlas::TryReuseColdCache(device.device.Get(),coldCache,missInputs,missed),"TryReuseColdCache misses when texture path changes");
+		}
 		std::cout << "ASSERTIONS=" << assertions << " FAILURES=" << failures << '\n';return failures?1:0;
 	}catch(const std::exception& error){std::cerr << "FATAL " << error.what() << '\n';std::cout << "ASSERTIONS=" << assertions << " FAILURES=" << failures << " FATAL=1\n";return 2;}
 }

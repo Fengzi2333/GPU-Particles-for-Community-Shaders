@@ -26,7 +26,7 @@ if errorlevel 1 goto MISSING_SOURCE
 fc /b "%SRC%\SKSE\Plugins\CommunityShaders.dll" "%~dp0..\CommunityShaders\build\ALL\Release\CommunityShaders.dll" >nul
 if errorlevel 1 goto MISSING_SOURCE
 rem Every reused-scene consumer must come from the same prepared shader tree.
-for %%F in (NativeContactPublishCS.hlsl EmitCS.hlsl ClearSlabCS.hlsl BatchCommon.hlsli EmitBatchedCS.hlsl SimulateBatchedCS.hlsl LightInjectCS.hlsl MeshNativeReceiver.hlsli PointLighting.hlsli ParticleScreenSpaceBounceCS.hlsl ParticleSceneFog.hlsli ParticleMotion.hlsli RenderVS.hlsl RenderPS.hlsl RibbonRender.hlsli MeshRender.hlsli MeshRenderVS.hlsl MeshRenderPS.hlsl VolumeVS.hlsl VolumeBoxVS.hlsl VolumePS.hlsl VolumeFroxelCommon.hlsli VolumeFroxelInjectCS.hlsl VolumeFroxelLightCS.hlsl VolumeFroxelIntegrateCS.hlsl VolumeFroxelApplyPS.hlsl MotionVectorDebugPS.hlsl MeshRenderGeometry.hlsli MeshSunShadowVS.hlsl MeshSunShadowProbeCS.hlsl MeshShadowGeometry.hlsli TransmittanceSurface.hlsli TransmittanceSurfaceVS.hlsl TransmittanceSurfaceGS.hlsl TransmittanceSurfacePS.hlsl MeshEmissionAreaCS.hlsl MeshEmissionScanCS.hlsl MeshEmissionSmoothCS.hlsl MeshEmissionCaptureVS.hlsl) do (
+for %%F in (NativeContactPublishCS.hlsl EmitCommon.hlsli EmitCS.hlsl ClearSlabCS.hlsl BatchCommon.hlsli EmitBatchedCS.hlsl SimulateBatchedCS.hlsl LightInjectCS.hlsl LightProxyBakeCS.hlsl ParticleSceneLightContract.hlsli MeshNativeReceiver.hlsli PointLighting.hlsli ParticleScreenSpaceBounceCS.hlsl ParticleSceneFog.hlsli ParticleMotion.hlsli RenderVS.hlsl RenderPS.hlsl RibbonRender.hlsli MeshRender.hlsli MeshRenderVS.hlsl MeshRenderPS.hlsl MeshSurfaceLighting.hlsli VolumeVS.hlsl VolumeBoxVS.hlsl VolumePS.hlsl VolumeFroxelCommon.hlsli VolumeFroxelInjectCS.hlsl VolumeFroxelLightCS.hlsl VolumeFroxelIntegrateCS.hlsl VolumeFroxelApplyPS.hlsl MotionVectorDebugPS.hlsl MeshRenderGeometry.hlsli MeshSunShadowVS.hlsl MeshSunShadowProbeCS.hlsl MeshShadowGeometry.hlsli TransmittanceSurface.hlsli TransmittanceSurfaceVS.hlsl TransmittanceSurfaceGS.hlsl TransmittanceSurfacePS.hlsl MeshEmissionAreaCS.hlsl MeshEmissionScanCS.hlsl MeshEmissionSmoothCS.hlsl MeshEmissionCaptureVS.hlsl) do (
     fc /b "%SRC%\Shaders\GPUParticles\%%F" "%~dp0..\CommunityShaders\features\GPUParticles\Shaders\GPUParticles\%%F" >nul
     if errorlevel 1 goto MISSING_SOURCE
 )
@@ -44,7 +44,8 @@ for %%F in (MotionBlur.hlsli FrameBuffer.hlsli) do (
 if not exist "%SRC%\Shaders\GPUParticles\MeshSurfaceDepthMerge.hlsl" goto MISSING_SOURCE
 if not exist "%SRC%\Shaders\Common\SurfaceComposition.hlsli" goto MISSING_SOURCE
 if not exist "%SRC%\Shaders\Common\SurfaceCompositionBridge.hlsl" goto MISSING_SOURCE
-if not exist "%SRC%\Shaders\Common\LightingVertexInterface.hlsli" goto MISSING_SOURCE
+fc /b "%SRC%\Shaders\Common\LightingVertexInterface.hlsli" "%~dp0..\CommunityShaders\package\Shaders\Common\LightingVertexInterface.hlsli" >nul
+if errorlevel 1 goto MISSING_SOURCE
 if not exist "%SRC%\Shaders\Common\LocalLightReceiver.hlsli" goto MISSING_SOURCE
 if not exist "%SRC%\Shaders\Common\ShadowSampling.hlsli" goto MISSING_SOURCE
 if not exist "%SRC%\Shaders\Common\GPUParticlesTransmittance.hlsli" goto MISSING_SOURCE
@@ -54,7 +55,8 @@ for %%F in (Common.hlsli LightLimitFix.hlsli ClusterCullingCS.hlsl) do (
     fc /b "%SRC%\Shaders\LightLimitFix\%%F" "%~dp0..\CommunityShaders\features\Light Limit Fix\Shaders\LightLimitFix\%%F" >nul
     if errorlevel 1 goto MISSING_SOURCE
 )
-if not exist "%SRC%\Shaders\Lighting.hlsl" goto MISSING_SOURCE
+fc /b "%SRC%\Shaders\Lighting.hlsl" "%~dp0..\CommunityShaders\package\Shaders\Lighting.hlsl" >nul
+if errorlevel 1 goto MISSING_SOURCE
 if not exist "%SRC%\Shaders\DeferredCompositeCS.hlsl" goto MISSING_SOURCE
 if not exist "%SRC%\Shaders\SubsurfaceScattering\SeparableSSSCS.hlsl" goto MISSING_SOURCE
 if not exist "%SRC%\Shaders\TerrainBlending\DepthBlend.hlsl" goto MISSING_SOURCE

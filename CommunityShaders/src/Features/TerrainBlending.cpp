@@ -363,6 +363,7 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 		singleton.renderDepth = true;
 		singleton.ResetDepth();
 
+		globals::features::gpuParticles.OnSceneDepthPrepassBegin();
 		{
 			ZoneScopedN("Terrain Depth - Game Render");
 			func(a1, a2);

@@ -2457,6 +2457,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		if defined(GPUPARTICLES_MESH_SURFACE)
 	float3 meshAbsoluteReceiver = input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz;
 	MeshNativeReceiver::State meshReceiver = MeshNativeReceiver::Prepare(meshAbsoluteReceiver,
+		input.MeshParticleIdentity,
 		meshLit && MeshSurfaceTermReady(MeshSurfaceTerms::Point | MeshSurfaceTerms::Clustered));
 	uint totalLightCount = meshReceiver.count;
 	numClusteredLights = meshReceiver.gridCount;
@@ -2476,7 +2477,8 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		LightLimitFix::Light light;
 #			if defined(GPUPARTICLES_MESH_SURFACE)
 		uint meshTableIndex;
-		if (!MeshNativeReceiver::Load(meshReceiver, lightIndex, meshTableIndex, light)) continue;
+		uint meshShadowIndex;
+		if (!MeshNativeReceiver::Load(meshReceiver, lightIndex, meshTableIndex, light, meshShadowIndex)) continue;
 #			else
 		if (lightIndex < LightLimitFix::NumStrictLights) {
 			light = LightLimitFix::StrictLights[lightIndex];
@@ -2512,7 +2514,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 		float shadowComponent = 1.0;
 #			if defined(GPUPARTICLES_MESH_SURFACE)
-		shadowComponent = MeshNativeReceiver::Shadow(meshTableIndex, meshAbsoluteReceiver);
+		shadowComponent = MeshNativeReceiver::Shadow(meshShadowIndex, meshAbsoluteReceiver);
 		lightShadow *= shadowComponent;
 #			else
 		if (Permutation::PixelShaderDescriptor & Permutation::LightingFlags::DefShadow) {

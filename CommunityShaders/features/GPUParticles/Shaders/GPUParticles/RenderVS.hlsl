@@ -2,6 +2,7 @@
 // own per frame block, so it reads no part of the engine's shared register(b12) block
 // (docs/issues/camera-space-saga.md section 39.11).
 #include "GPUParticles/GPUParticles.hlsli"
+#include "GPUParticles/SortCommon.hlsli"
 
 #ifdef GPUPARTICLES_CROSS_BILLBOARD
 #include "GPUParticles/CrossBillboard.hlsli"
@@ -13,6 +14,10 @@ StructuredBuffer<ParticleData> particles : register(t0);
 #ifdef GPUPARTICLES_TRANSMITTANCE_SURFACE_VS
 #include "GPUParticles/TransmittanceSurface.hlsli"
 #else
+#include "GPUParticles/ParticleSceneLightContract.hlsli"
+namespace LightLimitFix {
+#include "LightLimitFix/Common.hlsli"
+}
 StructuredBuffer<float4> GPUParticles_PointResults : register(t3);
 
 #if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_VISIBLE_LIST)
@@ -21,10 +26,22 @@ StructuredBuffer<uint> GPUParticles_ParticleList : register(t1);
 StructuredBuffer<uint2> GPUParticles_ActiveSlabs : register(t1);
 #endif
 
-#if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_BATCHED_SLABS)
-// The per emitter / instance render data of every participant in the grouped draw.
+// Always bindable at t2 across both additive and batched/sorted draws.
 StructuredBuffer<EmitterRenderData> emitterRenderData : register(t2);
-#endif
+
+cbuffer ParticleProxyCB : register(b9)
+{
+	row_major float4x4 GPUParticles_VsProxyView;
+	row_major float4x4 GPUParticles_VsProxyProjection;
+	float4 GPUParticles_VsProxyCamera;
+	float4 GPUParticles_VsProxyDepth;     // x=near, y=far, z=thirdPerson, w=enableLinearLighting
+	float4 GPUParticles_VsProxyUvScale;   // xyz=active/alloc, w=lightGamma
+	float4 GPUParticles_VsProxyHalfTexel; // xyz=0.5/alloc, w=pointLightMult
+	uint4 GPUParticles_VsProxyInfo;       // x=clusteredCount, y=maxGpuClustered, z=ownerCapacity, w=proxyFlags
+};
+StructuredBuffer<LightLimitFix::Light> GPUParticles_VsLights : register(t16);
+StructuredBuffer<GPUParticles_SceneLightOwner> GPUParticles_VsLightOwners : register(t17);
+StructuredBuffer<uint> GPUParticles_VsLightTotalCount : register(t18);
 #endif // !GPUPARTICLES_TRANSMITTANCE_SURFACE_VS
 
 cbuffer EmitterCB : register(b0)
@@ -69,6 +86,7 @@ float3 GPUParticles_CrossVertexOffset(GPUParticles_CrossEmitterData geometry, GP
 // selects the engine's single pre-multiplied view-projection over the cameraView / cameraProj
 // pair; the two compute shaders declare the word but read none of it.
 #define GPUPARTICLES_FLAG_TERRAIN_VIEWPROJ (1u << 5)
+static const uint GPUPARTICLES_FLAG_DEBUG_ISOLATE_BOUNCE = 1u << 29;
 cbuffer PerFrameCB : register(b1)
 {
 	float2 GPUParticles_DeltaTimeAndTime;
@@ -168,6 +186,87 @@ struct VSOutput
 // it read, CullCS.hlsl writes emitter.slotBase + localSlot), so the lift above must
 // NOT be applied a second time - doing so made the culled draw read the wrong
 // particles.
+void GPUParticles_LoadEmitterLightParams(uint emitterIndex, out float litAmount, out float packedControl)
+{
+	litAmount = 0.0f;
+	packedControl = 0.0f;
+	uint erdCount = 0u, erdStride = 0u;
+	emitterRenderData.GetDimensions(erdCount, erdStride);
+	if (emitterIndex < erdCount) {
+		EmitterRenderData erd = emitterRenderData[emitterIndex];
+		litAmount = erd.lightParams.x;
+		packedControl = erd.lightParams.z;
+	}
+}
+
+float3 GPUParticles_EvaluateSegCVs(float3 worldPos, uint emitterIndex, uint particleSlot, uint receiverFlags, float packedControl, float litAmount)
+{
+	if (litAmount <= 0.0f ||
+		(GPUParticles_Flags & GPUPARTICLES_FLAG_DEBUG_ISOLATE_BOUNCE) != 0u ||
+		(GPUParticles_VsProxyInfo.w & 8u) == 0u ||
+		!all(isfinite(worldPos)) ||
+		!GPUParticles_RouteSegCToVertex(packedControl))
+		return 0.0f.xxx;
+
+	GPUParticles_LightReceiverIdentity receiver = (GPUParticles_LightReceiverIdentity)0;
+	receiver.emitterIndex = emitterIndex;
+	receiver.particleSlot = particleSlot;
+	receiver.policy = GPUParticles_DecodeReceiveLights(packedControl);
+	receiver.flags = receiverFlags | 4u;
+	receiver.receiveChannelMask = GPUParticles_DecodeReceiveChannelMask(packedControl);
+
+	uint lightCount = 0u, lightStride = 0u, ownerCount = 0u, ownerStride = 0u;
+	GPUParticles_VsLights.GetDimensions(lightCount, lightStride);
+	GPUParticles_VsLightOwners.GetDimensions(ownerCount, ownerStride);
+	uint gpuTotal = GPUParticles_EffectiveClusteredLights(GPUParticles_VsProxyInfo.x, GPUParticles_VsProxyInfo.y, GPUParticles_VsLightTotalCount);
+	uint segCEnd = min(gpuTotal, lightCount);
+	uint ownerCap = min(ownerCount, GPUParticles_VsProxyInfo.z);
+	bool islLoaded = (GPUParticles_VsProxyInfo.w & 4u) != 0u;
+	bool enableLL = GPUParticles_VsProxyDepth.w > 0.5f;
+	float lightGamma = GPUParticles_VsProxyUvScale.w;
+	float pointMult = GPUParticles_VsProxyHalfTexel.w;
+
+	float3 accum = 0.0f.xxx;
+	[loop] for (uint index = GPUParticles_VsProxyInfo.x; index < segCEnd; ++index) {
+		if (index >= ownerCap) continue;
+		if (!GPUParticles_AcceptSceneLight(index, receiver, ownerCap, GPUParticles_VsLightOwners)) continue;
+		LightLimitFix::Light light = GPUParticles_VsLights[index];
+		if ((light.lightFlags & LightLimitFix::LightFlags::Disabled) != 0u ||
+			!isfinite(light.radius) || light.radius <= 0.0f ||
+			!isfinite(light.fade) || light.fade <= 0.0f ||
+			!all(isfinite(light.color)))
+			continue;
+
+		float3 toLight = GPUParticles_VsProxyCamera.xyz + light.positionWS.xyz - worldPos;
+		float dist = length(toLight);
+		if (!isfinite(dist) || dist >= light.radius) continue;
+
+		float attenuation = 0.0f;
+		if (islLoaded) {
+			float isInvSq = float((light.lightFlags & LightLimitFix::LightFlags::InverseSquare) != 0u);
+			float sizeBias = max(isfinite(light.sizeBias) ? light.sizeBias : 0.0f, 1e-4f);
+			if (!isfinite(light.fadeZone) || light.fadeZone < 0.0f) continue;
+			float invSq = (0.8f * 4900.0f) * rcp(dist * dist + sizeBias);
+			float fadeT = saturate((light.radius - dist) * light.fadeZone);
+			invSq *= fadeT * fadeT * (3.0f - 2.0f * fadeT);
+			float intensityFactor = saturate(dist * rcp(light.radius));
+			float reg = 1.0f - intensityFactor * intensityFactor;
+			attenuation = lerp(reg, invSq, isInvSq);
+		} else {
+			attenuation = saturate(1.0f - (dist * dist) / (light.radius * light.radius));
+		}
+
+		bool isLinear = (light.lightFlags & LightLimitFix::LightFlags::Linear) != 0u;
+		float3 lightCol = enableLL ?
+			((isLinear ? light.color : (pow(abs(light.color), lightGamma) * pointMult)) * 0.318309886f) :
+			light.color;
+		float3 contrib = lightCol * attenuation * light.fade;
+		if (all(isfinite(contrib)))
+			accum += max(contrib, 0.0f.xxx);
+	}
+	return accum;
+}
+
 #ifdef GPUPARTICLES_RIBBON_RENDER
 #include "GPUParticles/RibbonRender.hlsli"
 #endif
@@ -182,16 +281,15 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	uint ribbonListCount,ribbonListStride;GPUParticles_ParticleList.GetDimensions(ribbonListCount,ribbonListStride);
 	if(ribbonEntry>=ribbonListCount) return ribbonEmpty;
 	uint ribbonReference=GPUParticles_ParticleList[ribbonEntry];
-	if(ribbonReference==0xFFFFFFFFu)return ribbonEmpty;
-	if((ribbonReference&0x80000000u)!=0)return RibbonRender(vertexID,ribbonReference&0x7FFFFFFFu,ribbonPlane);
+	if(ribbonReference==GPUPARTICLES_SORT_INVALID)return ribbonEmpty;
+	if((ribbonReference&GPUPARTICLES_SORT_RIBBON_BIT)!=0)return RibbonRender(vertexID,ribbonReference&0x7FFFFFFFu,ribbonPlane);
 	uint legacyCount,legacyStride;particles.GetDimensions(legacyCount,legacyStride);
-	if(ribbonReference>=legacyCount)return ribbonEmpty;
-	ParticleData legacyParticle=particles[ribbonReference];emitterRenderData.GetDimensions(legacyCount,legacyStride);
+	uint legacySlot=GPUParticles_IsCrossPrimitive(ribbonReference)?GPUParticles_UnpackCrossSlot(ribbonReference):ribbonReference;
+	if(legacySlot>=legacyCount)return ribbonEmpty;
+	ParticleData legacyParticle=particles[legacySlot];emitterRenderData.GetDimensions(legacyCount,legacyStride);
 	if(legacyParticle.emitterIndex>=legacyCount || !all(isfinite(legacyParticle.position)))return ribbonEmpty;
-#ifndef GPUPARTICLES_CROSS_BILLBOARD
 	if(ribbonPlane!=0)return ribbonEmpty;
 	instanceID=ribbonEntry;
-#endif
 #else
 	uint ribbonConfigCount,ribbonConfigStride;RibbonEmitters.GetDimensions(ribbonConfigCount,ribbonConfigStride);
 	uint ribbonDense=RibbonPublication.w>>2;
@@ -203,8 +301,16 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	VSOutput empty = (VSOutput)0;
 	empty.positionCS = float4(0,0,0,1);
 	if (GPUParticles_DrawGeometry.x == 0u) return empty;
-	uint plane = instanceID % GPUParticles_DrawGeometry.x;
+	uint plane = 0u;
+#if defined(GPUPARTICLES_SORTED_LIST) && !defined(GPUPARTICLES_RIBBON_RENDER)
+	if (GPUParticles_DrawGeometry.x > 1u) {
+		plane = instanceID % GPUParticles_DrawGeometry.x;
+		instanceID /= GPUParticles_DrawGeometry.x;
+	}
+#elif !defined(GPUPARTICLES_SORTED_LIST)
+	plane = instanceID % GPUParticles_DrawGeometry.x;
 	instanceID /= GPUParticles_DrawGeometry.x;
+#endif
 	if (instanceID >= GPUParticles_DrawGeometry.y) return empty;
 #endif
 #if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_VISIBLE_LIST)
@@ -214,6 +320,21 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	if (instanceID >= listCount) return empty;
 #endif
 	uint slotIndex = GPUParticles_ParticleList[instanceID];
+	if (slotIndex == GPUPARTICLES_SORT_INVALID) {
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+		return empty;
+#else
+		VSOutput emptySorted = (VSOutput)0;
+		emptySorted.positionCS = float4(0, 0, 0, 1);
+		return emptySorted;
+#endif
+	}
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+	if (GPUParticles_IsCrossPrimitive(slotIndex)) {
+		plane = GPUParticles_UnpackCrossPlane(slotIndex);
+		slotIndex = GPUParticles_UnpackCrossSlot(slotIndex);
+	}
+#endif
 #elif defined(GPUPARTICLES_BATCHED_SLABS)
 	uint2 slabEntry = GPUParticles_ActiveSlabs[instanceID >> 6u];
 	uint slotIndex = slabEntry.x + (instanceID & 63u);
@@ -250,41 +371,46 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	if (particle.maxLife <= 0 || !all(isfinite(particle.position))) return empty;
 	uint emitterCount, emitterStride;
 	GPUParticles_CrossEmitters.GetDimensions(emitterCount, emitterStride);
-	if (particle.emitterIndex >= emitterCount) return empty;
-	GPUParticles_CrossEmitterData geometry = GPUParticles_CrossEmitters[particle.emitterIndex];
-	if (geometry.modeParams.x != 0xFFFFFFFFu) {
-		if (particle.life >= particle.maxLife) return empty;
-		if (plane >= geometry.modeParams.z || geometry.stateParams.w != GPUParticles_DrawGeometry.z || geometry.identityParams.x != particle.emitterIndex) return empty;
-		if (slotIndex < geometry.stateParams.z || slotIndex - geometry.stateParams.z >= geometry.stateParams.y) return empty;
-		uint auxiliaryIndex = geometry.stateParams.x + (slotIndex - geometry.stateParams.z);
-		if (auxiliaryIndex < geometry.stateParams.x) return empty;
-		uint stateCount, stateStride;
-		GPUParticles_CrossStates.GetDimensions(stateCount, stateStride);
-		if (auxiliaryIndex >= stateCount) return empty;
-		GPUParticles_CrossState state = GPUParticles_CrossStates[auxiliaryIndex];
-		if (state.valid == 0u) return empty;
-		float2 crossCorner = GPUParticles_QuadCorner(vertexID);
-		float3 offset = GPUParticles_CrossVertexOffset(geometry, state, plane, size, crossCorner);
-		float3 absolute = particle.position + offset;
-		float3 relative = absolute - GPUParticles_CameraPosAdjust.xyz;
-		float3 view = mul(GPUParticles_CameraView, float4(relative,1)).xyz;
-		VSOutput crossOutput = (VSOutput)0;
-		// Cross deliberately bypasses the legacy projection/terrain probes: normal camera pair only.
-		crossOutput.positionCS = mul(GPUParticles_CameraProj,float4(view,1));
-		if (!all(isfinite(crossOutput.positionCS)) || !all(isfinite(absolute))) return empty;
-		crossOutput.uv = crossCorner*.5+.5;
-		crossOutput.color = color;
-		crossOutput.screenUV = crossOutput.positionCS.w != 0 ? crossOutput.positionCS.xy/crossOutput.positionCS.w*float2(.5,-.5)+.5 : float2(0,0);
-		crossOutput.positionWS = absolute;
-		crossOutput.cameraWS = GPUParticles_CameraPosAdjust.xyz;
-		crossOutput.viewPos = view;
-		crossOutput.emitterIndex = particleEmitterIndex;
-		crossOutput.particleCenterWS = particle.position;
-		crossOutput.motionVelocityWS = particle.velocity;
-		uint crossPointCount, crossPointStride;
-		GPUParticles_PointResults.GetDimensions(crossPointCount, crossPointStride);
-		crossOutput.pointLighting = slotIndex < crossPointCount ? GPUParticles_PointResults[slotIndex].rgb : 0;
-		return crossOutput;
+	if (particle.emitterIndex < emitterCount) {
+		GPUParticles_CrossEmitterData geometry = GPUParticles_CrossEmitters[particle.emitterIndex];
+		if (geometry.modeParams.x != 0xFFFFFFFFu) {
+			if (particle.life >= particle.maxLife) return empty;
+			if (plane >= geometry.modeParams.z || geometry.stateParams.w != GPUParticles_DrawGeometry.z || geometry.identityParams.x != particle.emitterIndex) return empty;
+			if (slotIndex < geometry.stateParams.z || slotIndex - geometry.stateParams.z >= geometry.stateParams.y) return empty;
+			uint auxiliaryIndex = geometry.stateParams.x + (slotIndex - geometry.stateParams.z);
+			if (auxiliaryIndex < geometry.stateParams.x) return empty;
+			uint stateCount, stateStride;
+			GPUParticles_CrossStates.GetDimensions(stateCount, stateStride);
+			if (auxiliaryIndex >= stateCount) return empty;
+			GPUParticles_CrossState state = GPUParticles_CrossStates[auxiliaryIndex];
+			if (state.valid == 0u) return empty;
+			float2 crossCorner = GPUParticles_QuadCorner(vertexID);
+			float3 offset = GPUParticles_CrossVertexOffset(geometry, state, plane, size, crossCorner);
+			float3 absolute = particle.position + offset;
+			float3 relative = absolute - GPUParticles_CameraPosAdjust.xyz;
+			float3 view = mul(GPUParticles_CameraView, float4(relative,1)).xyz;
+			VSOutput crossOutput = (VSOutput)0;
+			// Cross deliberately bypasses the legacy projection/terrain probes: normal camera pair only.
+			crossOutput.positionCS = mul(GPUParticles_CameraProj,float4(view,1));
+			if (!all(isfinite(crossOutput.positionCS)) || !all(isfinite(absolute))) return empty;
+			crossOutput.uv = crossCorner*.5+.5;
+			crossOutput.color = color;
+			crossOutput.screenUV = crossOutput.positionCS.w != 0 ? crossOutput.positionCS.xy/crossOutput.positionCS.w*float2(.5,-.5)+.5 : float2(0,0);
+			crossOutput.positionWS = absolute;
+			crossOutput.cameraWS = GPUParticles_CameraPosAdjust.xyz;
+			crossOutput.viewPos = view;
+			crossOutput.emitterIndex = particleEmitterIndex;
+			crossOutput.particleCenterWS = particle.position;
+			crossOutput.motionVelocityWS = particle.velocity;
+			uint crossPointCount, crossPointStride;
+			GPUParticles_PointResults.GetDimensions(crossPointCount, crossPointStride);
+			float crossLit = 0.0f, crossLightCtrl = 0.0f;
+			GPUParticles_LoadEmitterLightParams(particleEmitterIndex, crossLit, crossLightCtrl);
+			const bool isolateProxyDirect = ((GPUParticles_VsProxyInfo.w >> 8u) & 7u) == 1u;
+			crossOutput.pointLighting = (!isolateProxyDirect && slotIndex < crossPointCount ? GPUParticles_PointResults[slotIndex].rgb : 0.0f.xxx) +
+				GPUParticles_EvaluateSegCVs(particle.position, particleEmitterIndex, slotIndex, 3u, crossLightCtrl, crossLit);
+			return crossOutput;
+		}
 	}
 	if (plane != 0u) return empty;
 #endif
@@ -456,10 +582,14 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	// other position the particle path carries (docs/particle-emission-pool.md).
 	output.particleCenterWS = particle.position;
 	output.motionVelocityWS = particle.velocity;
-	// t3 is explicitly null on failure/disabled frames; never consume stale slot light.
+	// t3 carries T5 bounce centers when enabled; VS exception path evaluates Seg C directly.
 	uint pointCount, pointStride;
 	GPUParticles_PointResults.GetDimensions(pointCount, pointStride);
-	output.pointLighting = slotIndex < pointCount ? GPUParticles_PointResults[slotIndex].rgb : 0;
+	float bbLit = 0.0f, bbLightCtrl = 0.0f;
+	GPUParticles_LoadEmitterLightParams(particleEmitterIndex, bbLit, bbLightCtrl);
+	const bool isolateProxyDirect = ((GPUParticles_VsProxyInfo.w >> 8u) & 7u) == 1u;
+	output.pointLighting = (!isolateProxyDirect && slotIndex < pointCount ? GPUParticles_PointResults[slotIndex].rgb : 0.0f.xxx) +
+		GPUParticles_EvaluateSegCVs(particle.position, particleEmitterIndex, slotIndex, 3u, bbLightCtrl, bbLit);
 	output.cameraWS = GPUParticles_CameraPosAdjust.xyz;
 	// The clip probe payload: exactly the view space position this shader computed, unprojected and
 	// uninterpolated in meaning (it is a per vertex value, so the pixel shader receives the

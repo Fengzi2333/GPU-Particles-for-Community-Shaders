@@ -51,7 +51,7 @@ bool MeshShadowVertex(EmitterData source, uint4 publication, uint instances, uin
         return false;
     MeshState state = MeshShadowStates[stateIndex];
     float4 orientation;
-    if (state.valid != 1 || !MeshUnitQuaternion(MeshFinalOrientation(state, config), orientation))
+    if ((state.valid & 1u) == 0u || !MeshUnitQuaternion(MeshFinalOrientation(state, config), orientation))
         return false;
 
     uint4 face = MeshShadowTriangles[draw.x + instanceID % draw.y];

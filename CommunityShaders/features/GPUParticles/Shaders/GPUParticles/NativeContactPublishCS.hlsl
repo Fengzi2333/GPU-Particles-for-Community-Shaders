@@ -1,20 +1,14 @@
 #include "GPUParticles/GPUParticles.hlsli"
+#include "GPUParticles/BatchCommon.hlsli"
 
 #if defined(GPUPARTICLES_CROSS_BILLBOARD) && defined(GPUPARTICLES_MESH)
 #error Native contact cannot bind both Cross and Mesh sidecars
 #endif
-#if defined(GPUPARTICLES_MESH_HISTORY) && !defined(GPUPARTICLES_MESH)
-#error Native contact Mesh history requires GPUPARTICLES_MESH
-#endif
 
 #ifdef GPUPARTICLES_CROSS_BILLBOARD
-#define GPUPARTICLES_CROSS_UPDATE
 #include "GPUParticles/CrossBillboard.hlsli"
 #elif defined(GPUPARTICLES_MESH)
-#include "GPUParticles/MeshUpdate.hlsli"
-#ifdef GPUPARTICLES_MESH_HISTORY
-#include "GPUParticles/MeshMotion.hlsli"
-#endif
+#include "GPUParticles/MeshState.hlsli"
 #endif
 
 // One row per local slot, in the same order as the emitter's main-pool range.
@@ -29,13 +23,42 @@ struct NativeContactRow
 	uint2 reserved;
 };
 
-StructuredBuffer<NativeContactRow> NativeContactRows : register(t0);
-RWStructuredBuffer<ParticleData> particles : register(u0);
-RWStructuredBuffer<uint> deadCounts : register(u2); // CPU free count for diagnostics, not a GPU freelist head here
-
-cbuffer EmitterCB : register(b0)
+// Matches C++ GPUParticlesContact::ContactPublishSpan (48 bytes).
+struct ContactPublishSpan
 {
-	EmitterData emitter;
+	uint contactBase;
+	uint slotBase;
+	uint quota;
+	uint deadCountIndex;
+	uint emitterIndex;
+	uint freeCount;
+	float dt;
+	uint clear;
+	float4 birthOrientation;
+};
+
+StructuredBuffer<NativeContactRow> NativeContactRows : register(t0);
+StructuredBuffer<ContactPublishSpan> ContactSpans : register(t1);
+StructuredBuffer<ActiveSlabChunk> ContactChunks : register(t3);
+RWStructuredBuffer<ParticleData> particles : register(u0);
+RWStructuredBuffer<uint> deadCounts : register(u2); // CPU free count for diagnostics and DrainOnly handoff
+
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+StructuredBuffer<GPUParticles_CrossEmitterData> GPUParticles_CrossEmitters : register(t2);
+RWStructuredBuffer<GPUParticles_CrossState> GPUParticles_CrossStates : register(u3);
+#elif defined(GPUPARTICLES_MESH)
+StructuredBuffer<MeshEmitterGpu> GPUParticles_MeshEmitters : register(t2);
+RWStructuredBuffer<MeshState> GPUParticles_MeshStates : register(u3);
+cbuffer MeshUpdatePublicationCB : register(b3)
+{
+	uint4 GPUParticles_MeshExpectedPublication;
+};
+#endif
+
+cbuffer ContactPublishBatchCB : register(b0)
+{
+	uint chunkCount;
+	uint3 padding;
 };
 
 #if defined(GPUPARTICLES_CROSS_BILLBOARD) || defined(GPUPARTICLES_MESH)
@@ -49,24 +72,17 @@ cbuffer PerFrameCB : register(b1)
 };
 #endif
 
-cbuffer NativeContactCB : register(b7)
-{
-	uint4 NativeContactRange; // upload base, emitter quota, CPU free count, mode (0 publish / 1 clear)
-	float4 NativeContactTime; // x: dt of the completed CPU step
-	float4 NativeContactBirthOrientation; // Cross base or Mesh frame orientation captured with the request
-};
-
 bool NativeContactRangeFits(uint base, uint count, uint capacity)
 {
 	return base <= capacity && count <= capacity - base;
 }
 
-bool NativeContactLiveRow(NativeContactRow row, float deltaTime)
+bool NativeContactLiveRow(NativeContactRow row, float deltaTime, uint expectedEmitterIndex)
 {
 	const ParticleData particle = row.particle;
 	// Do not retire a slot that only just crossed maxLife: the CPU will retire
 	// it next step. Non-finite or foreign rows fail closed like a dead slot.
-	if (particle.emitterIndex != emitter.emitterIndex || !(particle.maxLife > 0.0) ||
+	if (particle.emitterIndex != expectedEmitterIndex || !(particle.maxLife > 0.0) ||
 		!isfinite(particle.maxLife) || !isfinite(particle.life) || !isfinite(particle.size) ||
 		!all(isfinite(particle.position)) || !all(isfinite(particle.velocity)) ||
 		!all(isfinite(particle.color)) || !all(isfinite(particle.padding)))
@@ -76,138 +92,117 @@ bool NativeContactLiveRow(NativeContactRow row, float deltaTime)
 		isfinite(row.birthAgeOffset) && row.birthAgeOffset >= -deltaTime && row.birthAgeOffset <= 0.0);
 }
 
-#ifdef GPUPARTICLES_CROSS_BILLBOARD
-void NativeContactValidateCross(inout GPUParticles_CrossState state)
+[numthreads(64, 1, 1)] void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
 {
-	state.valid = all(isfinite(state.baseOrientation)) && isfinite(state.angleRadians) && isfinite(state.angularVelocityRadians);
-	if (state.valid != 0u) {
-		state.angleRadians = GPUParticles_CrossPhase(state.angleRadians);
-		state.valid = isfinite(state.angleRadians) && abs(state.angleRadians) <= 3.141593;
-	}
-	if (state.valid == 0u)
-		state = (GPUParticles_CrossState)0;
-}
+	if (groupID.x >= chunkCount)
+		return;
 
-void NativeContactPublishCross(uint index, NativeContactRow row, float deltaTime)
-{
-	const GPUParticles_CrossEmitterData config = GPUParticles_CrossEmitter;
-	GPUParticles_CrossState state;
-	[branch]
-	if (row.birth != 0u) {
-		// Same derived RNG and phase at birth as EmitCS, before any bounce.
-		state = (GPUParticles_CrossState)0;
-		state.baseOrientation = NativeContactBirthOrientation;
-		if (config.modeParams.x == 2u)
-			state.baseOrientation = GPUParticles_CrossVelocityOrientation(row.birthVelocity, NativeContactBirthOrientation,
-				NativeContactBirthOrientation, config.velocityParams.x, false);
-		uint crossSeed = row.birthSeed ^ 0xB5297A4Du;
-		state.angleRadians = config.layoutAngles.z + lerp(config.rotationRanges.x, config.rotationRanges.y, GPUParticles_Rand(crossSeed));
-		state.angularVelocityRadians = lerp(config.rotationRanges.z, config.rotationRanges.w, GPUParticles_Rand(crossSeed));
-		state.angleRadians += state.angularVelocityRadians * row.birthAgeOffset;
-		NativeContactValidateCross(state);
-	} else {
-		state = GPUParticles_CrossStates[index];
-	}
+	uint chunkBufCount, chunkBufStride, spanBufCount, spanBufStride;
+	ContactChunks.GetDimensions(chunkBufCount, chunkBufStride);
+	ContactSpans.GetDimensions(spanBufCount, spanBufStride);
+	if (groupID.x >= chunkBufCount)
+		return;
 
-	// Same pose-only update as SimulateCS, now using the completed velocity.
-	if (state.valid != 0u) {
-		if (config.modeParams.y == 0u) {
-			state.baseOrientation = config.modeParams.x == 2u
-				? GPUParticles_CrossVelocityOrientation(row.particle.velocity, state.baseOrientation, config.baseOrientation, config.velocityParams.x, true)
-				: config.baseOrientation;
-		}
-		state.angleRadians += state.angularVelocityRadians * deltaTime;
-		NativeContactValidateCross(state);
-	}
-	GPUParticles_CrossStates[index] = state;
-}
-#endif
+	const ActiveSlabChunk chunk = ContactChunks[groupID.x];
+	if (chunk.instanceSlot >= spanBufCount)
+		return;
 
-[numthreads(128, 1, 1)] void main(uint3 dispatchThreadID : SV_DispatchThreadID)
-{
-	const uint quota = NativeContactRange.y;
-	const uint localSlot = dispatchThreadID.x;
-	const uint mode = NativeContactRange.w;
-	if (any(dispatchThreadID.yz != 0u) || localSlot >= quota ||
-		quota != emitter.maxParticles || NativeContactRange.z > quota || mode > 1u)
+	const ContactPublishSpan span = ContactSpans[chunk.instanceSlot];
+	const uint globalSlot = chunk.chunkBase + groupThreadID.x;
+	if (globalSlot < span.slotBase)
+		return;
+
+	const uint localSlot = globalSlot - span.slotBase;
+	const uint quota = span.quota;
+	const uint mode = span.clear;
+	if (quota == 0u || localSlot >= quota || span.freeCount > quota || mode > 1u)
 		return;
 
 	uint poolCount, poolStride, counterCount, counterStride;
 	particles.GetDimensions(poolCount, poolStride);
 	deadCounts.GetDimensions(counterCount, counterStride);
-	if (!NativeContactRangeFits(emitter.slotBase, quota, poolCount) || emitter.emitterIndex >= counterCount)
+	if (!NativeContactRangeFits(span.slotBase, quota, poolCount) || span.deadCountIndex >= counterCount)
 		return;
 
-	// Validate the whole dense sidecar range by checking its last slot. These
-	// helpers' logical bounds do not replace CPU validation of the actual views.
+	// Validate the whole dense sidecar range by checking its last slot.
 #if defined(GPUPARTICLES_CROSS_BILLBOARD) || defined(GPUPARTICLES_MESH)
-	const uint lastSlot = emitter.slotBase + (quota - 1u);
-	uint auxiliaryLast;
+	const uint lastSlot = span.slotBase + (quota - 1u);
+	uint auxiliaryLast = 0u;
+	uint auxiliaryIndex = 0u;
 #endif
 #ifdef GPUPARTICLES_CROSS_BILLBOARD
-	const GPUParticles_CrossEmitterData crossConfig = GPUParticles_CrossEmitter;
+	uint crossEmitterCount, crossEmitterStride, crossStateCount, crossStateStride;
+	GPUParticles_CrossEmitters.GetDimensions(crossEmitterCount, crossEmitterStride);
+	GPUParticles_CrossStates.GetDimensions(crossStateCount, crossStateStride);
+	if (span.emitterIndex >= crossEmitterCount)
+		return;
+	const GPUParticles_CrossEmitterData crossConfig = GPUParticles_CrossEmitters[span.emitterIndex];
 	if (crossConfig.modeParams.x > 2u || crossConfig.modeParams.y > 1u ||
-		!all(crossConfig.stateParams.yz == uint2(quota, emitter.slotBase)) ||
-		!all(crossConfig.identityParams.xyz == uint3(emitter.emitterIndex, GPUParticles_FrameIndex, crossConfig.stateParams.w)) ||
-		crossConfig.stateParams.w == 0u || !GPUParticles_CrossIndex(lastSlot, auxiliaryLast))
+		!all(crossConfig.stateParams.yz == uint2(quota, span.slotBase)) ||
+		!all(crossConfig.identityParams.xyz == uint3(span.emitterIndex, GPUParticles_FrameIndex, crossConfig.stateParams.w)) ||
+		crossConfig.stateParams.w == 0u ||
+		!GPUParticles_CrossStateIndex(crossConfig, lastSlot, crossStateCount, auxiliaryLast) ||
+		!GPUParticles_CrossStateIndex(crossConfig, globalSlot, crossStateCount, auxiliaryIndex))
 		return;
 #elif defined(GPUPARTICLES_MESH)
-	const MeshEmitterGpu meshConfig = GPUParticles_MeshEmitter;
+	uint meshEmitterCount, meshEmitterStride, meshStateCount, meshStateStride;
+	GPUParticles_MeshEmitters.GetDimensions(meshEmitterCount, meshEmitterStride);
+	GPUParticles_MeshStates.GetDimensions(meshStateCount, meshStateStride);
+	if (span.emitterIndex >= meshEmitterCount)
+		return;
+	const MeshEmitterGpu meshConfig = GPUParticles_MeshEmitters[span.emitterIndex];
 	if (!MeshPublicationValid(meshConfig, GPUParticles_MeshExpectedPublication) ||
 		GPUParticles_MeshExpectedPublication.z != GPUParticles_FrameIndex ||
-		!all(meshConfig.states.yzw == uint3(quota, emitter.slotBase, emitter.emitterIndex)) ||
-		!GPUParticles_MeshUpdateIndex(lastSlot, auxiliaryLast))
+		!all(meshConfig.states.yzw == uint3(quota, span.slotBase, span.emitterIndex)) ||
+		!MeshStateIndex(lastSlot, meshStateCount, meshConfig, auxiliaryLast) ||
+		!MeshStateIndex(globalSlot, meshStateCount, meshConfig, auxiliaryIndex))
 		return;
-#ifdef GPUPARTICLES_MESH_HISTORY
-	if (!MeshMotionCanEmit(emitter, GPUParticles_FrameIndex, meshConfig, GPUParticles_MeshExpectedPublication))
-		return;
-#endif
 #endif
 
-	const float deltaTime = NativeContactTime.x;
+	const float deltaTime = span.dt;
 	NativeContactRow row = (NativeContactRow)0;
 	[branch]
 	if (mode == 0u) {
 		uint rowCount, rowStride;
 		NativeContactRows.GetDimensions(rowCount, rowStride);
-		if (!NativeContactRangeFits(NativeContactRange.x, quota, rowCount) ||
+		if (!NativeContactRangeFits(span.contactBase, quota, rowCount) ||
 			!isfinite(deltaTime) || deltaTime < 0.0)
 			return;
-		row = NativeContactRows[NativeContactRange.x + localSlot];
+		row = NativeContactRows[span.contactBase + localSlot];
 	}
 
 	if (localSlot == 0u)
-		deadCounts[emitter.emitterIndex] = NativeContactRange.z;
+		deadCounts[span.deadCountIndex] = span.freeCount;
 
-	const uint slotIndex = emitter.slotBase + localSlot;
-#if defined(GPUPARTICLES_CROSS_BILLBOARD) || defined(GPUPARTICLES_MESH)
-	const uint auxiliaryIndex = auxiliaryLast - (quota - 1u - localSlot);
-#endif
-	if (!NativeContactLiveRow(row, deltaTime)) {
-		particles[slotIndex] = (ParticleData)0;
+	if (!NativeContactLiveRow(row, deltaTime, span.emitterIndex)) {
+		particles[globalSlot] = (ParticleData)0;
 #ifdef GPUPARTICLES_CROSS_BILLBOARD
 		GPUParticles_CrossStates[auxiliaryIndex] = (GPUParticles_CrossState)0;
 #elif defined(GPUPARTICLES_MESH)
 		GPUParticles_MeshStates[auxiliaryIndex] = (MeshState)0;
-#ifdef GPUPARTICLES_MESH_HISTORY
-		GPUParticles_MeshHistory[MeshMotionEmitRange.x + localSlot] = (MeshMotionHistory)0;
-#endif
 #endif
 		return;
 	}
 
 #ifdef GPUPARTICLES_CROSS_BILLBOARD
-	NativeContactPublishCross(auxiliaryIndex, row, deltaTime);
+	GPUParticles_CrossState crossState;
+	[branch]
+	if (row.birth != 0u) {
+		GPUParticles_CrossEmitterData birthCross = crossConfig;
+		birthCross.baseOrientation = span.birthOrientation;
+		crossState = GPUParticles_CrossBirthState(birthCross, row.birthVelocity, row.birthSeed, row.birthAgeOffset);
+	} else {
+		crossState = GPUParticles_CrossStates[auxiliaryIndex];
+	}
+	GPUParticles_CrossSimulateState(crossState, crossConfig, row.particle.velocity, deltaTime);
+	GPUParticles_CrossStates[auxiliaryIndex] = crossState;
 #elif defined(GPUPARTICLES_MESH)
 	MeshState state;
 	[branch]
 	if (row.birth != 0u) {
 		MeshEmitterGpu birthConfig = meshConfig;
-		birthConfig.frameOrientation = NativeContactBirthOrientation;
+		birthConfig.frameOrientation = span.birthOrientation;
 		state = MeshBirthState(birthConfig, row.birthVelocity, row.birthSeed, row.birthAgeOffset, GPUParticles_MeshExpectedPublication);
-#ifdef GPUPARTICLES_MESH_HISTORY
-		MeshMotionInvalidateBirth(slotIndex);
-#endif
 	} else {
 		state = GPUParticles_MeshStates[auxiliaryIndex];
 	}
@@ -218,5 +213,5 @@ void NativeContactPublishCross(uint index, NativeContactRow row, float deltaTime
 	GPUParticles_MeshStates[auxiliaryIndex] = state;
 #endif
 
-	particles[slotIndex] = row.particle;
+	particles[globalSlot] = row.particle;
 }

@@ -108,10 +108,22 @@ echo CLEAR_SLAB_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_emit_batched_cs.bin" "features\GPUParticles\Shaders\GPUParticles\EmitBatchedCS.hlsl" >> "%LOG%" 2>&1
 echo EMIT_BATCHED_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
+"%FXC%" /nologo /T cs_5_0 /E main /D GPUPARTICLES_CROSS_BILLBOARD=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_emit_batched_cross_cs.bin" "features\GPUParticles\Shaders\GPUParticles\EmitBatchedCS.hlsl" >> "%LOG%" 2>&1
+echo EMIT_BATCHED_CROSS_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T cs_5_0 /E main /D GPUPARTICLES_MESH=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_emit_batched_mesh_cs.bin" "features\GPUParticles\Shaders\GPUParticles\EmitBatchedCS.hlsl" >> "%LOG%" 2>&1
+echo EMIT_BATCHED_MESH_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_simulate_batched_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SimulateBatchedCS.hlsl" >> "%LOG%" 2>&1
 echo SIMULATE_BATCHED_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
-"%FXC%" /nologo /T vs_5_0 /E main /D GPUPARTICLES_BATCHED_SLABS=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_vs_batched_slabs.bin" "features\GPUParticles\Shaders\GPUParticles\RenderVS.hlsl" >> "%LOG%" 2>&1
+"%FXC%" /nologo /T cs_5_0 /E main /D GPUPARTICLES_CROSS_BILLBOARD=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_simulate_batched_cross_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SimulateBatchedCS.hlsl" >> "%LOG%" 2>&1
+echo SIMULATE_BATCHED_CROSS_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T cs_5_0 /E main /D GPUPARTICLES_MESH=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /Fo "build\ALL\l3a-regression\gp_check_simulate_batched_mesh_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SimulateBatchedCS.hlsl" >> "%LOG%" 2>&1
+echo SIMULATE_BATCHED_MESH_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
+"%FXC%" /nologo /T vs_5_0 /E main /D GPUPARTICLES_BATCHED_SLABS=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\Light Limit Fix\Shaders" /Fo "build\ALL\l3a-regression\gp_check_vs_batched_slabs.bin" "features\GPUParticles\Shaders\GPUParticles\RenderVS.hlsl" >> "%LOG%" 2>&1
 echo RENDER_VS_BATCHED_SLABS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /Fo "build\ALL\l3a-regression\gp_check_mesh_emission_area_cs.bin" "features\GPUParticles\Shaders\GPUParticles\MeshEmissionAreaCS.hlsl" >> "%LOG%" 2>&1
@@ -149,6 +161,9 @@ rem algorithm and they share SortCommon.hlsli.
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3a-regression\gp_check_sort_build_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SortBuildCS.hlsl" >> "%LOG%" 2>&1
 echo SORT_BUILD_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
+"%FXC%" /nologo /T cs_5_0 /E main /D GPUPARTICLES_BATCHED_SORT=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3a-regression\gp_check_sort_build_batched_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SortBuildCS.hlsl" >> "%LOG%" 2>&1
+echo SORT_BUILD_BATCHED_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+
 "%FXC%" /nologo /T cs_5_0 /E main /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3a-regression\gp_check_sort_histogram_cs.bin" "features\GPUParticles\Shaders\GPUParticles\SortHistogramCS.hlsl" >> "%LOG%" 2>&1
 echo SORT_HISTOGRAM_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
@@ -183,12 +198,20 @@ echo RENDER_PS_IBL_ALL_EXIT=%ERRORLEVEL% >> "%LOG%"
 "%FXC%" /nologo /T ps_5_0 /E main /D PSHADER /D IBL /D SKYLIGHTING /D SSGI /D VOLUMETRIC_SHADOWS /D GPUPARTICLES_CLIP_PROBE=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3a-regression\gp_check_ibl_all_probe.bin" "features\GPUParticles\Shaders\GPUParticles\RenderPS.hlsl" >> "%LOG%" 2>&1
 echo RENDER_PS_IBL_ALL_PROBE_EXIT=%ERRORLEVEL% >> "%LOG%"
 
-rem L3b: point results are unconditional VS/PS inputs, covered by all variants above.
+rem L3b-proxy: dual-bucket 3D light proxy bake variants (scene + particle, with/without ISL).
 if not exist "build\ALL\l3b-regression" mkdir "build\ALL\l3b-regression"
-"%FXC%" /nologo /T cs_5_0 /E main /D COMPUTESHADER /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3b-regression\point_cs.bin" "features\GPUParticles\Shaders\GPUParticles\PointLightingCS.hlsl" >> "%LOG%" 2>&1
- echo POINT_LIGHTING_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
-"%FXC%" /nologo /T cs_5_0 /E main /D COMPUTESHADER /D INVERSE_SQUARE_LIGHTING /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3b-regression\point_isl_cs.bin" "features\GPUParticles\Shaders\GPUParticles\PointLightingCS.hlsl" >> "%LOG%" 2>&1
- echo POINT_LIGHTING_ISL_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_PROXY_BAKE_SCENE=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3b-regression\proxy_bake_scene_cs.bin" "features\GPUParticles\Shaders\GPUParticles\LightProxyBakeCS.hlsl" >> "%LOG%" 2>&1
+ echo PROXY_BAKE_SCENE_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_PROXY_BAKE_SCENE=1 /D INVERSE_SQUARE_LIGHTING=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3b-regression\proxy_bake_scene_isl_cs.bin" "features\GPUParticles\Shaders\GPUParticles\LightProxyBakeCS.hlsl" >> "%LOG%" 2>&1
+ echo PROXY_BAKE_SCENE_ISL_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_PROXY_BAKE_PARTICLE=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3b-regression\proxy_bake_particle_cs.bin" "features\GPUParticles\Shaders\GPUParticles\LightProxyBakeCS.hlsl" >> "%LOG%" 2>&1
+ echo PROXY_BAKE_PARTICLE_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_PROXY_BAKE_PARTICLE=1 /D INVERSE_SQUARE_LIGHTING=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3b-regression\proxy_bake_particle_isl_cs.bin" "features\GPUParticles\Shaders\GPUParticles\LightProxyBakeCS.hlsl" >> "%LOG%" 2>&1
+ echo PROXY_BAKE_PARTICLE_ISL_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_PROXY_BAKE_LOCAL_ATLAS=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3b-regression\proxy_bake_local_atlas_cs.bin" "features\GPUParticles\Shaders\GPUParticles\LightProxyBakeCS.hlsl" >> "%LOG%" 2>&1
+ echo PROXY_BAKE_LOCAL_ATLAS_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
+"%FXC%" /nologo /T cs_5_0 /E main /D COMPUTESHADER /D GPUPARTICLES_PROXY_BAKE_LOCAL_ATLAS=1 /D INVERSE_SQUARE_LIGHTING=1 /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3b-regression\proxy_bake_local_atlas_isl_cs.bin" "features\GPUParticles\Shaders\GPUParticles\LightProxyBakeCS.hlsl" >> "%LOG%" 2>&1
+ echo PROXY_BAKE_LOCAL_ATLAS_ISL_CS_EXIT=%ERRORLEVEL% >> "%LOG%"
 
 rem Static volume stages: all 16 combinations of the four lighting defines.
 "%FXC%" /nologo /T vs_5_0 /E main /I "features\GPUParticles\Shaders" /I "package\Shaders" /I "features\IBL\Shaders" /I "features\Skylighting\Shaders" /I "features\Volumetric Shadows\Shaders" /I "features\Exponential Height Fog\Shaders" /I "features\Light Limit Fix\Shaders" /I "features\Inverse Square Lighting\Shaders" /I "features\Dynamic Cubemaps\Shaders" /I "features\Screen-Space Shadows\Shaders" /I "features\Terrain Shadows\Shaders" /I "features\Cloud Shadows\Shaders" /Fo "build\ALL\l3a-regression\gp_volume_vs.bin" "features\GPUParticles\Shaders\GPUParticles\VolumeVS.hlsl" >> "%LOG%" 2>&1
@@ -264,10 +287,8 @@ call :CHECK_RIBBON_CS RibbonChainCS "" CHAIN
 call :CHECK_RIBBON_CS RibbonPrepareCS "" PREPARE
 call :CHECK_RIBBON_CS RibbonSegmentsCS "" SEGMENTS
 call :CHECK_RIBBON_CS RibbonSortBuildCS "" SORT_BUILD
-call :CHECK_RIBBON_CS RibbonPointLightingCS "" POINT
 call :CHECK_RIBBON_CS RibbonChainCS "/D GPUPARTICLES_RIBBON_RESET=1" CHAIN_RESET
 call :CHECK_RIBBON_CS EmitCS "/D GPUPARTICLES_RIBBON_CHAIN=1" EMIT_CHAIN
-call :CHECK_RIBBON_CS RibbonPointLightingCS "/D INVERSE_SQUARE_LIGHTING=1" POINT_INVERSE
 call :CHECK_RIBBON_VS ADDITIVE ""
 call :CHECK_RIBBON_VS SORTED "/D GPUPARTICLES_SORTED_LIST=1"
 call :CHECK_RIBBON_VS CROSS "/D GPUPARTICLES_SORTED_LIST=1 /D GPUPARTICLES_CROSS_BILLBOARD=1"
@@ -290,12 +311,11 @@ rem keep the non-direct geometry reference compile-only. History off is MESH_EMI
 call :CHECK_MESH_DEFERRED_VS DIRECT "/D GPUPARTICLES_MESH_SURFACE_DIRECT=1"
 call :CHECK_MESH_DEFERRED_VS REFERENCE ""
 call :CHECK_MESH_CS MeshMotionCaptureCS "" MOTION_CAPTURE
-call :CHECK_MESH_CS EmitCS "/D GPUPARTICLES_MESH=1 /D GPUPARTICLES_MESH_HISTORY=1" EMIT_HISTORY
+rem Direct mesh dispatch emits and simulates use the unified Mesh state shader without history macros.
 rem Native contact only publishes a bounded selected emitter; keep all four actual signatures.
 call :CHECK_MESH_CS NativeContactPublishCS "" NATIVE_CONTACT_BILLBOARD
 call :CHECK_MESH_CS NativeContactPublishCS "/D GPUPARTICLES_CROSS_BILLBOARD=1" NATIVE_CONTACT_CROSS
 call :CHECK_MESH_CS NativeContactPublishCS "/D GPUPARTICLES_MESH=1" NATIVE_CONTACT_MESH
-call :CHECK_MESH_CS NativeContactPublishCS "/D GPUPARTICLES_MESH=1 /D GPUPARTICLES_MESH_HISTORY=1" NATIVE_CONTACT_OPAQUE
 rem Surface::FeatureDefines bit order: LLF, IBL, sky, VSM, screen shadows, terrain, cloud, EHF, ISL.
 rem Each native PS is compiled for ALL 2^9 runtime keys, not representative subsets.
 rem IBL may be undefined by native Lighting without DYNAMIC_CUBEMAPS; do not invent it.

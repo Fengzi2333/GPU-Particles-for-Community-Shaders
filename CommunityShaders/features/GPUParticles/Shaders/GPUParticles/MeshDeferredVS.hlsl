@@ -11,6 +11,7 @@
 #endif
 
 #include "GPUParticles/GPUParticles.hlsli"
+#include "GPUParticles/ParticleSceneLightContract.hlsli"
 #include "GPUParticles/MeshMotion.hlsli"
 #include "GPUParticles/MeshRender.hlsli" // VS b4 is the original 64B publication, not PS Permutation b4.
 #include "Common/FrameBuffer.hlsli"
@@ -21,8 +22,6 @@ cbuffer EmitterCB : register(b0) { EmitterData emitter; };
 // Identical to the PS source's 16B b9: simulation tick, raw CS frame, ready, term mask.
 cbuffer MeshSurfaceSourcePublicationCB : register(b9) { uint4 MeshSurfaceSourcePublication; };
 StructuredBuffer<ParticleData> MeshParticles : register(t0);
-// Original non-sorted global slot list; entry i MUST equal emitter.slotBase+i.
-StructuredBuffer<uint> MeshEntries : register(t1);
 StructuredBuffer<EmitterRenderData> MeshRenderData : register(t2);
 #ifndef GPUPARTICLES_MESH_SURFACE_DIRECT
 StructuredBuffer<uint2> MeshTriangleReferences : register(t10);
@@ -33,7 +32,6 @@ StructuredBuffer<MeshEmitterGpu> MeshEmitters : register(t13);
 StructuredBuffer<MeshState> MeshStates : register(t14);
 StructuredBuffer<uint4> MeshDrawEmitters : register(t15);
 StructuredBuffer<MeshMotionHistory> MeshPrevious : register(t16);
-StructuredBuffer<MeshMotionMapping> MeshHistoryMapping : register(t17);
 // Same surface buffer as PS t110. Needed only for an actual material range check, not shading.
 StructuredBuffer<MeshSurfaceGpu> MeshSurfaces : register(t110);
 
@@ -92,10 +90,8 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
     uint2 reference = MeshTriangleReferences[instanceID];
 #endif
     if (reference.x >= emitter.maxParticles || reference.x > 0xFFFFFFFFu - emitter.slotBase) return empty;
-    MeshEntries.GetDimensions(count, stride);
-    if (emitter.maxParticles == 0 || emitter.maxParticles > count) return empty;
+    if (emitter.maxParticles == 0) return empty;
     uint slot = emitter.slotBase + reference.x;
-    if (MeshEntries[reference.x] != slot) return empty;
     MeshParticles.GetDimensions(count, stride);
     if (emitter.slotBase > count || emitter.maxParticles > count - emitter.slotBase) return empty;
     ParticleData particle = MeshParticles[slot];
@@ -115,7 +111,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
     MeshStates.GetDimensions(count, stride); uint stateIndex;
     if (!MeshStateIndex(slot, count, config, stateIndex)) return empty;
     MeshState state = MeshStates[stateIndex]; float4 orientation;
-    if (state.valid != 1 || !MeshUnitQuaternion(MeshFinalOrientation(state, config), orientation)) return empty;
+    if ((state.valid & 1u) == 0u || !MeshUnitQuaternion(MeshFinalOrientation(state, config), orientation)) return empty;
     MeshTriangles.GetDimensions(count, stride);
     if (draw.x > count || draw.y > count - draw.x) return empty;
     uint4 face = MeshTriangles[draw.x + reference.y];
@@ -157,20 +153,15 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
     // On birth/slot reuse/missing history keep the CURRENT absolute pose, but use
     // the PREVIOUS camera origin. Camera-only motion must not become zero motion.
     precise float3 previousWorldPosition = (particle.position - FrameBuffer::CameraPreviousPosAdjust.xyz) + extent;
-    MeshHistoryMapping.GetDimensions(count, stride);
-    if (emitter.emitterIndex < count) {
-        MeshMotionMapping mapping = MeshHistoryMapping[emitter.emitterIndex];
-        MeshPrevious.GetDimensions(count, stride); uint historyIndex;
-        if (MeshMotionMappingValid(mapping, emitter.emitterIndex, config, MeshDrawPublication) &&
-            MeshMotionIndex(slot, emitter.emitterIndex, count, mapping, historyIndex)) {
-            MeshMotionHistory previous = MeshPrevious[historyIndex];
-            if (MeshMotionPreviousValid(previous, emitter.emitterIndex, MeshSurfaceSourcePublication.y, MeshSurfaceSourcePublication.x)) {
-                // Translate the stored CENTER before using the shared transform;
-                // adding a tiny extent to a huge absolute coordinate first loses it.
-                previous.positionAndSize.xyz -= FrameBuffer::CameraPreviousPosAdjust.xyz;
-                float3 historyPosition = MeshMotionTransformPrevious(previous, vertex.position);
-                if (all(isfinite(historyPosition))) previousWorldPosition = historyPosition;
-            }
+    MeshPrevious.GetDimensions(count, stride);
+    if (stateIndex < count) {
+        MeshMotionHistory previous = MeshPrevious[stateIndex];
+        if (MeshMotionPreviousValid(previous, emitter.emitterIndex, MeshSurfaceSourcePublication.y, MeshSurfaceSourcePublication.x, state.valid)) {
+            // Translate the stored CENTER before using the shared transform;
+            // adding a tiny extent to a huge absolute coordinate first loses it.
+            previous.positionAndSize.xyz -= FrameBuffer::CameraPreviousPosAdjust.xyz;
+            float3 historyPosition = MeshMotionTransformPrevious(previous, vertex.position);
+            if (all(isfinite(historyPosition))) previousWorldPosition = historyPosition;
         }
     }
     if (!all(isfinite(previousWorldPosition))) return empty;
@@ -188,6 +179,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
     result.Color = vertex.color; // native source selects linear vertex RGB separately, exactly once
     result.FogParam = 0; // deferred surface source; fog is consumed by the native depth/composite chain
     result.ModelPosition = vertex.position;
+    result.MeshParticleIdentity = uint3(slot, emitter.emitterIndex, GPUParticles_PackReceiverWord(render.lightParams.z));
     result.MeshMaterialIndex = materialIndex;
     result.MeshFlags = uint2(1, determinant < 0 ? 1 : 0);
     result.MeshLinearTint = linearTint; // particle RGB * lifecycle RGB, NOT vertex RGB or lifetime alpha

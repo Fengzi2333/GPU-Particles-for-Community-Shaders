@@ -34,9 +34,20 @@ struct GPUParticlesMeshMainRuntime
     std::unique_ptr<GPUParticlesMesh::StateRuntime> states;
     std::unique_ptr<GPUParticlesMesh::Motion::Runtime> motion;
     std::unique_ptr<GPUParticlesMesh::NativeSurface::State> surface;
+    struct WorldDepthCameraLatch
+    {
+        winrt::com_ptr<ID3D11Buffer> buffer;
+        ID3D11Buffer* source = nullptr;
+        uint32_t frame = UINT32_MAX;
+        bool windowOpen = false;
+        bool latched = false;
+        std::array<float, 180> receiverCamera{};
+        void EndFrame() noexcept { windowOpen = false; latched = false; frame = UINT32_MAX; }
+    } worldDepthCamera;
     GPUParticlesMesh::NativeSurface::DepthResources surfaceDepth;
     GPUParticlesMesh::Geometry::Runtime geometry;
     GPUParticlesMesh::Atlas::Prepared atlas;
+    std::shared_ptr<GPUParticlesMesh::Atlas::ColdCache> coldAtlasCache;
     std::vector<GPUParticlesMesh::Atlas::Prepared> constructionAtlases;
     winrt::com_ptr<ID3D11Query> constructionComplete;
     uint64_t constructionBytes = 0;
@@ -76,6 +87,7 @@ struct GPUParticlesMeshMainRuntime
         for(const auto& packet:sortPackets)for(const auto* cb:{packet.emitter.get(),packet.output.get()})if(cb){D3D11_BUFFER_DESC desc{};cb->CB()->GetDesc(&desc);bytes+=desc.ByteWidth;}
         for (const auto* cb : {publication.get(),lighting.get(),legacyCross.get(),legacyRibbon.get()}) if(cb){D3D11_BUFFER_DESC d{};cb->CB()->GetDesc(&d);bytes+=d.ByteWidth;}
         bytes += surfaceDepth.OwnedBytes();
+        if (worldDepthCamera.buffer) { D3D11_BUFFER_DESC d{}; worldDepthCamera.buffer->GetDesc(&d); bytes += d.ByteWidth; }
         if (surface) bytes += surface->AllocatedBytes();
         return bytes;
     }
@@ -92,20 +104,25 @@ struct GPUParticlesMeshMainRuntime
         std::set<const GPUParticlesMesh::Integration::PointLedger*> seen;if(pointLedger)seen.insert(pointLedger.get());
         return RetainedCPUBytes(seen);
     }
-    uint64_t RetainedBytes(std::set<const GPUParticlesMesh::Integration::PointLedger*>& seen) const {
+    uint64_t RetainedBytes(std::set<const GPUParticlesMesh::Integration::PointLedger*>& seen,
+        std::set<const GPUParticlesMesh::Atlas::ColdCache*>& seenAtlases) const {
         uint64_t bytes = 0;
         for (const auto& old : retired) {
             auto* ledger=old.runtime->pointLedger.get();
             bytes+=old.runtime->ActualGpuBytes();
             if(ledger && !seen.insert(ledger).second)bytes-=ledger->Bytes();
-            bytes+=old.runtime->RetainedBytes(seen);
+            auto* cache=old.runtime->coldAtlasCache.get();
+            if(cache && old.runtime->atlas.gpuBytes>=cache->textureBytes && !seenAtlases.insert(cache).second)bytes-=std::min(bytes,cache->textureBytes);
+            bytes+=old.runtime->RetainedBytes(seen,seenAtlases);
         }
         return bytes;
     }
     uint64_t RetainedBytes() const {
         std::set<const GPUParticlesMesh::Integration::PointLedger*> seen;
+        std::set<const GPUParticlesMesh::Atlas::ColdCache*> seenAtlases;
         if(pointLedger)seen.insert(pointLedger.get());
-        return RetainedBytes(seen);
+        if(coldAtlasCache)seenAtlases.insert(coldAtlasCache.get());
+        return RetainedBytes(seen,seenAtlases);
     }
     void PollRetired() {
         surfaceDepth.Poll();
@@ -151,6 +168,26 @@ struct GPUParticlesMeshMainRuntime
         description.ByteWidth = static_cast<UINT>(input.size_bytes());
         description.StructureByteStride = sizeof(T);
         description.Usage = D3D11_USAGE_IMMUTABLE;
+        description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        description.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        D3D11_SUBRESOURCE_DATA initial{}; initial.pSysMem = input.data();
+        auto buffer = std::make_unique<Buffer>(description, &initial, name);
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+        view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        view.Buffer.NumElements = static_cast<UINT>(input.size());
+        buffer->CreateSRV(view);
+        return buffer;
+    }
+    /** @brief Dynamic structured input for unified static+dynamic per-instance descriptors. */
+    template<class T> static std::unique_ptr<Buffer> DynamicInput(std::span<const T> input, const char* name)
+    {
+        if (input.empty() || input.size() > (1u << 27) || input.size_bytes() > UINT32_MAX)
+            throw std::overflow_error("Mesh dynamic input buffer representation");
+        D3D11_BUFFER_DESC description{};
+        description.ByteWidth = static_cast<UINT>(input.size_bytes());
+        description.StructureByteStride = sizeof(T);
+        description.Usage = D3D11_USAGE_DYNAMIC;
+        description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         description.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
         D3D11_SUBRESOURCE_DATA initial{}; initial.pSysMem = input.data();

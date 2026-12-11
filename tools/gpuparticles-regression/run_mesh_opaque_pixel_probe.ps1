@@ -108,7 +108,7 @@ MeshRenderOutput main(uint id : SV_VertexID)
     result.positionCS=float4(points[id],view.w,1); result.uv=.5; result.screenUV=.5;
     result.positionWS=world.xyz; result.cameraWS=camera.xyz; result.viewPos=view.xyz;
     result.normalWS=float3(0,0,1); result.tangentWS=float4(1,0,0,1);
-    result.color=tint; result.vertexColor=vertexColor; result.materialIndex=flags.z; result.meshFlags=flags.xy;
+    result.color=tint; result.vertexColor=vertexColor; result.materialIndex=flags.z; result.meshFlags=uint3(flags.xy,0u);
     return result;
 }
 '@

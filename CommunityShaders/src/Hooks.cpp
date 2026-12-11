@@ -810,6 +810,8 @@ struct SurfaceReceiverUnmap
 			// Globals' existing Map/Unmap chain has copied the upload before its Unmap returns.
 			globals::deferred->GetSurfaceShadowReceiver().PublishCameraUpload(context, surfaceReceiverMapFrame,
 				surfaceReceiverMappedCamera.Get(), &globals::game::frameBufferCached.data, sizeof(globals::FrameBuffer));
+			globals::features::gpuParticles.OnPerFrameUnmapped(context, surfaceReceiverMapFrame,
+				surfaceReceiverMappedCamera.Get(), &globals::game::frameBufferCached.data, sizeof(globals::FrameBuffer));
 			surfaceReceiverMappedCamera.Reset(); surfaceReceiverMapContext = nullptr;
 		}
 	}

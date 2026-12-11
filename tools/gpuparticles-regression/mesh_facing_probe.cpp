@@ -42,7 +42,7 @@ struct Render {
 struct MeshEmitter {
     UInt4 mode, states;
     Float4 scale, offset, orientation, initial, randomMin, randomMax, angularMin, angularMax, velocity;
-    UInt4 publication;
+    UInt4 publication, instanceIdentity;
 };
 struct MeshState { Float4 base, rotation; Vector angular; unsigned valid; };
 struct Surface {
@@ -52,7 +52,7 @@ struct Surface {
 struct Reference { unsigned entry, triangle; };
 struct StreamVertex { float clip[4]; Vector normal; unsigned flags[2]; };
 static_assert(sizeof(Particle) == 64 && sizeof(Vertex) == 64 && sizeof(Frame) == 304);
-static_assert(sizeof(Render) == 272 && sizeof(MeshEmitter) == 192 && sizeof(MeshState) == 48);
+static_assert(sizeof(Render) == 272 && sizeof(MeshEmitter) == 208 && sizeof(MeshState) == 48);
 static_assert(sizeof(Surface) == 112 && sizeof(StreamVertex) == 36);
 static_assert(offsetof(Frame, view) == 48 && offsetof(MeshEmitter, publication) == 176);
 static_assert(offsetof(Render, base) == 208 && offsetof(Surface, channels) == 96);

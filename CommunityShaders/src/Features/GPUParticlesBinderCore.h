@@ -46,6 +46,11 @@ namespace GPUParticlesBinder
 		uint32_t burstCount = 0u;
 		bool playerOnly = false;
 		bool allowLargeQuota = false;
+		uint32_t maxQuota = 0u;
+		bool drainOnDeactivate = false;
+		bool hasCollisionOverflowOverride = false;
+		GPUParticlesKernel::CollisionOverflowPolicy collisionOverflowOverride =
+			GPUParticlesKernel::CollisionOverflowPolicy::PreemptThenReject;
 
 		std::vector<std::string> modelPathSubstrings;
 		std::vector<uint32_t> formIds;
@@ -137,7 +142,7 @@ namespace GPUParticlesBinder
 		std::vector<BindingRule>& a_outRules,
 		std::vector<std::string>& a_outWarnings)
 	{
-		const nlohmann::json root = nlohmann::json::parse(a_jsonText.begin(), a_jsonText.end(), nullptr, false);
+		const nlohmann::json root = nlohmann::json::parse(a_jsonText.begin(), a_jsonText.end(), nullptr, false, true);
 		if (root.is_discarded() || !root.is_object()) {
 			a_outWarnings.push_back(std::string(a_sourceLabel) + ": invalid JSON root");
 			return;
@@ -179,6 +184,24 @@ namespace GPUParticlesBinder
 			rule.burstCount = item.value("burstCount", 0u);
 			rule.playerOnly = item.value("playerOnly", false);
 			rule.allowLargeQuota = item.value("allowLargeQuota", false);
+			rule.maxQuota = item.value("maxQuota", 0u);
+			rule.drainOnDeactivate = item.value("drainOnDeactivate", false);
+			if (item.contains("collisionOverflow") && item["collisionOverflow"].is_string()) {
+				const std::string ov = ToLowerAscii(item["collisionOverflow"].get<std::string>());
+				if (ov == "reject" || ov == "rejectspawn") {
+					rule.hasCollisionOverflowOverride = true;
+					rule.collisionOverflowOverride = GPUParticlesKernel::CollisionOverflowPolicy::RejectSpawn;
+				} else if (ov == "downgrade" || ov == "downgradetogpu" || ov == "downgradetogpunobounce" || ov == "gpu") {
+					rule.hasCollisionOverflowOverride = true;
+					rule.collisionOverflowOverride = GPUParticlesKernel::CollisionOverflowPolicy::DowngradeToGpu;
+				} else if (ov == "preempt" || ov == "preemptthenreject" || ov == "preemptlowestpriority") {
+					rule.hasCollisionOverflowOverride = true;
+					rule.collisionOverflowOverride = GPUParticlesKernel::CollisionOverflowPolicy::PreemptThenReject;
+				} else if (ov == "preemptthendowngrade") {
+					rule.hasCollisionOverflowOverride = true;
+					rule.collisionOverflowOverride = GPUParticlesKernel::CollisionOverflowPolicy::PreemptThenDowngrade;
+				}
+			}
 			rule.interiorOnly = item.value("interiorOnly", false);
 			rule.exteriorOnly = item.value("exteriorOnly", false);
 			rule.timeOfDayMin = item.value("timeOfDayMin", 0.0f);
@@ -393,13 +416,22 @@ namespace GPUParticlesBinder
 		std::string nodeName;
 		GPUParticlesKernel::HostKind hostKind = GPUParticlesKernel::HostKind::ObjectRefHandle;
 		uint32_t targetHandle = 0;
+		uint32_t targetFormId = 0;
 		GPUParticlesKernel::ActiveEffectKey effectKey{};
 		float worldPos[3] = { 0.0f, 0.0f, 0.0f };
 		float activateDistance = 2400.0f;
 		float deactivateDistance = 3000.0f;
 		bool allowLargeQuota = false;
+		uint32_t maxQuota = 0u;
+		bool drainOnDeactivate = false;
+		bool hasCollisionOverflowOverride = false;
+		GPUParticlesKernel::CollisionOverflowPolicy collisionOverflowOverride =
+			GPUParticlesKernel::CollisionOverflowPolicy::PreemptThenReject;
 		GPUParticlesKernel::InstanceToken activeToken = GPUParticlesKernel::kInvalidToken;
 		float lastDistSq = 0.0f;
+		uint64_t lastRejectedContactEpoch = 0ull;
+		float lastRejectedDistSq = -1.0f;
+		bool lastAttemptRejected = false;
 	};
 
 	class BindingScheduler
@@ -410,6 +442,9 @@ namespace GPUParticlesBinder
 			if (const auto it = keyToIndex_.find(a_binding.bindingKey); it != keyToIndex_.end()) {
 				auto& existing = bindings_[it->second];
 				a_binding.activeToken = existing.activeToken;
+				a_binding.lastRejectedContactEpoch = existing.lastRejectedContactEpoch;
+				a_binding.lastRejectedDistSq = existing.lastRejectedDistSq;
+				a_binding.lastAttemptRejected = existing.lastAttemptRejected;
 				existing = std::move(a_binding);
 				return;
 			}
@@ -422,7 +457,23 @@ namespace GPUParticlesBinder
 			for (size_t i = 0; i < bindings_.size();) {
 				if (bindings_[i].targetHandle == a_targetHandle) {
 					if (bindings_[i].activeToken != GPUParticlesKernel::kInvalidToken) {
-						a_kernel.EnqueueStop(bindings_[i].activeToken, true);
+						a_kernel.EnqueueEvict(bindings_[i].activeToken);
+					}
+					EraseAt(i);
+				} else {
+					++i;
+				}
+			}
+		}
+
+		void RemoveByTargetFormId(uint32_t a_formId, GPUParticlesKernel::RuntimeKernel& a_kernel)
+		{
+			if (a_formId == 0u)
+				return;
+			for (size_t i = 0; i < bindings_.size();) {
+				if (bindings_[i].targetFormId == a_formId) {
+					if (bindings_[i].activeToken != GPUParticlesKernel::kInvalidToken) {
+						a_kernel.EnqueueEvict(bindings_[i].activeToken);
 					}
 					EraseAt(i);
 				} else {
@@ -436,7 +487,7 @@ namespace GPUParticlesBinder
 			if (const auto it = keyToIndex_.find(a_bindingKey); it != keyToIndex_.end()) {
 				const size_t idx = it->second;
 				if (bindings_[idx].activeToken != GPUParticlesKernel::kInvalidToken) {
-					a_kernel.EnqueueStop(bindings_[idx].activeToken, true);
+					a_kernel.EnqueueEvict(bindings_[idx].activeToken);
 				}
 				EraseAt(idx);
 			}
@@ -448,11 +499,14 @@ namespace GPUParticlesBinder
 			keyToIndex_.clear();
 		}
 
-		void StopAllAndClear(GPUParticlesKernel::RuntimeKernel& a_kernel, bool a_drain = true)
+		void StopAllAndClear(GPUParticlesKernel::RuntimeKernel& a_kernel, bool a_drain = false)
 		{
 			for (auto& b : bindings_) {
 				if (b.activeToken != GPUParticlesKernel::kInvalidToken) {
-					a_kernel.EnqueueStop(b.activeToken, a_drain);
+					if (a_drain)
+						a_kernel.EnqueueStop(b.activeToken, true);
+					else
+						a_kernel.EnqueueEvict(b.activeToken);
 					b.activeToken = GPUParticlesKernel::kInvalidToken;
 				}
 			}
@@ -464,6 +518,10 @@ namespace GPUParticlesBinder
 		{
 			uint32_t activeCount = 0;
 			std::vector<size_t> dormantCandidates;
+			const auto registry = a_kernel.Archetypes().Snapshot();
+			const uint64_t contactEpoch = a_kernel.ContactStateEpoch();
+			const uint32_t contactCapacity = a_kernel.ContactCapacity();
+			const auto defaultPolicy = a_kernel.DefaultCollisionOverflowPolicy();
 
 			for (size_t i = 0; i < bindings_.size(); ++i) {
 				auto& b = bindings_[i];
@@ -474,9 +532,17 @@ namespace GPUParticlesBinder
 
 				if (b.activeToken != GPUParticlesKernel::kInvalidToken) {
 					if (a_kernel.GetRecord(b.activeToken) == nullptr) {
+						if (a_kernel.ConsumeContactRejection(b.activeToken)) {
+							b.lastAttemptRejected = true;
+							b.lastRejectedContactEpoch = contactEpoch;
+							b.lastRejectedDistSq = b.lastDistSq;
+						}
 						b.activeToken = GPUParticlesKernel::kInvalidToken;
 					} else if (b.activateDistance > 0.0f && b.lastDistSq > b.deactivateDistance * b.deactivateDistance) {
-						a_kernel.EnqueueStop(b.activeToken, true);
+						if (b.drainOnDeactivate)
+							a_kernel.EnqueueStop(b.activeToken, true);
+						else
+							a_kernel.EnqueueEvict(b.activeToken);
 						b.activeToken = GPUParticlesKernel::kInvalidToken;
 					} else {
 						++activeCount;
@@ -485,7 +551,37 @@ namespace GPUParticlesBinder
 
 				if (b.activeToken == GPUParticlesKernel::kInvalidToken) {
 					if (b.activateDistance <= 0.0f || b.lastDistSq < b.activateDistance * b.activateDistance) {
-						dormantCandidates.push_back(i);
+						bool skipCandidate = false;
+						if (registry) {
+							if (const auto* arch = registry->Find(b.preset); arch && arch->desc.defaultSimBackend == GPUParticlesKernel::SimBackend::CpuNativePick) {
+								const auto policy = b.hasCollisionOverflowOverride ? b.collisionOverflowOverride : defaultPolicy;
+								const bool allowDowngrade =
+									(policy == GPUParticlesKernel::CollisionOverflowPolicy::DowngradeToGpu ||
+									 policy == GPUParticlesKernel::CollisionOverflowPolicy::PreemptThenDowngrade);
+								const uint32_t effReq = (b.maxQuota > 0u) ? std::min(arch->requestedQuota, b.maxQuota) : arch->requestedQuota;
+								const uint32_t quant = GPUParticlesKernel::TwoLevelSlabAllocator::QuantizeQuota(effReq, b.allowLargeQuota);
+								const uint32_t logicalNeed = std::min(std::max(1u, effReq), quant);
+								if (!allowDowngrade && (logicalNeed == 0u || logicalNeed > contactCapacity)) {
+									skipCandidate = true;
+								}
+							}
+						}
+						if (!skipCandidate && b.lastAttemptRejected) {
+							const bool epochChanged = (contactEpoch != b.lastRejectedContactEpoch);
+							bool closerEnough = false;
+							if (b.lastRejectedDistSq >= 0.0f) {
+								const float curDist = std::sqrt(std::max(0.0f, b.lastDistSq));
+								const float prevDist = std::sqrt(b.lastRejectedDistSq);
+								closerEnough = (curDist + 150.0f < prevDist);
+							}
+							if (!epochChanged && !closerEnough)
+								skipCandidate = true;
+							else
+								b.lastAttemptRejected = false;
+						}
+						if (!skipCandidate) {
+							dormantCandidates.push_back(i);
+						}
 					}
 				}
 			}
@@ -527,7 +623,10 @@ namespace GPUParticlesBinder
 					if (victimIdx == SIZE_MAX)
 						break;
 
-					a_kernel.EnqueueStop(bindings_[victimIdx].activeToken, true);
+					if (bindings_[victimIdx].drainOnDeactivate)
+						a_kernel.EnqueueStop(bindings_[victimIdx].activeToken, true);
+					else
+						a_kernel.EnqueueEvict(bindings_[victimIdx].activeToken);
 					bindings_[victimIdx].activeToken = GPUParticlesKernel::kInvalidToken;
 					--activeCount;
 				}
@@ -544,7 +643,12 @@ namespace GPUParticlesBinder
 				req.worldPos[0] = cand.worldPos[0];
 				req.worldPos[1] = cand.worldPos[1];
 				req.worldPos[2] = cand.worldPos[2];
+				req.hasInitialWorldPos = true;
 				req.allowLargeQuota = cand.allowLargeQuota;
+				req.maxQuotaOverride = cand.maxQuota;
+				req.priority = static_cast<uint8_t>(cand.priority);
+				req.hasCollisionOverflowOverride = cand.hasCollisionOverflowOverride;
+				req.collisionOverflowOverride = cand.collisionOverflowOverride;
 
 				const auto tok = a_kernel.SpawnInstanceSync(req);
 				if (tok != GPUParticlesKernel::kInvalidToken) {

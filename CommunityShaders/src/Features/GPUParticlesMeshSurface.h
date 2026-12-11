@@ -111,15 +111,16 @@ namespace GPUParticlesMesh::NativeSurface
     /** @brief Frozen, original-emitter submission. All uploads precede the first main-depth write. */
     struct Packet
     {
-        uint32_t emitterIndex = 0, instances = 0;
+        uint32_t emitterIndex = 0, instances = 0, slotBase = 0, quota = 0;
         bool sceneDepth = true;
         std::unique_ptr<ConstantBuffer> emitter, geometryPublication;
-        winrt::com_ptr<ID3D11ShaderResourceView> entries;
     };
     /** @brief Native input snapshots and immutable draw packets, owned by one matched Mesh generation. */
     struct State
     {
         std::vector<Packet> packets;
+        std::vector<Packet> dynamicPackets;
+        uint32_t activeDynamicPackets = 0;
         std::unique_ptr<ConstantBuffer> technique, material, geometry, permutation, emission;
         std::unique_ptr<ConstantBuffer> source, neutralSource, offSource, strictLights;
         winrt::com_ptr<ID3D11Buffer> camera, shared, features, nativeTechniqueSnapshot;
@@ -158,6 +159,7 @@ namespace GPUParticlesMesh::NativeSurface
         {
             ReleaseBorrowedInputs(); prepared = false; pointCached = false; centerPointResult = nullptr;
             nativeShadowAuthorized = offDepthPrepared = earlyDepthPublished = false;
+            activeDynamicPackets = 0;
         }
         /** @brief Complete new CB ByteWidths and nominal stage objects; external shared targets are charged once by the parent. */
         uint64_t AllocatedBytes() const noexcept
@@ -169,6 +171,10 @@ namespace GPUParticlesMesh::NativeSurface
                 D3D11_BUFFER_DESC desc{}; constants->CB()->GetDesc(&desc); bytes += desc.ByteWidth;
             }
             for (const auto& packet : packets) for (const auto* constants : {packet.emitter.get(), packet.geometryPublication.get()}) {
+                if (!constants) continue;
+                D3D11_BUFFER_DESC desc{}; constants->CB()->GetDesc(&desc); bytes += desc.ByteWidth;
+            }
+            for (const auto& packet : dynamicPackets) for (const auto* constants : {packet.emitter.get(), packet.geometryPublication.get()}) {
                 if (!constants) continue;
                 D3D11_BUFFER_DESC desc{}; constants->CB()->GetDesc(&desc); bytes += desc.ByteWidth;
             }

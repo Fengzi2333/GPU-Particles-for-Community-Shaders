@@ -21,12 +21,14 @@ namespace GPUParticlesSunShadow { struct Runtime; }
 #include "GPUParticlesBinderCore.h"
 #include "GPUParticlesDynamicAtlas.h"
 #include "GPUParticlesBatching.h"
+#include "GPUParticlesBufferHelpers.h"
 #include "GPUParticlesMaterial.h"
 #include "GPUParticlesVolumeRenderer.h"
 #include "GPUParticlesTransmittance.h"
 #include "GPUParticlesTransmittanceDiagnostic.h"
 #include "GPUParticlesTransmittanceConsumer.h"
 #include "ParticleLightingFrame.h"
+#include "GPUParticlesLightProxy.h"
 #include "OverlayFeature.h"
 
 #include <algorithm>
@@ -95,6 +97,12 @@ public:
 	 * resolve the distance to one part in 128, which is finer than a sprite is thick.
 	 */
 	static constexpr uint32_t kSortBinCount = 32768;
+	/**
+	 * @brief Hard ceiling on sorted VisiblePrimitive entries per render group.
+	 * @details Matches GPUPARTICLES_MAX_SORT_PRIMITIVES in SortCommon.hlsli and keeps
+	 * multi-primitive emitters (e.g. CrossBillboard per-plane expansion) bounded.
+	 */
+	static constexpr uint32_t kMaxSortPrimitives = 16777216u;
 	/** @brief EmitterData::textureIndex value that means "draw the procedural sprite". */
 	static constexpr uint32_t kNoTexture = 0xFFFFFFFFu;
 	/**
@@ -170,8 +178,9 @@ public:
 		float softness;      // depth fade distance in world units, 0 = hard edge
 		float softenNearFade; // fade out anything nearer than this, 0 = disabled
 		// Four point size curve, in world units, sampled at t = 0, 1/3, 2/3 and 1.
-		// Only .x is read: the float4 keeps every key on its own 16 byte constant
-		// buffer row, which is what lets the shader index into the array.
+		// .x is the size curve stop; sizeKeys[0].y is the effective birth size jitter
+		// range in [0.0, 0.99] (0.0 = disabled / fixed 1.0, 0.25 = default 0.75..1.25).
+		// The float4 keeps every key on its own 16 byte constant buffer row.
 		float4 sizeKeys[4];
 		// Four point RGBA tint curve, sampled at the same four stops.
 		float4 colorKeys[4];
@@ -263,7 +272,7 @@ public:
 		float4 lightParams;
 		float4 materialBaseOpacity;      // offset 208: linear RGB, opacity constant
 		float4 materialEmission;         // offset 224: linear RGB, emission strength
-		float4 materialParams;           // offset 240: reference tau, numeric source flags (bits 0..5), reserved
+		float4 materialParams;           // offset 240: reference tau, numeric source flags (bits 0..5), additivity [0..1], reserved
 		uint4 materialTextureIndices;    // offset 256: base, opacity, optical depth, emission
 	};
 	STATIC_ASSERT_ALIGNAS_16(EmitterRenderData);
@@ -299,6 +308,8 @@ public:
 	STATIC_ASSERT_ALIGNAS_16(ParticleData);
 
 	static constexpr uint32_t kDefaultDynamicSuperblocks = 256u;
+	static constexpr uint32_t kDefaultDynamicCrossSuperblocks = 16u;
+	static constexpr uint32_t kDefaultDynamicMeshSuperblocks = 4u;
 	static constexpr uint32_t kMaxDynamicInstances = 256u;
 
 	struct alignas(16) ClearSlabData
@@ -315,7 +326,7 @@ public:
 		uint32_t totalSpawns = 0;
 		uint32_t prefixCount = 0;
 		uint32_t frameIndex = 0;
-		uint32_t padding = 0;
+		float deltaTime = 0.0f;
 	};
 	static_assert(sizeof(EmitBatchedCBData) == 16);
 
@@ -476,6 +487,10 @@ public:
 		bool occlude = false;
 		/** The emitters of the group, by index into the emitters vector. */
 		std::vector<uint32_t> emitters;
+		/** Unified batched sort spans (static non-Ribbon + dynamic instances). */
+		std::vector<GPUParticlesBatch::SortWorkSpan> batchedSpans;
+		struct DynamicRibbonSpan { uint32_t dense = 0, entryStart = 0, entries = 0, globalInstanceId = 0; };
+		std::vector<DynamicRibbonSpan> dynamicRibbonSpans;
 		/** Total number of entries the group's sort has to cover. */
 		uint32_t totalEntries = 0;
 		uint32_t planeBudget = 1;
@@ -483,6 +498,7 @@ public:
 		bool hasCross = false;
 		bool hasRibbon = false;
 		bool hasMesh = false;
+		bool hasDynamic = false;
 		uint64_t meshTriangles = 0;
 	};
 
@@ -877,7 +893,32 @@ public:
 			float lightSize = 0.35f;
 			float fadeZoneOverride = 0.0f;
 			float sizeBiasOverride = 0.0f;
+			uint32_t receiveParticleLights = 0u; // 0 = OtherEmitters, 1 = All, 2 = Off
+			uint32_t emitLightChannel = 0x02u;   // 8-bit light channel bitmask (bit 1 default particle channel)
+			uint32_t receiveLightMask = 0x03u;   // 8-bit accepted channel mask (0x01 = engine, 0x02 = default particle, 0x04..0x80 = custom)
+			uint32_t lightCacheMode = 0u;        // 0 = Auto, 1 = FrustumProxy, 2 = VertexDirect, 3 = LocalAtlas
+			float dirWrap = 0.0f;                // 0 = isotropic, >0..1 = directional wrap for camera-facing sprites
 		} sceneLight;
+
+		static float PackLightControlPayload(
+			uint32_t policy, uint32_t cacheMode, bool emitsLight, bool isMesh, bool authoredLit,
+			uint32_t receiveChannelMask, uint32_t localAtlasSlotPlusOne = 0u) noexcept
+		{
+			const uint32_t payload =
+				(policy & 3u) |
+				((cacheMode & 3u) << 2u) |
+				(emitsLight ? (1u << 4u) : 0u) |
+				(isMesh ? (1u << 5u) : 0u) |
+				(authoredLit ? (1u << 6u) : 0u) |
+				((receiveChannelMask & 0xFFu) << 8u) |
+				((localAtlasSlotPlusOne & 0x7Fu) << 16u);
+			return std::bit_cast<float>(0x3F800000u | (payload & 0x007FFFFFu));
+		}
+
+		static uint32_t PackReceiverPolicyAndMask(uint32_t policy, uint32_t receiveChannelMask) noexcept
+		{
+			return (policy & 3u) | ((receiveChannelMask & 0xFFu) << 8u) | (1u << 16u);
+		}
 		std::string volumeAsset;
 		std::string name;
 		/**
@@ -897,6 +938,8 @@ public:
 		std::filesystem::path iniFolder;
 		/** @brief How the sprites composite; see BlendMode. */
 		BlendMode blendMode = BlendMode::Additive;
+		/** @brief Continuous additivity in [0, 1] (1 = pure additive, 0 = premultiplied alpha). */
+		float additivity = 1.0f;
 		/** @brief Whether scene geometry hides this emitter's particles; see DepthTest. */
 		DepthTest depthTest = DepthTest::Inherit;
 		/** DDS path relative to the game Data folder, empty when the emitter has none. */
@@ -967,6 +1010,10 @@ public:
 		 * old two stop blend exactly.
 		 */
 		float sizeKeys[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		/** @brief Per-particle birth size randomisation (1.0 +/- sizeJitterRange). Controlled by [Appearance] SizeJitter, default true. */
+		bool sizeJitter = true;
+		/** @brief Half-width of per-particle birth size jitter around 1.0 (0.25 -> 0.75..1.25). Controlled by [Appearance] SizeJitterRange. */
+		float sizeJitterRange = 0.25f;
 		/** @brief RGBA tint at t = 0, 1/3, 2/3 and 1. */
 		float4 colorKeys[4] = {
 			float4(1.0f, 1.0f, 1.0f, 1.0f),
@@ -1094,7 +1141,7 @@ public:
 	struct Settings
 	{
 		bool Enabled = true;
-		uint64_t MeshGpuPeakBytes = 256ull * 1024 * 1024;
+		uint64_t MeshGpuPeakBytes = 512ull * 1024 * 1024;
 		uint64_t MeshTrianglesPerGroup = 1048576;
 		uint64_t MeshCpuPeakBytes = 512ull * 1024 * 1024;
 		uint64_t MeshFileBytes = 128ull * 1024 * 1024;
@@ -1108,6 +1155,8 @@ public:
 		bool EnableParticleSceneLighting = true;
 		/** @brief Global cap on GPU particle lights injected per frame into LightLimitFix. */
 		uint32_t MaxParticleSceneLights = 64;
+		/** @brief Temporal reprojection smoothing weight for SceneProxy3D (0 = off, up to 0.90). */
+		float SceneProxyTemporalWeight = 0.75f;
 		/** @brief Opt-in particle-center diffuse gather from the main view's SSGI inputs. */
 		bool EnableScreenSpaceBounce = false;
 		/** @brief Session-only debug view isolating pure T5 screen-space bounce light. */
@@ -1264,6 +1313,10 @@ public:
 		 * label - never the node pointer, so an attachment whose source reference is gone
 		 * resolves to nothing and the panel says "unresolved" instead of attaching elsewhere.
 		 */
+		/** @brief Bounded Tier-1 dynamic SurfaceContact (CPU TES::Pick) particle slot budget (0..1024). */
+		uint32_t DynamicSurfaceBounceSlots = 256u;
+		/** @brief Overflow policy when Tier-1 dynamic contact slots saturate (0=Reject, 1=DowngradeToGpu, 2=PreemptLowestPriority). */
+		int DynamicCollisionOverflowPolicy = 2;
 		std::vector<NodeAttachmentSpec> Attachments;
 	};
 
@@ -1876,6 +1929,8 @@ public:
 		uint32_t& a_outMaxClusteredLights) noexcept;
 
 	/** @brief Freezes Opaque native geometry and receiver depth before existing shadow/fog production. */
+	void OnSceneDepthPrepassBegin();
+	void OnPerFrameUnmapped(ID3D11DeviceContext* context, uint32_t frame, ID3D11Buffer* buffer, const void* frameBufferData, size_t frameBufferSize) noexcept;
 	void OnSceneDepthPrepassEnded();
 	/** @brief Starts a current-frame native shadow receipt only from already published Mesh receiver depths. */
 	void PrepareMeshSceneShadowReceiver();
@@ -2083,7 +2138,7 @@ public:
 	void LoadBindings();
 	void UpdateBinderForFrame(float a_simDt, bool a_paused);
 	void OnBinderClear();
-	void OnBinderObjectLoaded(RE::TESObjectREFR* a_ref, bool a_loaded);
+	void EnqueueBinderObjectLoaded(RE::FormID a_formID, bool a_loaded);
 	void OnBinderAnimEvent(uint32_t a_rawHandle, std::string_view a_eventTag, bool a_isPlayer);
 	bool IsControlPlaneReady() const noexcept;
 	uint64_t ApiSpawnInstance(const GPUParticlesSpawnDesc* a_desc) noexcept;
@@ -2154,12 +2209,30 @@ private:
 	 * panel's master toggle, Inherit follows it. The answer decides which depth
 	 * state the draw binds, and therefore which render group the emitter belongs to.
 	 */
+	static constexpr bool IsUnifiedSortedEmitter(const EmitterDefinition& a_definition) noexcept
+	{
+		return !a_definition.volume && (a_definition.blendMode == BlendMode::Alpha || a_definition.blendMode == BlendMode::Additive);
+	}
+	uint32_t DynamicInstanceBase() const noexcept
+	{
+		return static_cast<uint32_t>(emitters.size());
+	}
+	uint32_t DynamicInstanceCapacity() const noexcept
+	{
+		return dynamicSuperblocks > 0 ? kMaxDynamicInstances : 0u;
+	}
+	uint32_t TotalInstanceTableRows() const noexcept
+	{
+		return DynamicInstanceBase() + DynamicInstanceCapacity();
+	}
 	bool EmitterOccluded(const EmitterDefinition& a_definition) const;
 	/**
 	 * @brief Rebuilds the render groups from the current emitters.
 	 * @details Alpha emitters group by effective depth state, not by the INI spelling.
 	 * Additive is order independent and keeps its per-emitter draw.
 	 */
+	/** @brief Returns the number of VisiblePrimitive sort entries this emitter consumes. */
+	uint32_t EmitterSortEntryCount(const EmitterDefinition& a_definition) const;
 	void BuildRenderGroups();
 	/**
 	 * @brief Fills the per emitter render data and uploads it.
@@ -2250,6 +2323,22 @@ private:
 	 * absolute world space; the consumers (RenderVS.hlsl, CullCS.hlsl) subtract
 	 * PerFrameData::cameraPosAdjust, see docs/particle-emission-pool.md section 4.2.
 	 */
+	struct EmissionScheduleResult
+	{
+		uint32_t rateCount = 0;
+		uint32_t autoBurst = 0;
+		uint64_t manualBurst = 0;
+		uint32_t totalSpawnCount = 0;
+	};
+	static EmissionScheduleResult AdvanceEmissionSchedule(
+		const EmitterDefinition& a_definition,
+		GPUParticlesKernel::EmissionClockState& a_clock,
+		float a_deltaTime,
+		float a_travelDistance,
+		float a_surfaceArea,
+		float a_rateScale,
+		uint32_t a_logicalQuota,
+		uint64_t a_manualBurstParticles) noexcept;
 	EmitterData BuildEmitterData(const EmitterDefinition& a_definition, const float3& a_worldOrigin, uint32_t a_emitterIndex, uint32_t a_slotBase, uint32_t a_spawnCount) const;
 	/**
 	 * @brief Fills a_frame's matrices and camera position, i.e. everything the draw projects with.
@@ -2450,10 +2539,18 @@ private:
 		winrt::com_ptr<ID3D11Device> device;
 		std::unique_ptr<Buffer> rows;
 		std::unique_ptr<ConstantBuffer> constants;
+		eastl::unique_ptr<Buffer> spansBuffer;
+		uint32_t spansCapacity = 0;
+		eastl::unique_ptr<Buffer> chunksBuffer;
+		uint32_t chunksCapacity = 0;
+		std::array<std::vector<GPUParticlesContact::ContactPublishSpan>, 3> pendingPublishSpans;
+		std::vector<uint64_t> dynamicContactInitializedTokens;
+		float accumulatedDt = 0.0f;
 		std::array<winrt::com_ptr<ID3D11ComputeShader>, 4> publishShaders;
 	};
 	std::unique_ptr<NativeContactRuntime> nativeContact;
-	uint32_t nativeContactSlots = 0, nativeContactEmitters = 0;
+	uint32_t nativeContactSlots = 0, nativeContactEmitters = 0, tier1ContactSlots = 0;
+	uint32_t TotalContactSlots() const noexcept { return nativeContactSlots + tier1ContactSlots; }
 	bool nativeContactSuspended = false;
 	void ObserveNativeContactPause(bool paused) noexcept;
 	void InvalidateNativeContact(bool clearRanges) noexcept;
@@ -2462,8 +2559,8 @@ private:
 	void ApplyShaderCacheClear();
 	bool PrepareNativeContactFrame(float dt, bool paused);
 	void FinishNativeContactFrame();
-	bool PublishNativeContact(const EmitterData&, uint32_t contactBase, uint32_t variant, float dt, uint32_t freeCount, bool clear,
-		const std::array<float, 4>& birthOrientation = { 0, 0, 0, 1 });
+	bool DispatchNativeContactBatch(uint32_t variant, std::span<const GPUParticlesContact::ContactPublishSpan> spans, bool anyData);
+	void AdvanceDynamicContactInstances(float dt);
 	void AdvanceNativeContactEmitter(EmitterDefinition&, uint32_t emitterIndex, uint32_t variant, float dt,
 		GPUParticlesNativeInputs::Velocity inheritedVelocity, GPUParticlesNativeInputs::SourceTicket nativeSource);
 	/** @brief Uses the same resolved emitter owner as the live source, never a new target selection. */
@@ -2491,6 +2588,23 @@ private:
 		uint64_t resourceGeneration = 0, mainGeneration = 0, allocatedBytes = 0;
 		uint32_t frame = UINT32_MAX;
 		std::vector<RibbonFlow> flows;
+		static constexpr uint32_t kMaxDynamicRibbonFlows = 16u;
+		struct DynamicRibbonBinding
+		{
+			uint64_t token = 0;
+			uint32_t presetEmitterIndex = UINT32_MAX;
+			uint32_t globalInstanceId = UINT32_MAX;
+			uint32_t slotBase = 0;
+			uint32_t quota = 0;
+			uint32_t groupEntryBase = 0;
+			uint32_t historyBase = 0, historyCapacity = 0;
+			uint32_t chainBase = 0, chainCapacity = 0;
+			uint32_t endpointBase = 0, segmentBase = 0, maxSubdivisions = 1;
+			bool active = false;
+		};
+		uint32_t staticFlowCount = 0;
+		uint32_t endpointCount = 0;
+		std::vector<DynamicRibbonBinding> dynamicBindings;
 		std::unique_ptr<Buffer> history, slots, receipts, streams, endpoints, segments, counters, emitters;
 		std::unique_ptr<ConstantBuffer> constants;
 		winrt::com_ptr<ID3D11ComputeShader> emit, chain, reset, prepare, segment;
@@ -2503,13 +2617,13 @@ private:
 	static_assert(sizeof(RibbonPointData)==16 && offsetof(RibbonPointData,irradianceRed)==0 && offsetof(RibbonPointData,irradianceGreen)==4 && offsetof(RibbonPointData,irradianceBlue)==8 && offsetof(RibbonPointData,validEpoch)==12);
 	struct RibbonDrawPlan { uint32_t entries=0, planes=1, dense=UINT32_MAX; std::unique_ptr<ConstantBuffer> constants, crossConstants; };
 	struct RibbonConsumer {
-		bool attempted=false, available=false, ready=false, pointReady=false, pointAttempted=false, pointInverseSquare=false;
+		bool attempted=false, available=false, ready=false, pointReady=false;
 		uint32_t pointCount=0, frame=UINT32_MAX, constantCount=0;
 		uint64_t generation=0, mainGeneration=0;
 		std::unique_ptr<Buffer> points;
 		winrt::com_ptr<ID3D11VertexShader> vertex, sortedVertex, crossVertex;
 		winrt::com_ptr<ID3D11PixelShader> pixel[2];  // regular and clip-probe
-		winrt::com_ptr<ID3D11ComputeShader> sort, point;
+		winrt::com_ptr<ID3D11ComputeShader> sort;
 		winrt::com_ptr<ID3D11SamplerState> sampler;
 		winrt::com_ptr<ID3D11RasterizerState> rasterizer;
 		std::vector<std::unique_ptr<ConstantBuffer>> emitters, configurations, outputs;
@@ -2521,8 +2635,6 @@ private:
 	bool PrepareRibbonDraws();
 	/** @brief Binds a pre-uploaded draw identity without mapping, allocating or advancing sources. */
 	bool BindRibbonDraw(uint32_t entries,uint32_t planes,uint32_t dense,uint32_t& instances);
-	/** @brief Reuses the same frozen local-light inputs for endpoint lighting; failure selects zero. */
-	void EvaluateRibbonPointLighting(ID3D11ShaderResourceView* const* inputs, ID3D11Buffer* parameters);
 	/** @brief Revokes Ribbon publication; explicit invalidation permits a matching private rebuild. */
 	void InvalidateRibbon(bool allowRebuild);
 	/** @brief Builds only actual Ribbon partitions, isolating allocation and shader failures. */
@@ -2535,6 +2647,8 @@ private:
 	bool BeginRibbonBirths(EmitterDefinition&, uint64_t requested, uint32_t& spawnCount);
 	/** @brief Consumes receipts only after main simulation has completed. */
 	void FinishRibbonChain(EmitterDefinition&);
+	bool BeginDynamicRibbonBirths(uint32_t dense, uint32_t maxSamples, uint64_t requested, uint32_t& spawnCount);
+	void FinishDynamicRibbonChain(uint32_t dense);
 	/** @brief Builds and publishes camera-independent endpoints and bounded segment references. */
 	void PublishRibbonFrame(bool advanced);
 	struct RibbonFrameState
@@ -2546,8 +2660,7 @@ private:
 	/** @brief Queries CPU submission identity; device quarantine remains gated by stream.valid. */
 	bool QueryRibbonFrameState(uint32_t frame, RibbonFrameState& result) const;
 	/** Cross resources are rebuilt only with the main pool; unavailable Cross never becomes Billboard. */
-	eastl::unique_ptr<Buffer> crossStateBuffer, crossProbeStaging;
-	eastl::unique_ptr<StructuredBuffer> crossEmitterBuffer;
+	eastl::unique_ptr<Buffer> crossStateBuffer, crossProbeStaging, crossEmitterBuffer;
 	eastl::unique_ptr<ConstantBuffer> crossEmitterCB;
 	struct CrossDrawConstants
 	{
@@ -2566,7 +2679,7 @@ private:
 	/** @brief Upload full Mesh poses once in the existing Early frame transaction. */
 	void PrepareMeshFrame();
 	/** @brief Called only after the point producer's exact same-frame upload. */
-	void PublishMeshPointInputs(ID3D11Buffer* constants, ID3D11ShaderResourceView* const* views, ID3D11SamplerState* sampler, uint32_t frame);
+	void PublishMeshPointInputs(ID3D11Buffer* constants, std::span<ID3D11ShaderResourceView* const, 9> views, ID3D11SamplerState* sampler, uint32_t frame);
 	/** @brief Actual admitted triangle materials, including slot PBR under a global Unlit default. */
 	bool MeshWantsPointLighting() const;
 	/** @brief Validated legacy-only center-output prefix; Mesh PS evaluates frozen lights directly. */
@@ -2597,7 +2710,10 @@ private:
 	/** @brief Lazily compiles only the opt-in Cross variants, independently of baseline failures. */
 	void CreateCrossShaders();
 	winrt::com_ptr<ID3D11ComputeShader> crossEmitCS, crossSimulateCS;
+	winrt::com_ptr<ID3D11ComputeShader> emitBatchedCrossCS, simulateBatchedCrossCS;
+	winrt::com_ptr<ID3D11ComputeShader> emitBatchedMeshCS, simulateBatchedMeshCS;
 	winrt::com_ptr<ID3D11VertexShader> crossRenderVS, crossRenderVSSorted;
+	uint32_t crossEmitterCapacity = 0;
 	winrt::com_ptr<ID3D11RasterizerState> crossRasterizer;
 	/** @brief Creates the compact auxiliary partition as part of the main pool transaction. */
 	void CreateCrossResources();
@@ -2786,15 +2902,14 @@ private:
 	 * @details The grouped draw has no per emitter constant buffer, so the vertex and
 	 * the pixel shader look the emitter up here by the particle's emitterIndex.
 	 */
-	eastl::unique_ptr<StructuredBuffer> emitterRenderDataBuffer;
+	eastl::unique_ptr<Buffer> emitterRenderDataBuffer;
 	/**
 	 * @brief CPU side staging copy of the render data.
-	 * @details StructuredBuffer::Update always copies the buffer's full byte width,
-	 * so the staging array has to be exactly as long as the buffer.
+	 * @details Holds the active static + dynamic rows uploaded into emitterRenderDataBuffer.
 	 */
 	eastl::vector<EmitterRenderData> emitterRenderDataScratch;
 	eastl::vector<EmitterRenderData> physicalMaterialScratch;
-	eastl::unique_ptr<StructuredBuffer> physicalMaterialBuffer;
+	eastl::unique_ptr<Buffer> physicalMaterialBuffer;
 	uint32_t physicalMaterialCapacity = 0;
 	uint64_t physicalMaterialGeneration = 0;
 	PhysicalInputs physicalInputs;
@@ -3016,17 +3131,42 @@ private:
 	 * (docs/issues/performance.md).
 	 */
 	winrt::com_ptr<ID3D11PixelShader> renderPSProbe;
-	/** @brief Evaluate LLF once per global pool slot; failure returns a null SRV (L3a fallback). */
-	ID3D11ShaderResourceView* UpdatePointLighting(ParticleLighting::Frame& frame);
+	/** @brief Freeze shared LLF, shadow, and room inputs once per frame without launching compute lighting. */
+	bool PrepareFrozenPointInputs(ParticleLighting::Frame& frame, bool wanted, bool publishMesh = false);
+	struct FrozenPointInputs
+	{
+		bool ready = false;
+		uint32_t frame = UINT32_MAX;
+		uint64_t snapshotGeneration = 0;
+		uint64_t shadowEpoch = 0;
+		float4x4 view{}, projection{}, invViewProj{};
+		float4 camera{}, depth{};
+		uint32_t clusterSize[3]{};
+		uint32_t clusteredCount = 0;
+		uint32_t extraCount = 0;
+		uint32_t roomCount = 0;
+		uint32_t maxGpuClustered = 0;
+		uint32_t ownerCapacity = 0;
+		bool thirdPerson = false;
+		ID3D11Buffer* constants = nullptr;
+		ID3D11Buffer* clusterCamera = nullptr;
+		std::array<ID3D11ShaderResourceView*, 9> srvs{};
+		ID3D11SamplerState* sampler = nullptr;
+		ParticleLighting::TermState pointVerdict{};
+		ParticleLighting::TermState localShadowVerdict{};
+	};
+	GPUParticlesLightProxy::Manager lightProxy;
+	uint32_t lightProxyDebugMode = 0u; // Session-only: 0=Off, 1=ProxyIrradianceOnly, 2=RoutingPathColors, 3=TemporalReprojection
+	std::vector<uint32_t> instanceLocalAtlasSlotPlusOne;
+	std::vector<GPUParticlesLightProxy::LocalAtlasSlotInput> frameLocalAtlasSlots;
 	struct PointLightingResources
 	{
-		winrt::com_ptr<ID3D11ComputeShader> shader;
-		std::unique_ptr<Buffer> lights, shadows, rooms, results;
+		std::unique_ptr<Buffer> extraLights, shadows, rooms;
 		std::unique_ptr<ConstantBuffer> constants;
 		std::shared_ptr<GPUParticlesMesh::Integration::PointLedger> meshLedger;
 		ID3D11ShaderResourceView* activeShadowMap = nullptr;
-		uint32_t capacity{}, roomCapacity{}, shadowCount{};
-		bool inverseSquare{}, compilationAttempted{};
+		uint32_t extraCapacity{}, roomCapacity{}, shadowCount{};
+		FrozenPointInputs frozen;
 	} pointLighting;
 
 	struct ScreenSpaceBounceTransport
@@ -3068,7 +3208,12 @@ private:
 		bool compilationAttempted = false;
 		std::unique_ptr<ConstantBuffer> constants;
 		eastl::unique_ptr<Buffer> entries;
+		eastl::unique_ptr<Buffer> owners;
 		uint32_t entryCapacity = 0;
+		uint32_t lastFrame = 0;
+		uint32_t lastCpuBase = 0;
+		uint32_t lastMaxTotal = 0;
+		bool valid = false;
 	} sceneLightInject;
 	winrt::com_ptr<ID3D11VertexShader> motionVectorDebugVS;
 	winrt::com_ptr<ID3D11PixelShader> motionVectorDebugPS;
@@ -3086,14 +3231,26 @@ private:
 	winrt::com_ptr<ID3D11VertexShader> renderVSBatchedSlabs;
 	eastl::unique_ptr<ConstantBuffer> emitBatchedCB;
 	eastl::unique_ptr<ConstantBuffer> simulateBatchedCB;
-	eastl::unique_ptr<StructuredBuffer> dynamicSimDataBuffer;
-	eastl::unique_ptr<StructuredBuffer> dynamicEmitPrefixBuffer;
-	eastl::unique_ptr<StructuredBuffer> dynamicActiveSlabsBuffer;
-	eastl::unique_ptr<StructuredBuffer> dynamicRenderDataBuffer;
+	eastl::unique_ptr<Buffer> dynamicSimDataBuffer;
+	eastl::unique_ptr<Buffer> dynamicEmitPrefixBuffer;
+	eastl::unique_ptr<Buffer> dynamicActiveSlabsBuffer;
+	eastl::unique_ptr<Buffer> dynamicFallbackDrawSlabsBuffer;
+	eastl::unique_ptr<Buffer> dynamicCrossEmitPrefixBuffer;
+	eastl::unique_ptr<Buffer> dynamicCrossActiveSlabsBuffer;
+	eastl::unique_ptr<Buffer> dynamicMeshEmitPrefixBuffer;
+	eastl::unique_ptr<Buffer> dynamicMeshActiveSlabsBuffer;
 	uint32_t dynamicSimDataCapacity = 0;
 	uint32_t dynamicEmitPrefixCapacity = 0;
 	uint32_t dynamicActiveSlabsCapacity = 0;
-	uint32_t dynamicRenderDataCapacity = 0;
+	uint32_t dynamicFallbackDrawSlabsCapacity = 0;
+	uint32_t dynamicCrossEmitPrefixCapacity = 0;
+	uint32_t dynamicCrossActiveSlabsCapacity = 0;
+	uint32_t dynamicMeshEmitPrefixCapacity = 0;
+	uint32_t dynamicMeshActiveSlabsCapacity = 0;
+	std::vector<GPUParticlesBatch::EmitPrefixEntry> dynamicCrossEmitPrefixScratch;
+	std::vector<GPUParticlesBatch::ActiveSlabChunk> dynamicCrossActiveSlabsScratch;
+	std::vector<GPUParticlesBatch::EmitPrefixEntry> dynamicMeshEmitPrefixScratch;
+	std::vector<GPUParticlesBatch::ActiveSlabChunk> dynamicMeshActiveSlabsScratch;
 	std::vector<GPUParticlesBatch::InstanceSimData> dynamicSimDataScratch;
 	std::vector<GPUParticlesBatch::EmitPrefixEntry> dynamicEmitPrefixScratch;
 	std::vector<GPUParticlesBatch::ActiveSlabChunk> dynamicActiveSlabsScratch;
@@ -3103,22 +3260,49 @@ private:
 	GPUParticlesAtlas::DynamicAtlasAllocator dynamicAtlas;
 	mutable std::mutex binderMutex;
 	std::vector<GPUParticlesBinder::BindingRule> binderRules;
+	void ValidateContactBindingFeasibility() const;
 	GPUParticlesBinder::BindingScheduler binderScheduler;
 	std::unordered_set<GPUParticlesKernel::ActiveEffectKey, GPUParticlesKernel::ActiveEffectKeyHash> binderTrackedEffects;
 	std::unordered_set<std::string> binderActiveEnvTags;
 	std::unordered_set<std::string> binderActiveQuestTags;
+	struct PendingObjectLoadedEvent
+	{
+		RE::FormID formID = 0;
+		bool loaded = false;
+	};
+	std::mutex binderPendingEventsMutex;
+	std::vector<PendingObjectLoadedEvent> binderPendingObjectEvents;
 	std::atomic<bool> binderRehydrateRequested{ false };
 	float binderPollAccumulator = 0.0f;
 	bool binderAnimSinkAttached = false;
 	uint32_t dynamicSlotBase = 0;
 	uint32_t dynamicSuperblocks = 0;
 	uint32_t dynamicDeadCountBase = 0;
-	void ExecuteClearSlab(ID3D11DeviceContext* a_context, uint32_t a_slotBase, uint32_t a_quota, uint32_t a_deadCountIndex, bool a_resetDeadCount);
+	void ExecuteClearSlab(ID3D11DeviceContext* a_context, uint32_t a_slotBase, uint32_t a_quota, uint32_t a_deadCountIndex, bool a_resetDeadCount, uint32_t a_logicalQuota = 0);
 	uint32_t ComputeStaticTotalSlots() const;
 	uint32_t ComputeDynamicSuperblocks(uint32_t a_staticSlots) const;
 	bool ResolveDynamicHostPosition(const GPUParticlesKernel::InstanceRecord& a_rec, float3& a_outPos) const;
+	bool IsUnifiedBatchedStaticEmitter(uint32_t a_emitterIndex) const noexcept;
 	void PrepareAndRunDynamicBatchedUpdate(ID3D11DeviceContext* a_context, float a_simDt, bool a_paused, const std::vector<GPUParticlesKernel::PendingSlabClear>& a_clears, bool a_fullWipe);
-	void DrawDynamicBatchedAdditive(ID3D11DeviceContext* a_context);
+	void DrawDynamicUnsortedFallback(ID3D11DeviceContext* a_context);
+	void UpdateSlabMetaTable();
+	eastl::unique_ptr<Buffer> slabMetaBuffer;
+	uint32_t slabMetaCapacity = 0;
+	std::vector<GPUParticlesBatch::SlabMetaEntry> slabMetaScratch;
+	std::vector<GPUParticlesBatch::DynamicRenderParticipant> dynamicRenderParticipants;
+	std::vector<uint8_t> staticUpdatedByUnifiedBatch;
+	eastl::unique_ptr<Buffer> sortWorkSpanBuffer;
+	uint32_t sortWorkSpanCapacity = 0;
+	struct alignas(16) SortBatchedCBData
+	{
+		uint32_t spanCount = 0;
+		uint32_t totalEntries = 0;
+		uint32_t maxPrimitives = 0;
+		uint32_t pad = 0;
+	};
+	static_assert(sizeof(SortBatchedCBData) == 16);
+	eastl::unique_ptr<ConstantBuffer> sortBatchedCB;
+	winrt::com_ptr<ID3D11ComputeShader> sortBuildBatchedCS;
 	GPUParticlesMeshEmission::Runtime meshEmission;
 	GPUParticlesMeshSceneCapture::Manager meshSceneCapture;
 	std::vector<std::shared_ptr<GPUParticlesMeshEmission::Surface>> meshEmissionSurfaces;

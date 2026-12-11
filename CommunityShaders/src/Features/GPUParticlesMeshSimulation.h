@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 #include "../Buffer.h"
+#include "GPUParticlesBufferHelpers.h"
 
 // Same public utility signature; avoid pulling game-only Utils/D3D.h into the
 // independently testable scheduling layer. Buffer.h already declares SetResourceName.
@@ -41,6 +42,7 @@ namespace GPUParticlesMesh
     struct SimulationPlan
     {
         uint32_t mainSlotCount = 0, emitterCount = 0, stateCount = 0;
+        uint32_t dynamicStateBase = 0, dynamicStateCount = 0, totalEmitterRows = 0;
         uint64_t allocatedBytes = 0;
         std::vector<SimulationAllocation> allocations;
     };
@@ -64,14 +66,16 @@ namespace GPUParticlesMesh
     class StateRuntime
     {
     public:
-        /** @brief Validates main ranges and computes 48Q + 192E + 192M + 16; empty Mesh allocates zero. */
+        /** @brief Validates main ranges and computes 48Q + 208E + 208M + 16; empty Mesh allocates zero. */
         static SimulationPlan CreatePlan(uint32_t mainSlotCount, uint32_t emitterCount,
-            std::span<const SimulationRange> ranges, uint64_t availableBytes)
+            std::span<const SimulationRange> ranges, uint64_t availableBytes,
+            uint32_t dynamicStateSlots = 0, uint32_t dynamicEmitterSlots = 0)
         {
             SimulationPlan plan;
             plan.mainSlotCount = mainSlotCount;
             plan.emitterCount = emitterCount;
-            if (ranges.empty()) return plan;
+            plan.totalEmitterRows = emitterCount + dynamicEmitterSlots;
+            if (ranges.empty() && dynamicStateSlots == 0) return plan;
             if (!mainSlotCount || !emitterCount) throw std::invalid_argument("Mesh ranges require a main pool");
             std::vector<SimulationRange> ordered(ranges.begin(), ranges.end());
             std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.emitterIndex < b.emitterIndex; });
@@ -90,12 +94,17 @@ namespace GPUParticlesMesh
             for (size_t index = 1; index < ordered.size(); ++index)
                 if (ordered[index].slotBase - ordered[index - 1].slotBase < ordered[index - 1].quota)
                     throw std::invalid_argument("Overlapping Mesh main ranges");
+            const uint64_t totalStates = count + dynamicStateSlots;
+            const uint64_t totalEmitters = uint64_t(emitterCount) + dynamicEmitterSlots;
             constexpr uint64_t maximumElements = uint64_t{ 1 } << D3D11_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
-            if (count > maximumElements || emitterCount > maximumElements || count * sizeof(State) > UINT32_MAX ||
-                uint64_t(emitterCount) * sizeof(EmitterGpu) > UINT32_MAX)
+            if (totalStates > maximumElements || totalEmitters > maximumElements ||
+                totalStates * sizeof(State) > UINT32_MAX || totalEmitters * sizeof(EmitterGpu) > UINT32_MAX)
                 throw std::overflow_error("Mesh structured buffer device/integer bound");
             plan.stateCount = static_cast<uint32_t>(count);
-            plan.allocatedBytes = count * sizeof(State) + uint64_t(emitterCount) * sizeof(EmitterGpu) +
+            plan.dynamicStateBase = static_cast<uint32_t>(count);
+            plan.dynamicStateCount = dynamicStateSlots;
+            plan.totalEmitterRows = static_cast<uint32_t>(totalEmitters);
+            plan.allocatedBytes = totalStates * sizeof(State) + totalEmitters * sizeof(EmitterGpu) +
                 uint64_t(plan.allocations.size()) * sizeof(EmitterGpu) + sizeof(UInt4);
             if (plan.allocatedBytes > availableBytes) throw std::overflow_error("Mesh state transaction budget exceeded");
             return plan;
@@ -109,9 +118,12 @@ namespace GPUParticlesMesh
             try {
                 std::vector<SimulationRange> ranges;
                 for (const auto& allocation : requested.allocations) ranges.push_back(allocation.main);
-                auto checked = CreatePlan(requested.mainSlotCount, requested.emitterCount, ranges, availableBytes);
+                const uint32_t dynamicEmitters = requested.totalEmitterRows > requested.emitterCount
+                    ? requested.totalEmitterRows - requested.emitterCount : 0u;
+                auto checked = CreatePlan(requested.mainSlotCount, requested.emitterCount, ranges, availableBytes,
+                    requested.dynamicStateCount, dynamicEmitters);
                 if (!main.generation) throw std::invalid_argument("Main generation64 must be nonzero");
-                if ((!checked.allocations.empty() || (previous && previous->HasMesh())) &&
+                if (((!checked.allocations.empty() || checked.dynamicStateCount > 0) || (previous && previous->HasMesh())) &&
                     (!matchedMainPoolRebuild || (previous && previous->mainGeneration_ == main.generation)))
                     throw std::invalid_argument("Mesh state creation requires matchedMainPoolRebuild with a new main generation64");
                 auto result = std::unique_ptr<StateRuntime>(new StateRuntime(std::move(checked), main.generation, meshResourceGeneration, services));
@@ -148,7 +160,7 @@ namespace GPUParticlesMesh
                 ValidateDevice();
                 if (needsMatchedMainPoolRebuild_ || currentMainGeneration != mainGeneration_)
                     throw std::invalid_argument("Mesh/main generation64 mismatch; needs matchedMainPoolRebuild");
-                if (metadata.size() != plan_.emitterCount) throw std::invalid_argument("Mesh metadata row count mismatch");
+                if (metadata.size() != std::max(plan_.emitterCount, plan_.totalEmitterRows)) throw std::invalid_argument("Mesh metadata row count mismatch");
                 if (!HasMesh()) {
                     uploadedMetadata_ = metadata;
                     frame_ = frame;
@@ -168,9 +180,20 @@ namespace GPUParticlesMesh
                         throw std::invalid_argument("Invalid Mesh metadata range/orientation/publication");
                     admitted[allocation.main.emitterIndex] = true;
                 }
-                for (size_t index = 0; index < metadata.size(); ++index)
+                for (size_t index = 0; index < plan_.emitterCount; ++index)
                     if (!admitted[index] && metadata[index].mode.w != 0)
                         throw std::invalid_argument("Non-Mesh metadata row enabled");
+                for (size_t index = plan_.emitterCount; index < metadata.size(); ++index) {
+                    const auto& row = metadata[index];
+                    if (row.mode.w == 0)
+                        continue;
+                    if (row.mode.x > 2 || row.mode.y > 1 || row.mode.z > 1 || row.mode.w != 1 ||
+                        row.states.w != index || row.states.y == 0 ||
+                        row.states.x < plan_.dynamicStateBase ||
+                        row.states.y > (plan_.dynamicStateBase + plan_.dynamicStateCount - row.states.x) ||
+                        std::memcmp(&row.publication, &publication, sizeof(publication)) != 0 || !FiniteRow(row))
+                        throw std::invalid_argument("Invalid dynamic Mesh metadata range/orientation/publication");
+                }
                 // Retain the candidate CPU snapshot before any Map: allocation failure
                 // cannot leave a partially uploaded frame marked ready.
                 std::vector<EmitterGpu> candidate(metadata);
@@ -179,7 +202,8 @@ namespace GPUParticlesMesh
                     emitterConstants_[index]->Update(candidate[plan_.allocations[index].main.emitterIndex]);
                 }
                 Point("upload.metadata", 0);
-                metadata_->Update(candidate.data(), candidate.size() * sizeof(EmitterGpu));
+                GPUParticlesBatch::UploadDynamicStructuredBuffer<EmitterGpu>(
+                    *metadata_, std::span<const EmitterGpu>(candidate), GPUParticlesBatch::DynamicTailPolicy::ZeroUnused);
                 Point("upload.publication", 0);
                 publication_->Update(publication);
                 uploadedMetadata_ = std::move(candidate);
@@ -208,7 +232,7 @@ namespace GPUParticlesMesh
                 // Emit/Sim scope, including these writes and any all-stage SRV aliases.
                 const size_t dense = static_cast<size_t>(found - plan_.allocations.begin());
                 ID3D11Buffer* constants[]{ emitterConstants_[dense]->CB(), publication_->CB() };
-                ID3D11UnorderedAccessView* output = states_->UAV();
+                ID3D11UnorderedAccessView* output = states_->uav.get();
                 context->CSSetConstantBuffers(2, 2, constants);
                 context->CSSetUnorderedAccessViews(3, 1, &output, nullptr);
                 return true;
@@ -232,8 +256,8 @@ namespace GPUParticlesMesh
             return ready_ && !needsMatchedMainPoolRebuild_ && globals::d3d::device == device_.get() &&
                 mainGeneration == mainGeneration_ && frame == frame_;
         }
-        /** @brief True only when at least one Mesh quota owns state storage. */
-        bool HasMesh() const noexcept { return !plan_.allocations.empty(); }
+        /** @brief True when static or dynamic Mesh slots own state storage. */
+        bool HasMesh() const noexcept { return !plan_.allocations.empty() || plan_.dynamicStateCount > 0; }
         /** @brief Whether restoring this object would require rebuilding its matched main pool. */
         bool NeedsMatchedMainPoolRebuild() const noexcept { return needsMatchedMainPoolRebuild_; }
         /** @brief Main generation64 paired with this sidecar for its entire lifetime. */
@@ -256,9 +280,13 @@ namespace GPUParticlesMesh
         /** @brief Compiled optional simulation variant, with the same lifecycle as the Emit shader. */
         ID3D11ComputeShader* SimShader() const noexcept { return Ready(mainGeneration_, frame_) ? simulate_.get() : nullptr; }
         /** @brief Ready-frame state SRV; a failed frame cannot consume stale state through this accessor. */
-        ID3D11ShaderResourceView* StateSRV() const noexcept { return Ready(mainGeneration_, frame_) && states_ ? states_->SRV() : nullptr; }
+        ID3D11ShaderResourceView* StateSRV() const noexcept { return Ready(mainGeneration_, frame_) && states_ ? states_->srv.get() : nullptr; }
+        /** @brief Ready-frame state UAV for batched dynamic Mesh compute passes. */
+        ID3D11UnorderedAccessView* StateUAV() const noexcept { return Ready(mainGeneration_, frame_) && states_ ? states_->uav.get() : nullptr; }
+        /** @brief Ready-frame publication CB for batched dynamic Mesh compute passes. */
+        ID3D11Buffer* PublicationCB() const noexcept { return Ready(mainGeneration_, frame_) && publication_ ? publication_->CB() : nullptr; }
         /** @brief Ready-frame original-emitter-indexed metadata SRV, DYNAMIC + CPU_WRITE. */
-        ID3D11ShaderResourceView* MetaSRV() const noexcept { return Ready(mainGeneration_, frame_) && metadata_ ? metadata_->SRV() : nullptr; }
+        ID3D11ShaderResourceView* MetaSRV() const noexcept { return Ready(mainGeneration_, frame_) && metadata_ ? metadata_->srv.get() : nullptr; }
         /** @brief Writable resource to append to the parent's ProducerBindings output alias list. */
         std::array<ID3D11Resource*, 1> WritableResources() const noexcept { return { stateResource_.get() }; }
         /** @brief Last transaction/frame/binding diagnostic. */
@@ -273,7 +301,7 @@ namespace GPUParticlesMesh
         std::string error_;
         winrt::com_ptr<ID3D11Device> device_;
         std::array<winrt::com_ptr<ID3D11Buffer>, 3> mainBuffers_;
-        std::unique_ptr<StructuredBuffer> states_, metadata_;
+        std::unique_ptr<Buffer> states_, metadata_;
         std::vector<std::unique_ptr<ConstantBuffer>> emitterConstants_;
         std::unique_ptr<ConstantBuffer> publication_;
         winrt::com_ptr<ID3D11Resource> stateResource_;
@@ -354,26 +382,14 @@ namespace GPUParticlesMesh
         void BuildResources()
         {
             Point("create.states", 0);
-            D3D11_BUFFER_DESC stateDesc{};
-            stateDesc.ByteWidth = plan_.stateCount * static_cast<uint32_t>(sizeof(State));
-            stateDesc.StructureByteStride = sizeof(State);
-            stateDesc.Usage = D3D11_USAGE_DEFAULT;
-            stateDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-            stateDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-            states_ = std::make_unique<StructuredBuffer>(stateDesc, plan_.stateCount, "GPUParticles::MeshStates");
-            states_->CreateSRV();
-            states_->CreateUAV();
-            states_->UAV()->GetResource(stateResource_.put());
+            const uint32_t totalStates = plan_.stateCount + plan_.dynamicStateCount;
+            states_ = GPUParticlesBatch::CreateStructuredResourceBuffer<State, std::unique_ptr<Buffer>>(
+                totalStates, true, true, false, "GPUParticles::MeshStates");
+            stateResource_.copy_from(states_->resource.get());
             Point("create.metadata", 0);
-            D3D11_BUFFER_DESC metadataDesc{};
-            metadataDesc.ByteWidth = plan_.emitterCount * static_cast<uint32_t>(sizeof(EmitterGpu));
-            metadataDesc.StructureByteStride = sizeof(EmitterGpu);
-            metadataDesc.Usage = D3D11_USAGE_DYNAMIC;
-            metadataDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            metadataDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            metadataDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-            metadata_ = std::make_unique<StructuredBuffer>(metadataDesc, plan_.emitterCount, "GPUParticles::MeshMetadata");
-            metadata_->CreateSRV();
+            const uint32_t totalMetadataRows = std::max(plan_.emitterCount, plan_.totalEmitterRows);
+            metadata_ = GPUParticlesBatch::CreateStructuredResourceBuffer<EmitterGpu, std::unique_ptr<Buffer>>(
+                totalMetadataRows, true, false, true, "GPUParticles::MeshMetadata");
             for (size_t index = 0; index < plan_.allocations.size(); ++index) {
                 Point("create.emitter", static_cast<uint32_t>(index));
                 emitterConstants_.push_back(std::make_unique<ConstantBuffer>(ConstantBufferDesc<EmitterGpu>(), "GPUParticles::MeshEmitterCB"));
@@ -398,7 +414,7 @@ namespace GPUParticlesMesh
             // submission, so a failed candidate never leaves queued state storage
             // outside the owner's resident/retirement ledger.
             const UINT zero[4]{};
-            globals::d3d::context->ClearUnorderedAccessViewUint(states_->UAV(), zero);
+            globals::d3d::context->ClearUnorderedAccessViewUint(states_->uav.get(), zero);
         }
     };
 }

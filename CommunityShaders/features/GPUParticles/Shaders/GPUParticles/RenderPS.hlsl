@@ -1,5 +1,6 @@
 #include "Common/SharedData.hlsli"
 #include "GPUParticles/GPUParticles.hlsli"
+#include "GPUParticles/ParticleSceneLightContract.hlsli"
 #include "GPUParticles/ParticleFade.hlsli"
 
 // The material stage diagnostics: the independent expectations the material stages are
@@ -47,6 +48,159 @@ SamplerState GPUParticles_RibbonWrap : register(s2);
 #undef LinearSampler
 
 #include "GPUParticles/ParticleSceneFog.hlsli"
+
+cbuffer ParticleProxyCB : register(b9)
+{
+	row_major float4x4 GPUParticles_ProxyView;
+	row_major float4x4 GPUParticles_ProxyProjection;
+	float4 GPUParticles_ProxyCamera;
+	float4 GPUParticles_ProxyDepth;     // x=near, y=far, z=thirdPerson, w=enableLinearLighting
+	float4 GPUParticles_ProxyUvScale;   // xyz=active/alloc, w=lightGamma
+	float4 GPUParticles_ProxyHalfTexel; // xyz=0.5/alloc, w=pointLightMult
+	uint4 GPUParticles_ProxyInfo;       // x=clusteredCount, y=maxGpuClustered, z=ownerCapacity, w=proxyFlags
+};
+Texture3D<float3> GPUParticles_SceneProxyIrradiance : register(t24);
+Texture3D<float4> GPUParticles_SceneProxyDirection : register(t25);
+Texture3D<float3> GPUParticles_ParticleProxyIrradiance : register(t26);
+Texture3D<float4> GPUParticles_ParticleProxyDirection : register(t27);
+Texture3D<float3> GPUParticles_LocalAtlasIrradiance : register(t47);
+Texture3D<float4> GPUParticles_LocalAtlasDirection : register(t48);
+StructuredBuffer<GPUParticles_LocalAtlasResolvedBounds> GPUParticles_LocalAtlasBounds : register(t49);
+
+float3 GPUParticles_ApplyProxyDirWrap(float3 irradiance, float4 dirSample, float3 sphereNormalWS, float dirWrap)
+{
+	if (dirWrap <= 1e-4f)
+		return irradiance;
+	float dirLen = length(dirSample.xyz);
+	if (dirLen <= 1e-4f)
+		return irradiance;
+	float3 netDir = dirSample.xyz / dirLen;
+	float hemi = saturate((dot(sphereNormalWS, netDir) + 1.0f) * 0.5f);
+	return irradiance * lerp(1.0f, hemi, saturate(dirWrap) * saturate(dirSample.w));
+}
+
+float3 GPUParticles_EvaluateProxyPointLighting(float3 samplePosWS, float3 cameraWS, float2 particleUV, EmitterRenderData renderData, float rawDirWrap)
+{
+	uint proxyFlags = GPUParticles_ProxyInfo.w;
+	if ((proxyFlags & (1u | 2u | 16u)) == 0u || !all(isfinite(samplePosWS)))
+		return 0.0f.xxx;
+
+	float dirWrap = saturate(rawDirWrap);
+	float3 sphereN = float3(0.0f, 0.0f, 1.0f);
+	if (dirWrap > 1e-4f) {
+		float3 viewDir = cameraWS - samplePosWS;
+		float viewLenSq = dot(viewDir, viewDir);
+		float3 facingN = (viewLenSq > 1e-8f) ? (viewDir * rsqrt(viewLenSq)) : float3(0.0f, 0.0f, 1.0f);
+		float3 refAxis = abs(facingN.z) < 0.99f ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f, 1.0f, 0.0f);
+		float3 rightAxis = normalize(cross(refAxis, facingN));
+		float3 upAxis = cross(facingN, rightAxis);
+		float2 centeredUV = particleUV * 2.0f - 1.0f;
+		sphereN = normalize(facingN * sqrt(max(0.04f, 1.0f - saturate(dot(centeredUV, centeredUV)))) + rightAxis * centeredUV.x + upAxis * centeredUV.y);
+	}
+
+	uint localSlotPlusOne = GPUParticles_DecodeLocalAtlasSlotPlusOne(renderData.lightParams.z);
+	if (localSlotPlusOne > 0u && (proxyFlags & 16u) != 0u) {
+		uint boundsCount = 0u, boundsStride = 0u;
+		GPUParticles_LocalAtlasBounds.GetDimensions(boundsCount, boundsStride);
+		uint slot = localSlotPlusOne - 1u;
+		if (slot < min(boundsCount, 64u)) {
+			GPUParticles_LocalAtlasResolvedBounds bounds = GPUParticles_LocalAtlasBounds[slot];
+			if (bounds.aabbMin.w > 0.5f) {
+				float3 extent = max(bounds.aabbMax.xyz - bounds.aabbMin.xyz, 1e-4f.xxx);
+				float3 localUvw = saturate((samplePosWS - bounds.aabbMin.xyz) / extent);
+				float3 brickOrigin = float3(slot & 3u, (slot >> 2u) & 3u, slot >> 4u) * 16.0f;
+				float3 atlasUvw = (brickOrigin + 0.5f + localUvw * 15.0f) / 64.0f;
+				float3 localIrr = GPUParticles_LocalAtlasIrradiance.SampleLevel(GPUParticles_LinearClamp, atlasUvw, 0).rgb;
+				float4 localDir = GPUParticles_LocalAtlasDirection.SampleLevel(GPUParticles_LinearClamp, atlasUvw, 0);
+				float3 wrapped = GPUParticles_ApplyProxyDirWrap(localIrr, localDir, sphereN, dirWrap);
+				return all(isfinite(wrapped)) ? max(wrapped, 0.0f.xxx) : 0.0f.xxx;
+			}
+		}
+	}
+
+	if ((proxyFlags & 3u) == 0u || !all(isfinite(GPUParticles_ProxyDepth.xy)) ||
+		GPUParticles_ProxyDepth.x <= 0.0f || GPUParticles_ProxyDepth.y <= GPUParticles_ProxyDepth.x ||
+		any(GPUParticles_ProxyUvScale.xyz <= 0.0f))
+		return 0.0f.xxx;
+
+	float3 view = mul(GPUParticles_ProxyView, float4(samplePosWS - GPUParticles_ProxyCamera.xyz, 1.0f)).xyz;
+	if (!all(isfinite(view)) || view.z <= GPUParticles_ProxyDepth.x || view.z >= GPUParticles_ProxyDepth.y)
+		return 0.0f.xxx;
+	float4 clip = mul(GPUParticles_ProxyProjection, float4(view, 1.0f));
+	if (!all(isfinite(clip)) || clip.w <= 1e-6f)
+		return 0.0f.xxx;
+
+	float2 uv = clip.xy / clip.w * float2(0.5f, -0.5f) + 0.5f;
+	if (any(uv <= 0.0f) || any(uv >= 1.0f))
+		return 0.0f.xxx;
+
+	float zNorm = log(view.z / GPUParticles_ProxyDepth.x) / log(GPUParticles_ProxyDepth.y / GPUParticles_ProxyDepth.x);
+	float3 minUVW = GPUParticles_ProxyHalfTexel.xyz;
+	float3 maxUVW = max(GPUParticles_ProxyUvScale.xyz - minUVW, minUVW);
+	float3 proxyUVW = clamp(float3(uv, zNorm) * GPUParticles_ProxyUvScale.xyz, minUVW, maxUVW);
+
+	uint receivePolicy = GPUParticles_DecodeReceiveLights(renderData.lightParams.z);
+	uint receiveMask = GPUParticles_DecodeReceiveChannelMask(renderData.lightParams.z);
+	bool routeParticleToVS = GPUParticles_RouteSegCToVertex(renderData.lightParams.z);
+
+	float3 totalIrradiance = 0.0f.xxx;
+	if ((proxyFlags & 1u) != 0u && (receiveMask & GPUPARTICLES_LIGHT_CHANNEL_ENGINE) != 0u) {
+		float3 sceneIrr = GPUParticles_SceneProxyIrradiance.SampleLevel(GPUParticles_LinearClamp, proxyUVW, 0).rgb;
+		float4 sceneDir = GPUParticles_SceneProxyDirection.SampleLevel(GPUParticles_LinearClamp, proxyUVW, 0);
+		totalIrradiance += GPUParticles_ApplyProxyDirWrap(sceneIrr, sceneDir, sphereN, dirWrap);
+	}
+	if (!routeParticleToVS && (proxyFlags & 2u) != 0u &&
+		receivePolicy != GPUPARTICLES_RECEIVE_LIGHTS_OFF &&
+		(receiveMask & GPUPARTICLES_LIGHT_CHANNEL_DEFAULT_PARTICLE) != 0u) {
+		float3 particleIrr = GPUParticles_ParticleProxyIrradiance.SampleLevel(GPUParticles_LinearClamp, proxyUVW, 0).rgb;
+		float4 particleDir = GPUParticles_ParticleProxyDirection.SampleLevel(GPUParticles_LinearClamp, proxyUVW, 0);
+		totalIrradiance += GPUParticles_ApplyProxyDirWrap(particleIrr, particleDir, sphereN, dirWrap);
+	}
+	return all(isfinite(totalIrradiance)) ? max(totalIrradiance, 0.0f.xxx) : 0.0f.xxx;
+}
+
+float3 GPUParticles_SampleSceneProxyHeatmap(float3 samplePosWS)
+{
+	if ((GPUParticles_ProxyInfo.w & 1u) == 0u || !all(isfinite(samplePosWS)) ||
+		!all(isfinite(GPUParticles_ProxyDepth.xy)) || GPUParticles_ProxyDepth.x <= 0.0f ||
+		GPUParticles_ProxyDepth.y <= GPUParticles_ProxyDepth.x || any(GPUParticles_ProxyUvScale.xyz <= 0.0f))
+		return float3(0.0f, 0.6f, 0.6f);
+	float3 view = mul(GPUParticles_ProxyView, float4(samplePosWS - GPUParticles_ProxyCamera.xyz, 1.0f)).xyz;
+	if (!all(isfinite(view)) || view.z <= GPUParticles_ProxyDepth.x || view.z >= GPUParticles_ProxyDepth.y)
+		return float3(0.0f, 0.6f, 0.6f);
+	float4 clip = mul(GPUParticles_ProxyProjection, float4(view, 1.0f));
+	if (!all(isfinite(clip)) || clip.w <= 1e-6f)
+		return float3(0.0f, 0.6f, 0.6f);
+	float2 uv = clip.xy / clip.w * float2(0.5f, -0.5f) + 0.5f;
+	if (any(uv <= 0.0f) || any(uv >= 1.0f))
+		return float3(0.0f, 0.6f, 0.6f);
+	float zNorm = log(view.z / GPUParticles_ProxyDepth.x) / log(GPUParticles_ProxyDepth.y / GPUParticles_ProxyDepth.x);
+	float3 minUVW = GPUParticles_ProxyHalfTexel.xyz;
+	float3 maxUVW = max(GPUParticles_ProxyUvScale.xyz - minUVW, minUVW);
+	float3 proxyUVW = clamp(float3(uv, zNorm) * GPUParticles_ProxyUvScale.xyz, minUVW, maxUVW);
+	float3 heat = GPUParticles_SceneProxyIrradiance.SampleLevel(GPUParticles_LinearClamp, proxyUVW, 0).rgb;
+	return all(isfinite(heat)) ? saturate(heat) : float3(0.0f, 0.6f, 0.6f);
+}
+
+float3 GPUParticles_ProxyRoutingDebugColor(EmitterRenderData renderData)
+{
+	if (renderData.lightParams.x <= 0.0f)
+		return float3(0.25f, 0.25f, 0.25f);
+	uint proxyFlags = GPUParticles_ProxyInfo.w;
+	if (GPUParticles_DecodeLocalAtlasSlotPlusOne(renderData.lightParams.z) > 0u && (proxyFlags & 16u) != 0u)
+		return float3(0.10f, 0.90f, 0.20f); // Green: LocalLightAtlas3D
+	if (GPUParticles_RouteSegCToVertex(renderData.lightParams.z))
+		return float3(0.95f, 0.85f, 0.10f); // Yellow: SceneProxy3D + VS Seg C
+	uint receivePolicy = GPUParticles_DecodeReceiveLights(renderData.lightParams.z);
+	uint receiveMask = GPUParticles_DecodeReceiveChannelMask(renderData.lightParams.z);
+	if (receivePolicy != GPUPARTICLES_RECEIVE_LIGHTS_OFF &&
+		(receiveMask & GPUPARTICLES_LIGHT_CHANNEL_DEFAULT_PARTICLE) != 0u &&
+		(proxyFlags & 2u) != 0u)
+		return float3(0.85f, 0.20f, 0.90f); // Magenta: SceneProxy3D + ParticleProxy3D
+	if ((receiveMask & GPUPARTICLES_LIGHT_CHANNEL_ENGINE) != 0u && (proxyFlags & 1u) != 0u)
+		return float3(0.15f, 0.45f, 0.95f); // Blue: SceneProxy3D only
+	return float3(0.10f, 0.10f, 0.10f);
+}
 
 // The pixel shader no longer needs the emitter block: the grouped draw renders
 // several emitters at once, so there is no single emitter whose constant buffer
@@ -470,6 +624,32 @@ float4 GPUParticles_ShadeSprite(PSInput input)
 	float3 lightingFactor = 1.0f.xxx;
 	GPUParticlesMaterialInputs composeInputs = inputs;
 	float composeLit = stageDiagActive ? 0.0f : renderData.lightParams.x;
+	const uint proxyDebugMode = (GPUParticles_ProxyInfo.w >> 8u) & 7u;
+	if (!stageDiagActive && (GPUParticles_Flags & GPUPARTICLES_FLAG_DEBUG_ISOLATE_BOUNCE) == 0u && proxyDebugMode != 0u) {
+		const float coverage = saturate(inputs.opacity * tint.a);
+		if (coverage < 1e-3f) discard;
+		float3 debugRgb = 0.0f.xxx;
+		if (proxyDebugMode == 1u) {
+			if (renderData.lightParams.x > 0.0f) {
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+				const float effectiveDirWrap = 0.0f;
+#elif defined(GPUPARTICLES_RIBBON_RENDER)
+				const float effectiveDirWrap = (input.ribbonTile != 0u) ? 0.0f : renderData.materialParams.w;
+#else
+				const float effectiveDirWrap = renderData.materialParams.w;
+#endif
+				const float3 proxyPointLighting = GPUParticles_EvaluateProxyPointLighting(
+					input.positionWS, input.cameraWS, input.uv, renderData, effectiveDirWrap);
+				debugRgb = max(0.0f.xxx, input.pointLighting + proxyPointLighting);
+			}
+		} else if (proxyDebugMode == 2u) {
+			debugRgb = GPUParticles_ProxyRoutingDebugColor(renderData);
+		} else if (proxyDebugMode == 3u) {
+			debugRgb = GPUParticles_SampleSceneProxyHeatmap(input.positionWS);
+		}
+		if (!all(isfinite(debugRgb))) discard;
+		return float4(debugRgb * coverage, coverage * (1.0f - saturate(renderData.materialParams.z)));
+	}
 	if (!stageDiagActive && (GPUParticles_Flags & GPUPARTICLES_FLAG_DEBUG_ISOLATE_BOUNCE) != 0u) {
 		lightingFactor = renderData.lightParams.x > 0.0f ? input.pointLighting * saturate(renderData.lightParams.x) : 0.0f.xxx;
 		composeInputs.emission = 0.0f.xxx;
@@ -477,7 +657,16 @@ float4 GPUParticles_ShadeSprite(PSInput input)
 	} else if (!stageDiagActive && renderData.lightParams.x > 0.0f) {
 		const ParticleLightingTerms lightingTerms = GPUParticles_GatherLightingTerms(
 			input.particleCenterWS, input.cameraWS, input.positionCS.xy, renderData.lightParams.y);
-		lightingFactor = GPUParticles_LightingFactor(lightingTerms, input.pointLighting);
+#ifdef GPUPARTICLES_CROSS_BILLBOARD
+		const float effectiveDirWrap = 0.0f;
+#elif defined(GPUPARTICLES_RIBBON_RENDER)
+		const float effectiveDirWrap = (input.ribbonTile != 0u) ? 0.0f : renderData.materialParams.w;
+#else
+		const float effectiveDirWrap = renderData.materialParams.w;
+#endif
+		const float3 proxyPointLighting = GPUParticles_EvaluateProxyPointLighting(
+			input.positionWS, input.cameraWS, input.uv, renderData, effectiveDirWrap);
+		lightingFactor = GPUParticles_LightingFactor(lightingTerms, input.pointLighting + proxyPointLighting);
 	}
 	// The ONLY shipping compose: source resolution, lighting, independent emission, coverage.
 	material = GPUParticles_ComposeMaterialInputs(composeInputs, lightingFactor, composeLit, tint.a);
@@ -616,6 +805,11 @@ float4 GPUParticles_ShadeSprite(PSInput input)
 		// Only for the comparison - the shipping path always hands the blend a
 		// premultiplied colour.
 		outputColor.rgb = GPUParticles_RecoverStraightRGB(material);
+	}
+	const float additivity = saturate(renderData.materialParams.z);
+	outputColor.a *= (1.0f - additivity);
+	if (!all(isfinite(outputColor)) || max(max(outputColor.r, max(outputColor.g, outputColor.b)), outputColor.a) < 1e-4f) {
+		discard;
 	}
 	return outputColor;
 }

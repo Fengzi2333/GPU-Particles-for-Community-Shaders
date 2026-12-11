@@ -1,4 +1,5 @@
 #include "GPUParticles/GPUParticles.hlsli"
+#include "GPUParticles/ParticleSceneLightContract.hlsli"
 #include "LightLimitFix/Common.hlsli"
 
 // GPU-only per-particle clustered light injection (F3 Phase 2).
@@ -8,7 +9,7 @@
 struct SceneLightEmitterEntry
 {
 	uint4 range;              // x = slotBase, y = quota, z = stride, w = workOffset
-	uint4 countsAndFlags;     // x = workCount, y = flags (bit0: InverseSquare, bit1: FadeInOut, bit2: UseColorCurve)
+	uint4 countsAndFlags;     // x = workCount, y = flags (bit0: InverseSquare, bit1: FadeInOut, bit2: UseColorCurve), z = emitChannelMask (8-bit)
 	float4 colorAndIntensity; // rgb = baseEmissive * tint, w = intensity
 	float4 radiusParams;      // x = radius (<=0 uses size*sizeCurve*radiusScale), y = radiusScale, z = maxDistSq, w = sizeBias
 	float4 falloffParams;     // x = fadeZoneOverride, y = fadeZoneBase
@@ -29,6 +30,7 @@ StructuredBuffer<SceneLightEmitterEntry> Entries : register(t1);
 
 RWStructuredBuffer<Light> OutLights : register(u0);
 RWStructuredBuffer<uint> OutTotalLightCount : register(u1);
+RWStructuredBuffer<GPUParticles_SceneLightOwner> OutLightOwners : register(u2);
 
 static const uint F3_FLAG_INVERSE_SQUARE = 1u << 0;
 static const uint F3_FLAG_FADE_IN_OUT = 1u << 1;
@@ -67,7 +69,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 	if (!all(isfinite(p.position)) || !all(isfinite(p.color)) ||
 	    !all(isfinite(p.life)) || !all(isfinite(p.maxLife)) || !all(isfinite(p.size)))
 		return;
-	if (p.life <= 0.0f || p.maxLife <= 0.0f || p.size <= 0.0f)
+	if (p.maxLife <= 0.0f || p.life >= p.maxLife || p.size <= 0.0f)
 		return;
 
 	const float3 relPos = p.position - EyePositionAndFadeStartSq.xyz;
@@ -79,7 +81,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 	if (maxDistSq > 0.0f && distSq > maxDistSq)
 		return;
 
-	const float age = saturate(1.0f - (p.life / p.maxLife));
+	const float age = saturate(p.life / p.maxLife);
 
 	float radius = entry.radiusParams.x;
 	if (radius <= 0.0f) {
@@ -167,4 +169,15 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 	light.shadowLightIndex = 0u;
 
 	OutLights[dstIdx] = light;
+
+	uint ownerCount = 0u, ownerStride = 0u;
+	OutLightOwners.GetDimensions(ownerCount, ownerStride);
+	if (dstIdx < ownerCount) {
+		GPUParticles_SceneLightOwner owner;
+		owner.emitterIndex = p.emitterIndex;
+		owner.particleSlot = slot;
+		owner.channelMask = entry.countsAndFlags.z & 0xFFu;
+		owner.flags = 0u;
+		OutLightOwners[dstIdx] = owner;
+	}
 }
