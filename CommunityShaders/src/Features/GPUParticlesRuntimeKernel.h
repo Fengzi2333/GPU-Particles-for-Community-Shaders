@@ -644,7 +644,15 @@ namespace GPUParticlesKernel
 		bool needsAsyncAsset = false;
 		SubpoolDemand subpoolDemand{};
 		ArchetypeDesc desc{};
+		/** @brief TriggerBurst's default size, from ComputeDefaultBurstCount. */
+		uint32_t defaultBurstCount = 0;
 	};
+
+	/** @brief TriggerBurst's default size: [Burst] Count, or 32 (the 1.36.0 size) when it is unset or 0, never more than MaxParticles. */
+	inline constexpr uint32_t ComputeDefaultBurstCount(uint32_t a_burstCount, uint32_t a_maxParticles) noexcept
+	{
+		return std::min(a_burstCount > 0 ? a_burstCount : 32u, a_maxParticles);
+	}
 
 	class ArchetypeRegistry
 	{
@@ -900,7 +908,8 @@ namespace GPUParticlesKernel
 		StopInstance,
 		EvictInstance,
 		StopByOwnerKey,
-		StopByTag
+		StopByTag,
+		TriggerBurstByTag
 	};
 
 	struct Command
@@ -910,10 +919,16 @@ namespace GPUParticlesKernel
 		SpawnRequest spawn{};
 		DynamicOverrides overrides{};
 		uint32_t burstCount = 0;
+		uint32_t defaultBursts = 0;
 		bool drain = true;
 		ActiveEffectKey ownerKey{};
 		TagKey tagKey{};
 	};
+
+	inline constexpr uint32_t SaturatingAdd(uint32_t a_left, uint32_t a_right) noexcept
+	{
+		return a_right > UINT32_MAX - a_left ? UINT32_MAX : a_left + a_right;
+	}
 
 	class CommandQueue
 	{
@@ -935,6 +950,35 @@ namespace GPUParticlesKernel
 		{
 			std::lock_guard lock(mutex_);
 			queue_.clear();
+		}
+
+		/** @brief Adds a by-tag burst, folded into a queued one for the same tag so repeated calls cannot grow the queue.
+		 * @param a_useDefault true: one burst of the instance's default size (ArchetypeSummary::defaultBurstCount), a_count ignored. */
+		void EnqueueBurstByTag(const TagKey& a_tagKey, uint32_t a_count, bool a_useDefault)
+		{
+			std::lock_guard lock(mutex_);
+			for (auto it = queue_.rbegin(); it != queue_.rend(); ++it) {
+				auto& queued = *it;
+				// A later Attach or Detach of this tag starts a new target, and a stop by token or owner may end this one:
+				// bursts before it stay apart.
+				if ((queued.kind == CommandKind::InitInstance && queued.spawn.hasTag && queued.spawn.tagKey == a_tagKey) ||
+					(queued.kind == CommandKind::StopByTag && queued.tagKey == a_tagKey) ||
+					queued.kind == CommandKind::StopInstance || queued.kind == CommandKind::EvictInstance || queued.kind == CommandKind::StopByOwnerKey)
+					break;
+				if (queued.kind == CommandKind::TriggerBurstByTag && queued.tagKey == a_tagKey) {
+					if (a_useDefault)
+						queued.defaultBursts = SaturatingAdd(queued.defaultBursts, 1u);
+					else
+						queued.burstCount = SaturatingAdd(queued.burstCount, a_count);
+					return;
+				}
+			}
+			Command cmd{};
+			cmd.kind = CommandKind::TriggerBurstByTag;
+			cmd.tagKey = a_tagKey;
+			cmd.burstCount = a_useDefault ? 0u : a_count;
+			cmd.defaultBursts = a_useDefault ? 1u : 0u;
+			queue_.push_back(std::move(cmd));
 		}
 
 	private:
@@ -986,6 +1030,7 @@ namespace GPUParticlesKernel
 		float drainRemaining = 0.0f;
 		float lifeMax = 1.0f;
 		float ribbonLifetime = 0.0f;
+		uint32_t defaultBurstCount = 0;
 		EmissionClockState emissionClock{};
 		float lastWorldPos[3] = { 0.0f, 0.0f, 0.0f };
 		bool hasLastWorldPos = false;
@@ -1195,6 +1240,13 @@ namespace GPUParticlesKernel
 			queue_.Enqueue(std::move(cmd));
 		}
 
+		/** @brief Queues a burst for the instance attached under a tag, resolved on the render thread.
+		 * @param a_useDefault true: one burst of that instance's default size (ArchetypeSummary::defaultBurstCount), a_count ignored. */
+		void EnqueueBurstByTag(const TagKey& a_tagKey, uint32_t a_count, bool a_useDefault)
+		{
+			queue_.EnqueueBurstByTag(a_tagKey, a_count, a_useDefault);
+		}
+
 		void OnMainMenuOpened()
 		{
 			ResetDynamicStateAndMarkWipe();
@@ -1231,7 +1283,7 @@ namespace GPUParticlesKernel
 					break;
 				case CommandKind::TriggerBurst:
 					if (auto* rec = FindActiveRecord(cmd.token)) {
-						rec->pendingBurstCount += cmd.burstCount;
+						rec->pendingBurstCount = SaturatingAdd(rec->pendingBurstCount, cmd.burstCount);
 					}
 					break;
 				case CommandKind::StopInstance:
@@ -1257,6 +1309,17 @@ namespace GPUParticlesKernel
 						auto& rec = instances_[it->second];
 						if (rec.state != InstanceState::Free && rec.state != InstanceState::Reaped) {
 							TransitionToStop(rec, cmd.drain, a_outClears);
+						}
+					}
+					break;
+				case CommandKind::TriggerBurstByTag:
+					if (const auto it = tagIndex_.find(cmd.tagKey); it != tagIndex_.end()) {
+						auto& rec = instances_[it->second];
+						// A preempted instance drains with its tag still indexed.
+						if (rec.state == InstanceState::Active || rec.state == InstanceState::PendingAsset) {
+							const uint64_t defaults = uint64_t(cmd.defaultBursts) * rec.defaultBurstCount;
+							rec.pendingBurstCount = SaturatingAdd(rec.pendingBurstCount, cmd.burstCount);
+							rec.pendingBurstCount = SaturatingAdd(rec.pendingBurstCount, static_cast<uint32_t>(std::min<uint64_t>(defaults, UINT32_MAX)));
 						}
 					}
 					break;
@@ -1605,6 +1668,7 @@ namespace GPUParticlesKernel
 			rec.ttlRemaining = a_cmd.spawn.durationSeconds;
 			rec.lifeMax = archetype->lifeMax;
 			rec.ribbonLifetime = archetype->ribbonLifetime;
+			rec.defaultBurstCount = archetype->defaultBurstCount;
 
 			if (rec.hasTag)
 				tagIndex_[rec.tagKey] = slot;
