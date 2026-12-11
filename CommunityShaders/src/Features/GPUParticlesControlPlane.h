@@ -334,8 +334,8 @@ bool GPUParticles::RegisterPapyrusFunctions(RE::BSScript::IVirtualMachine* a_vm)
 
 bool GPUParticles::ResolveDynamicHostPosition(const GPUParticlesKernel::InstanceRecord& a_rec, float3& a_outPos) const
 {
-	if (a_rec.hostKind == GPUParticlesKernel::HostKind::WorldPosition || a_rec.overrides.hasWorldPos) {
-		a_outPos = float3(a_rec.overrides.worldPos[0], a_rec.overrides.worldPos[1], a_rec.overrides.worldPos[2]);
+	if (const float* fixedPos = a_rec.FixedWorldPos()) {
+		a_outPos = float3(fixedPos[0], fixedPos[1], fixedPos[2]);
 		return true;
 	}
 	auto ref = GPUParticlesControlPlane::RawHandleToRef(a_rec.targetHandle);
