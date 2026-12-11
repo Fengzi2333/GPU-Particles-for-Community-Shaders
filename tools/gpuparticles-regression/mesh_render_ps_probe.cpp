@@ -74,8 +74,17 @@ int main(int argc,char**argv)try{
  reinterpret_cast<unsigned*>(&pointLight[4])[0]=1u<<11;
  auto pointLights=g.srv(pointLight.data(),1,80);srv=pointLights.Get();g.c->PSSetShaderResources(60,1,&srv);
  std::array<F,6>neutral{};auto neutralRoom=g.srv(neutral.data(),1,96);srv=neutralRoom.Get();g.c->PSSetShaderResources(64,1,&srv);g.c->PSSetShaderResources(63,1,&srv);
- std::array<F,12>pointConstants{};reinterpret_cast<unsigned*>(&pointConstants[11])[0]=1;
- auto pointCB=g.buffer(pointConstants.data(),192,D3D11_BIND_CONSTANT_BUFFER);b=pointCB.Get();g.c->PSSetConstantBuffers(7,1,&b);
+ std::array<F,13>pointConstants{};
+ reinterpret_cast<unsigned*>(&pointConstants[10])[3]=1;
+ reinterpret_cast<unsigned*>(&pointConstants[11])[0]=1;
+ reinterpret_cast<unsigned*>(&pointConstants[12])[0]=1;
+ std::array<F,5>dummyExtraLight{};
+ auto pointExtras=g.srv(dummyExtraLight.data(),1,80);srv=pointExtras.Get();g.c->PSSetShaderResources(66,1,&srv);
+ uint32_t totalCountVal=1;
+ auto pointTotal=g.srv(&totalCountVal,1,4);srv=pointTotal.Get();g.c->PSSetShaderResources(67,1,&srv);
+ struct Owner { uint32_t e,s; } dummyOwner{};
+ auto pointOwners=g.srv(&dummyOwner,1,8);srv=pointOwners.Get();g.c->PSSetShaderResources(68,1,&srv);
+ auto pointCB=g.buffer(pointConstants.data(),208,D3D11_BIND_CONSTANT_BUFFER);b=pointCB.Get();g.c->PSSetConstantBuffers(7,1,&b);
  lightPublication={17,7,0,0};g.c->UpdateSubresource(lightsCB.Get(),0,nullptr,&lightPublication,0,0);
  F pointPositive=draw();fixture[1].z=-fixture[1].z;F pointNegative=draw();record("point_normal_positive",pointPositive);record("point_normal_negative",pointNegative);
  require(std::max(luminance(pointPositive),luminance(pointNegative))>1e-5f,"Point L lost");require(std::min(luminance(pointPositive),luminance(pointNegative))<1e-6f,"Point normal direction ignored");
@@ -85,6 +94,6 @@ int main(int argc,char**argv)try{
  // At head-on N=V=L with dielectric F0=0 the specular/Fresnel lobe is zero,
  // so two identical lights must scale output by 2^1.6, NOT by 2.
  fixture[0].x=0;surface.parameters.w=0;updateSurface();feature[ll/4]=0;g.c->UpdateSubresource(featureCB.Get(),0,nullptr,feature.data(),0,0);
- F oneLegacy=draw();std::array<std::array<F,5>,2>twoLights{pointLight,pointLight};pointLights=g.srv(twoLights.data(),2,80);srv=pointLights.Get();g.c->PSSetShaderResources(60,1,&srv);reinterpret_cast<unsigned*>(&pointConstants[11])[0]=2;g.c->UpdateSubresource(pointCB.Get(),0,nullptr,pointConstants.data(),0,0);F twoLegacy=draw();record("LLoff_one_light",oneLegacy);record("LLoff_two_lights",twoLegacy);require(oneLegacy.x>1e-6f,"LLoff light missing");close(twoLegacy.x/oneLegacy.x,float(std::pow(2.,1.6)));close(twoLegacy.y/oneLegacy.y,float(std::pow(2.,1.6)));close(twoLegacy.z/oneLegacy.z,float(std::pow(2.,1.6)));
+ F oneLegacy=draw();std::array<std::array<F,5>,2>twoLights{pointLight,pointLight};pointLights=g.srv(twoLights.data(),2,80);srv=pointLights.Get();g.c->PSSetShaderResources(60,1,&srv);totalCountVal=2;pointTotal=g.srv(&totalCountVal,1,4);srv=pointTotal.Get();g.c->PSSetShaderResources(67,1,&srv);reinterpret_cast<unsigned*>(&pointConstants[10])[3]=2;reinterpret_cast<unsigned*>(&pointConstants[11])[0]=2;reinterpret_cast<unsigned*>(&pointConstants[12])[0]=2;g.c->UpdateSubresource(pointCB.Get(),0,nullptr,pointConstants.data(),0,0);F twoLegacy=draw();record("LLoff_one_light",oneLegacy);record("LLoff_two_lights",twoLegacy);require(oneLegacy.x>1e-6f,"LLoff light missing");close(twoLegacy.x/oneLegacy.x,float(std::pow(2.,1.6)));close(twoLegacy.y/oneLegacy.y,float(std::pow(2.,1.6)));close(twoLegacy.z/oneLegacy.z,float(std::pow(2.,1.6)));
  std::cout<<"MESH_RENDER_PS_WARP=PASS assertions="<<assertions<<" actual-PS unlit/independent-emission/coverage/full-generation/PBR-normal/metal/roughness/normalmap/missing-source\n";return 0;
 }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 2;}

@@ -53,6 +53,7 @@
 #include "ExponentialHeightFog.h"
 #include "InverseSquareLighting.h"
 #include "LightLimitFix.h"
+#include "LinearLighting.h"
 #include "ScreenSpaceShadows.h"
 #include "TerrainBlending.h"
 #include "TerrainShadows.h"
@@ -87,6 +88,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	DirectionalTransmittance,
 	EnableParticleSceneLighting,
 	MaxParticleSceneLights,
+	SceneProxyTemporalWeight,
 	EnableScreenSpaceBounce,
 	TransparentMotionVectors,
 	FrustumCulling,
@@ -108,6 +110,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	InjectX,
 	InjectY,
 	InjectZ,
+	DynamicSurfaceBounceSlots,
+	DynamicCollisionOverflowPolicy,
 	Attachments)
 
 namespace
@@ -870,19 +874,34 @@ void GPUParticles::LoadEmitters(bool a_reloadAssets)
 			summary.ribbonLifetime = emitter.ribbon.lifetime;
 			summary.defaultBurstCount = GPUParticlesKernel::ComputeDefaultBurstCount(emitter.burstCount, emitter.maxParticles);
 			summary.needsAsyncAsset = (emitter.renderMode == RenderMode::Volume || emitter.renderMode == RenderMode::Mesh);
-			if (emitter.renderMode == RenderMode::CrossBillboard)
+			if (emitter.renderMode == RenderMode::CrossBillboard) {
 				summary.subpoolDemand.crossSlots = emitter.maxParticles;
-			else if (emitter.renderMode == RenderMode::Ribbon)
+				summary.desc = { GPUParticlesKernel::SidecarKind::CrossState, 32u, std::max(1u, emitter.cross.planeCount), false, true };
+			} else if (emitter.renderMode == RenderMode::Ribbon) {
 				summary.subpoolDemand.ribbonStreams = 1u;
-			else if (emitter.renderMode == RenderMode::Mesh)
+				const bool isHistory = (emitter.ribbon.source == GPUParticlesRibbon::SourceKind::SourceHistory);
+				summary.desc = { isHistory ? GPUParticlesKernel::SidecarKind::None : GPUParticlesKernel::SidecarKind::RibbonChain,
+					isHistory ? 0u : 48u, emitter.ribbon.subdivisions, false, !isHistory };
+			} else if (emitter.renderMode == RenderMode::Mesh) {
 				summary.subpoolDemand.meshInstances = 1u;
-			if (emitter.contact.mode != GPUParticlesContact::Mode::Off)
+				summary.desc = { GPUParticlesKernel::SidecarKind::MeshState, 48u, 1u, emitter.blendMode == BlendMode::Opaque, true };
+			} else {
+				summary.desc = { GPUParticlesKernel::SidecarKind::None, 0u, 1u, false, true };
+			}
+			if ((emitter.contact.mode != GPUParticlesContact::Mode::Off) &&
+				(emitter.renderMode == RenderMode::Billboard ||
+				 emitter.renderMode == RenderMode::CrossBillboard ||
+				 emitter.renderMode == RenderMode::Mesh)) {
 				summary.subpoolDemand.surfaceBounceSlots = emitter.maxParticles;
+				summary.desc.defaultSimBackend = GPUParticlesKernel::SimBackend::CpuNativePick;
+			}
 			summaries.push_back(std::move(summary));
 		}
 		runtimeKernel.OnReloadEmitters(std::make_shared<const GPUParticlesKernel::ArchetypeRegistry>(std::move(summaries)));
 		if (a_reloadAssets)
 			LoadBindings();
+		else
+			ValidateContactBindingFeasibility();
 	}
 
 	// Re-resolve the panel's node attachments against the definitions that were just built.
@@ -1453,9 +1472,9 @@ void GPUParticles::LoadPointClouds()
 {
 	std::set<std::string> contactClouds;
 	uint32_t contactPointsAvailable = 1'000'000u;
-	if (nativeContactSlots != 0) {
+	if (nativeContactSlots != 0 || settings.DynamicSurfaceBounceSlots > 0u) {
 		for (const auto& emitter : emitters)
-			if (emitter.contactBase != UINT32_MAX && emitter.shape.type == ShapeType::PointCloud)
+			if (emitter.contact.mode != GPUParticlesContact::Mode::Off && emitter.shape.type == ShapeType::PointCloud)
 				contactClouds.insert(NormalizeAssetPath(emitter.shape.cloudPath));
 		for (const auto& [key, asset] : pointClouds)
 			contactPointsAvailable -= std::min(contactPointsAvailable, static_cast<uint32_t>(asset.contactPoints.size()));
@@ -1496,7 +1515,7 @@ void GPUParticles::LoadPointClouds()
 
 		emitter.shape.pointCloud = existing->second.buffer.get();
 		emitter.shape.pointCount = existing->second.count;
-		if (emitter.contactBase != UINT32_MAX) {
+		if (emitter.contact.mode != GPUParticlesContact::Mode::Off && emitter.shape.type == ShapeType::PointCloud) {
 			emitter.shape.contactPoints = existing->second.contactPoints;
 			if (emitter.shape.contactPoints.empty())
 				logger::warn("[GPUParticles Contact] '{}' unavailable: PointCloud CPU mirror not admitted", emitter.fileName);
@@ -1698,6 +1717,12 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	} else {
 		WarnUnimplementedValue(parsed.name, "Emitter", "BlendMode", blendMode, "Additive");
 		parsed.blendMode = BlendMode::Additive;
+	}
+	parsed.additivity = (parsed.blendMode == BlendMode::Additive) ? 1.0f : 0.0f;
+	if (parsed.blendMode != BlendMode::Opaque) {
+		if (const char* addRaw = ini.GetValue("Appearance", "Additivity", nullptr); addRaw && addRaw[0] != '\0') {
+			parsed.additivity = std::clamp(GetIniFloat(ini, "Appearance", "Additivity", parsed.additivity), 0.0f, 1.0f);
+		}
 	}
 
 	const std::string renderMode = GetIniString(ini, "Emitter", "RenderMode", "Billboard");
@@ -2005,6 +2030,16 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 		const std::string key = "Size" + std::to_string(i);
 		parsed.sizeKeys[i] = GetIniFloat(ini, "Appearance", key.c_str(), parsed.sizeKeys[i]);
 	}
+	if (const char* sizeJitterVal = ini.GetValue("Appearance", "SizeJitter")) {
+		if (EqualsIgnoreCase(sizeJitterVal, "true") || EqualsIgnoreCase(sizeJitterVal, "on") || EqualsIgnoreCase(sizeJitterVal, "1")) {
+			parsed.sizeJitter = true;
+		} else if (EqualsIgnoreCase(sizeJitterVal, "false") || EqualsIgnoreCase(sizeJitterVal, "off") || EqualsIgnoreCase(sizeJitterVal, "0")) {
+			parsed.sizeJitter = false;
+		} else {
+			logger::warn("[GPU Particles] Emitter '{}': [Appearance] SizeJitter='{}' must be true/false/on/off/1/0; using true", parsed.fileName, sizeJitterVal);
+		}
+	}
+	parsed.sizeJitterRange = std::clamp(GetIniFloat(ini, "Appearance", "SizeJitterRange", parsed.sizeJitterRange), 0.0f, 0.99f);
 	// Soft particles. Both default to 0, which keeps an INI that predates them
 	// on the old hard edged look.
 	parsed.softness = std::max(GetIniFloat(ini, "Appearance", "Softness", parsed.softness), 0.0f);
@@ -2049,6 +2084,95 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	parsed.sceneLight.lightSize = std::clamp(GetIniFloat(ini, "Lighting", "LightSize", parsed.sceneLight.lightSize), 0.01f, 50.0f);
 	parsed.sceneLight.fadeZoneOverride = std::max(GetIniFloat(ini, "Lighting", "LightFadeZone", parsed.sceneLight.fadeZoneOverride), 0.0f);
 	parsed.sceneLight.sizeBiasOverride = std::max(GetIniFloat(ini, "Lighting", "LightSizeBias", parsed.sceneLight.sizeBiasOverride), 0.0f);
+	auto stripInlineCommentAndTrim = [](const char* val) -> std::string {
+		if (!val) return {};
+		std::string s(val);
+		if (const size_t commentPos = s.find_first_of(";#"); commentPos != std::string::npos)
+			s.erase(commentPos);
+		const size_t trimBegin = s.find_first_not_of(" \t\r\n");
+		if (trimBegin == std::string::npos) return {};
+		const size_t trimEnd = s.find_last_not_of(" \t\r\n");
+		return s.substr(trimBegin, trimEnd - trimBegin + 1);
+	};
+	if (const char* receiveValRaw = ini.GetValue("Lighting", "ReceiveParticleLights")) {
+		const std::string receiveVal = stripInlineCommentAndTrim(receiveValRaw);
+		if (!receiveVal.empty()) {
+			if (EqualsIgnoreCase(receiveVal.c_str(), "OtherEmitters") || EqualsIgnoreCase(receiveVal.c_str(), "Other")) {
+				parsed.sceneLight.receiveParticleLights = 0u;
+			} else if (EqualsIgnoreCase(receiveVal.c_str(), "All")) {
+				parsed.sceneLight.receiveParticleLights = 1u;
+			} else if (EqualsIgnoreCase(receiveVal.c_str(), "Off") || EqualsIgnoreCase(receiveVal.c_str(), "None") || EqualsIgnoreCase(receiveVal.c_str(), "false") || EqualsIgnoreCase(receiveVal.c_str(), "0")) {
+				parsed.sceneLight.receiveParticleLights = 2u;
+			} else {
+				logger::warn("[GPU Particles] Emitter '{}': [Lighting] ReceiveParticleLights='{}' must be OtherEmitters, All, or Off; using OtherEmitters", parsed.fileName, receiveValRaw);
+				parsed.sceneLight.receiveParticleLights = 0u;
+			}
+		}
+	}
+	auto parseMask = [&](const char* val, uint32_t fallback, const char* keyName) -> uint32_t {
+		const std::string cleaned = stripInlineCommentAndTrim(val);
+		if (cleaned.empty()) return fallback;
+		uint32_t mask = 0u;
+		size_t pos = 0;
+		while (pos < cleaned.size()) {
+			size_t sep = cleaned.find_first_of("|,+", pos);
+			if (sep == std::string::npos) sep = cleaned.size();
+			std::string tok = cleaned.substr(pos, sep - pos);
+			const size_t tFirst = tok.find_first_not_of(" \t\r\n");
+			if (tFirst != std::string::npos) {
+				const size_t tLast = tok.find_last_not_of(" \t\r\n");
+				tok = tok.substr(tFirst, tLast - tFirst + 1);
+				if (EqualsIgnoreCase(tok.c_str(), "all")) mask |= 0xFFu;
+				else if (EqualsIgnoreCase(tok.c_str(), "none") || EqualsIgnoreCase(tok.c_str(), "off")) mask |= 0x00u;
+				else if (EqualsIgnoreCase(tok.c_str(), "point") || EqualsIgnoreCase(tok.c_str(), "engine") || EqualsIgnoreCase(tok.c_str(), "scene")) mask |= 0x01u;
+				else if (EqualsIgnoreCase(tok.c_str(), "particle") || EqualsIgnoreCase(tok.c_str(), "default")) mask |= 0x02u;
+				else if (EqualsIgnoreCase(tok.c_str(), "fire") || EqualsIgnoreCase(tok.c_str(), "custom1") || EqualsIgnoreCase(tok.c_str(), "ch2")) mask |= 0x04u;
+				else if (EqualsIgnoreCase(tok.c_str(), "frost") || EqualsIgnoreCase(tok.c_str(), "custom2") || EqualsIgnoreCase(tok.c_str(), "ch3")) mask |= 0x08u;
+				else if (EqualsIgnoreCase(tok.c_str(), "magic") || EqualsIgnoreCase(tok.c_str(), "custom3") || EqualsIgnoreCase(tok.c_str(), "ch4")) mask |= 0x10u;
+				else if (EqualsIgnoreCase(tok.c_str(), "custom4") || EqualsIgnoreCase(tok.c_str(), "ch5")) mask |= 0x20u;
+				else if (EqualsIgnoreCase(tok.c_str(), "custom5") || EqualsIgnoreCase(tok.c_str(), "ch6")) mask |= 0x40u;
+				else if (EqualsIgnoreCase(tok.c_str(), "custom6") || EqualsIgnoreCase(tok.c_str(), "ch7")) mask |= 0x80u;
+				else {
+					char* end = nullptr;
+					errno = 0;
+					unsigned long parsedNum = std::strtoul(tok.c_str(), &end, 0);
+					if (end != tok.c_str() && *end == '\0' && errno != ERANGE && parsedNum <= 0xFFul) {
+						mask |= static_cast<uint32_t>(parsedNum);
+					} else {
+						logger::warn("[GPU Particles] Emitter '{}': [Lighting] {} token '{}' invalid (expected channel name, 0..255, or 0x00..0xFF); using 0x{:02X}", parsed.fileName, keyName, tok, fallback);
+						return fallback;
+					}
+				}
+			}
+			pos = sep + 1;
+		}
+		return mask & 0xFFu;
+	};
+	parsed.sceneLight.emitLightChannel = parseMask(ini.GetValue("Lighting", "EmitLightChannel"), parsed.sceneLight.emitLightChannel, "EmitLightChannel");
+	parsed.sceneLight.receiveLightMask = parseMask(ini.GetValue("Lighting", "ReceiveLightMask"), parsed.sceneLight.receiveLightMask, "ReceiveLightMask");
+	if (const char* cacheValRaw = ini.GetValue("Lighting", "LightCacheMode")) {
+		const std::string cacheVal = stripInlineCommentAndTrim(cacheValRaw);
+		if (!cacheVal.empty()) {
+			if (EqualsIgnoreCase(cacheVal.c_str(), "Auto")) {
+				parsed.sceneLight.lightCacheMode = 0u;
+			} else if (EqualsIgnoreCase(cacheVal.c_str(), "FrustumProxy") || EqualsIgnoreCase(cacheVal.c_str(), "Proxy")) {
+				parsed.sceneLight.lightCacheMode = 1u;
+			} else if (EqualsIgnoreCase(cacheVal.c_str(), "VertexDirect") || EqualsIgnoreCase(cacheVal.c_str(), "Vertex")) {
+				parsed.sceneLight.lightCacheMode = 2u;
+			} else if (EqualsIgnoreCase(cacheVal.c_str(), "LocalAtlas") || EqualsIgnoreCase(cacheVal.c_str(), "Atlas")) {
+				parsed.sceneLight.lightCacheMode = 3u;
+			} else {
+				logger::warn("[GPU Particles] Emitter '{}': [Lighting] LightCacheMode='{}' invalid; using Auto", parsed.fileName, cacheValRaw);
+				parsed.sceneLight.lightCacheMode = 0u;
+			}
+		}
+	}
+	if (const char* wrapVal = ini.GetValue("Lighting", "DirWrap")) {
+		parsed.sceneLight.dirWrap = std::clamp(GetIniFloat(ini, "Lighting", "DirWrap", parsed.sceneLight.dirWrap), 0.0f, 1.0f);
+	} else if (const char* normalWrapVal = ini.GetValue("Lighting", "PointNormalWrap")) {
+		(void)normalWrapVal;
+		parsed.sceneLight.dirWrap = std::clamp(GetIniFloat(ini, "Lighting", "PointNormalWrap", parsed.sceneLight.dirWrap), 0.0f, 1.0f);
+	}
 
 	if (const char* value = ini.GetValue("Shape", "Position"))
 		ParseFloat3(value, parsed.position);
@@ -2556,6 +2680,51 @@ float3 GPUParticles::ResolveWorldOrigin(const EmitterDefinition& a_definition) c
  * built a backlog has that backlog dropped rather than queued, while the fraction
  * belonging to the current schedule survives.
  */
+GPUParticles::EmissionScheduleResult GPUParticles::AdvanceEmissionSchedule(
+	const EmitterDefinition& a_definition,
+	GPUParticlesKernel::EmissionClockState& a_clock,
+	float a_deltaTime,
+	float a_travelDistance,
+	float a_surfaceArea,
+	float a_rateScale,
+	uint32_t a_logicalQuota,
+	uint64_t a_manualBurstParticles) noexcept
+{
+	EmissionScheduleResult result{};
+	if (a_logicalQuota == 0)
+		return result;
+
+	const float rateScale = std::max(a_rateScale, 0.0f);
+	if (a_deltaTime > 0.0f)
+		a_clock.accumulator += std::max(a_definition.spawnRate, 0.0f) * rateScale * a_deltaTime;
+	if (a_deltaTime > 0.0f && a_surfaceArea > 0.0f && a_definition.spawnRateArea > 0.0f)
+		a_clock.accumulator += a_definition.spawnRateArea * a_surfaceArea * rateScale * a_deltaTime;
+	if (a_travelDistance > 0.0f)
+		a_clock.accumulator += std::max(a_definition.spawnRateDistance, 0.0f) * rateScale * a_travelDistance;
+
+	const float whole = std::floor(a_clock.accumulator);
+	a_clock.accumulator -= whole;
+	const uint32_t capped = static_cast<uint32_t>(std::min(whole, static_cast<float>(a_definition.maxSpawnPerFrame)));
+	result.rateCount = std::min(capped, a_logicalQuota);
+
+	if (a_definition.burstCount > 0 && a_deltaTime > 0.0f &&
+		(a_definition.burstCycles < 0 || a_clock.burstsFired < a_definition.burstCycles)) {
+		a_clock.burstTimer -= a_deltaTime;
+		if (a_clock.burstTimer <= 0.0f) {
+			a_clock.burstTimer += a_definition.burstInterval;
+			if (a_clock.burstTimer <= 0.0f)
+				a_clock.burstTimer = a_definition.burstInterval;
+			a_clock.burstsFired++;
+			result.autoBurst = a_definition.burstCount;
+		}
+	}
+
+	result.manualBurst = a_manualBurstParticles;
+	const uint64_t requested = static_cast<uint64_t>(result.rateCount) + static_cast<uint64_t>(result.autoBurst) + result.manualBurst;
+	result.totalSpawnCount = static_cast<uint32_t>(std::min<uint64_t>(requested, a_logicalQuota));
+	return result;
+}
+
 uint32_t GPUParticles::ComputeSpawnCount(EmitterDefinition& a_definition, float a_deltaTime, float a_travelDistance, uint32_t a_totalSlots, float a_surfaceArea) const
 {
 	if (a_totalSlots == 0)
@@ -2761,6 +2930,7 @@ GPUParticles::EmitterData GPUParticles::BuildEmitterData(const EmitterDefinition
 		data.sizeKeys[i] = float4(a_definition.sizeKeys[i] * settings.Scale, 0.0f, 0.0f, 0.0f);
 		data.colorKeys[i] = a_definition.colorKeys[i];
 	}
+	data.sizeKeys[0].y = a_definition.sizeJitter ? std::clamp(a_definition.sizeJitterRange, 0.0f, 0.99f) : 0.0f;
 	data.speedMinMax = float2(a_definition.speedMin, a_definition.speedMax);
 	// The GPU only cares about the slots this emitter actually owns, which is the
 	// quota the first come, first served pass in LoadEmitters() assigned, not the raw
@@ -2803,7 +2973,9 @@ GPUParticles::EmitterData GPUParticles::BuildEmitterData(const EmitterDefinition
 	// several emitters share one histogram and one set of per bin counters,
 	// and therefore lets a whole group be sorted as one list
 	// (docs/design/depth-sorting.md).
-	data.groupParams = uint4(a_definition.groupEntryBase, 0u, 0u, 0u);
+	const uint32_t sortEntries = EmitterSortEntryCount(a_definition);
+	const uint32_t crossPlanes = a_definition.renderMode == RenderMode::CrossBillboard ? std::max(1u, a_definition.cross.planeCount) : 0u;
+	data.groupParams = uint4(a_definition.groupEntryBase, sortEntries, crossPlanes, kMaxSortPrimitives);
 	return data;
 }
 
@@ -2826,12 +2998,27 @@ bool GPUParticles::EmitterOccluded(const EmitterDefinition& a_definition) const
 	}
 }
 
+uint32_t GPUParticles::EmitterSortEntryCount(const EmitterDefinition& a_definition) const
+{
+	if (a_definition.renderMode == RenderMode::Ribbon) {
+		return a_definition.ribbonDense < ribbonRuntime.flows.size() ?
+			ribbonRuntime.flows[a_definition.ribbonDense].data.ranges.y * a_definition.ribbon.subdivisions :
+			0u;
+	}
+	if (a_definition.renderMode == RenderMode::CrossBillboard) {
+		const uint64_t expanded = uint64_t(a_definition.quota) * std::max(1u, a_definition.cross.planeCount);
+		return static_cast<uint32_t>(std::min<uint64_t>(expanded, kMaxSortPrimitives));
+	}
+	return a_definition.quota;
+}
+
 /**
  * @brief Rebuilds the render groups from the current emitters.
- * @details Alpha, Premultiplied and Premult all resolve to the same blend state.
+ * @details Additive, Alpha, Premultiplied and Premult all resolve to the unified PMA blend state.
  * There is one sorted group per effective depth state. All its emitters share
  * a histogram and a sorted list, with groupEntryBase locating each input range.
- * Additive, Opaque and Volume keep their separate draw paths.
+ * Phase 2 expands CrossBillboard into per-plane VisiblePrimitive entries so planeBudget stays 1.
+ * Opaque and Volume keep their separate draw paths.
  */
 void GPUParticles::BuildRenderGroups()
 {
@@ -2840,12 +3027,12 @@ void GPUParticles::BuildRenderGroups()
 	for (size_t index = 0; index < emitters.size(); ++index) {
 		auto& emitter = emitters[index];
 		emitter.groupEntryBase = 0;
-		if (emitter.blendMode != BlendMode::Alpha || emitter.volume)
+		if (!IsUnifiedSortedEmitter(emitter))
 			continue;
 		const bool ribbon = emitter.renderMode == RenderMode::Ribbon;
 		if (ribbon && (!ribbonConsumer.ready || !settings.DepthSort || !sortBuildCS || !sortHistogramCS || !sortScanCS || !sortScatterCS || !renderPS || !premultipliedBlendState || emitter.ribbonDense >= ribbonRuntime.flows.size()))
 			continue;
-		const uint32_t entries = ribbon ? ribbonRuntime.flows[emitter.ribbonDense].data.ranges.y * emitter.ribbon.subdivisions : emitter.quota;
+		const uint32_t entries = EmitterSortEntryCount(emitter);
 		if (entries == 0 ||
 			(emitter.renderMode == RenderMode::Mesh && (!MeshReady(static_cast<uint32_t>(index)) || !meshRuntime->groupAdmission || !settings.DepthSort)) ||
 			(emitter.renderMode == RenderMode::CrossBillboard && !CrossReady()))
@@ -2857,22 +3044,127 @@ void GPUParticles::BuildRenderGroups()
 		RenderGroup& target = group != renderGroups.end() ? *group : renderGroups.emplace_back();
 		target.occlude = occlude;
 
-		// Both particle slots and Ribbon segments reserve a contiguous input range.
-		emitter.groupEntryBase = target.totalEntries;
+		if (uint64_t(target.totalEntries) + entries > kMaxSortPrimitives) {
+			static uint32_t lastWarnFrame = UINT32_MAX;
+			const uint32_t currentFrame = globals::state ? globals::state->frameCount : 0u;
+			if (lastWarnFrame == UINT32_MAX || currentFrame - lastWarnFrame >= 300u) {
+				lastWarnFrame = currentFrame;
+				logger::warn("[GPU Particles] Render group primitive budget {} exceeded by emitter '{}' (+{} entries); clamping emitter out of sorted group",
+					kMaxSortPrimitives, emitter.name, entries);
+			}
+			continue;
+		}
+
+		// Particle slots, per-plane CrossBillboard primitives and Ribbon segments reserve a contiguous range.
+		const uint32_t entryStart = target.totalEntries;
+		emitter.groupEntryBase = entryStart;
 		target.totalEntries += entries;
-		const uint32_t planes = emitter.renderMode == RenderMode::CrossBillboard ? emitter.cross.planeCount : 1u;
-		target.planeBudget = std::max(target.planeBudget, planes);
-		target.effectivePlanes += uint64_t(entries) * planes;
+		if (!ribbon) {
+			GPUParticlesBatch::SortWorkSpan span{};
+			span.entryStart = entryStart;
+			span.entryEnd = target.totalEntries;
+			span.slotBase = emitter.slotBase;
+			span.maxParticles = emitter.quota;
+			span.crossPlanes = emitter.renderMode == RenderMode::CrossBillboard ? std::max(1u, emitter.cross.planeCount) : 0u;
+			target.batchedSpans.push_back(span);
+		}
+		target.planeBudget = 1u;
+		target.effectivePlanes += entries;
 		target.hasCross = target.hasCross || emitter.renderMode == RenderMode::CrossBillboard;
 		target.hasRibbon = target.hasRibbon || ribbon;
 		target.hasMesh = target.hasMesh || emitter.renderMode == RenderMode::Mesh;
-		target.meshTriangles += uint64_t(entries) * (emitter.renderMode == RenderMode::Mesh ? meshRuntime->drawRows[index].y : 2u * planes);
+		target.meshTriangles += uint64_t(entries) * (emitter.renderMode == RenderMode::Mesh ? meshRuntime->drawRows[index].y : 2u);
 		target.emitters.push_back(static_cast<uint32_t>(index));
 	}
-	for(auto& group:renderGroups)if(!group.hasMesh && group.hasRibbon && uint64_t(group.totalEntries)*group.planeBudget>16777216ull){
-		std::erase_if(group.emitters,[&](uint32_t index){return emitters[index].renderMode==RenderMode::Ribbon;});
-		group.totalEntries=0;group.effectivePlanes=0;group.hasRibbon=false;
-		for(auto index:group.emitters){auto& definition=emitters[index];definition.groupEntryBase=group.totalEntries;group.totalEntries+=definition.quota;group.effectivePlanes+=uint64_t(definition.quota)*(definition.renderMode==RenderMode::CrossBillboard?definition.cross.planeCount:1u);}
+
+	// Merge dynamic runtime instances into unified sorted render groups (Billboard, CrossBillboard, transparent Mesh, Ribbon).
+	for (const auto& participant : dynamicRenderParticipants) {
+		if (participant.renderMode == static_cast<uint32_t>(RenderMode::Volume) || participant.isOpaque)
+			continue;
+		const bool isRibbon = participant.renderMode == static_cast<uint32_t>(RenderMode::Ribbon);
+		const bool isHistoryRibbon = isRibbon && ribbonConsumer.ready &&
+			participant.ribbonDense < ribbonRuntime.flows.size() &&
+			ribbonRuntime.flows[participant.ribbonDense].data.mode.x == 0u &&
+			participant.ribbonEntries > 0u;
+		if (!isHistoryRibbon && (participant.quota == 0 || participant.slotBase == UINT32_MAX))
+			continue;
+		if (isRibbon && (!ribbonConsumer.ready || participant.ribbonDense >= ribbonRuntime.flows.size() || participant.ribbonEntries == 0u))
+			continue;
+		const bool isCross = participant.crossPlanes > 0u && participant.sidecarSlabBase != GPUParticlesBatch::kSlabMetaNoSidecar && CrossReady();
+		if (participant.renderMode == static_cast<uint32_t>(RenderMode::CrossBillboard) && !isCross)
+			continue;
+		const bool isMesh = participant.renderMode == static_cast<uint32_t>(RenderMode::Mesh) &&
+			participant.meshTriangles > 0u &&
+			participant.sidecarSlabBase != GPUParticlesBatch::kSlabMetaNoSidecar &&
+			MeshReady(participant.presetEmitterIndex);
+		if (participant.renderMode == static_cast<uint32_t>(RenderMode::Mesh) && !isMesh)
+			continue;
+		const uint32_t entries = isRibbon
+			? participant.ribbonEntries
+			: (isCross
+				? static_cast<uint32_t>(std::min<uint64_t>(uint64_t(participant.quota) * participant.crossPlanes, kMaxSortPrimitives))
+				: participant.quota);
+		if (entries == 0)
+			continue;
+		const auto group = std::find_if(renderGroups.begin(), renderGroups.end(),
+			[occlude = participant.occlude](const RenderGroup& candidate) {
+				return candidate.occlude == occlude;
+			});
+		RenderGroup& target = group != renderGroups.end() ? *group : renderGroups.emplace_back();
+		target.occlude = participant.occlude;
+
+		if (uint64_t(target.totalEntries) + entries > kMaxSortPrimitives) {
+			static uint32_t lastDynWarnFrame = UINT32_MAX;
+			const uint32_t currentFrame = globals::state ? globals::state->frameCount : 0u;
+			if (lastDynWarnFrame == UINT32_MAX || currentFrame - lastDynWarnFrame >= 300u) {
+				lastDynWarnFrame = currentFrame;
+				logger::warn("[GPU Particles] Render group primitive budget {} exceeded by dynamic instance {} (+{} entries); skipping",
+					kMaxSortPrimitives, participant.globalInstanceId, entries);
+			}
+			continue;
+		}
+		const uint64_t triAdd = uint64_t(entries) * (isMesh ? participant.meshTriangles : 2u);
+		if ((target.hasMesh || isMesh) && meshRuntime &&
+			(target.totalEntries + entries > meshRuntime->bridgeEntries ||
+			 target.meshTriangles + triAdd > meshRuntime->bridgeTriangles)) {
+			static uint32_t lastMeshBudgetWarnFrame = UINT32_MAX;
+			const uint32_t currentFrame = globals::state ? globals::state->frameCount : 0u;
+			if (lastMeshBudgetWarnFrame == UINT32_MAX || currentFrame - lastMeshBudgetWarnFrame >= 300u) {
+				lastMeshBudgetWarnFrame = currentFrame;
+				logger::warn("[GPU Particles] Dynamic instance {} skipped by Mesh bridge budget: entries={}/{} triAdd={} tri={}/{}",
+					participant.globalInstanceId, target.totalEntries + entries, meshRuntime->bridgeEntries,
+					triAdd, target.meshTriangles + triAdd, meshRuntime->bridgeTriangles);
+			}
+			continue;
+		}
+
+		if (isRibbon) {
+			const uint32_t dynIdx = participant.ribbonDense - ribbonRuntime.staticFlowCount;
+			if (dynIdx < ribbonRuntime.dynamicBindings.size())
+				ribbonRuntime.dynamicBindings[dynIdx].groupEntryBase = target.totalEntries;
+			target.dynamicRibbonSpans.push_back({ participant.ribbonDense, target.totalEntries, entries, participant.globalInstanceId });
+			target.totalEntries += entries;
+			target.planeBudget = 1u;
+			target.effectivePlanes += entries;
+			target.hasRibbon = true;
+			target.meshTriangles += triAdd;
+			target.hasDynamic = true;
+		} else {
+			GPUParticlesBatch::SortWorkSpan span{};
+			span.entryStart = target.totalEntries;
+			span.entryEnd = target.totalEntries + entries;
+			span.slotBase = participant.slotBase;
+			span.maxParticles = participant.quota;
+			span.crossPlanes = isCross ? participant.crossPlanes : 0u;
+			target.totalEntries = span.entryEnd;
+			target.batchedSpans.push_back(span);
+			target.planeBudget = 1u;
+			target.effectivePlanes += entries;
+			target.hasCross = target.hasCross || isCross;
+			target.hasMesh = target.hasMesh || isMesh;
+			target.meshTriangles += triAdd;
+			target.hasDynamic = true;
+		}
 	}
 }
 
@@ -2905,11 +3197,21 @@ void GPUParticles::BuildEmitterRenderData()
 		data.softParams = float4(definition.softness, definition.softenNearFade, 0.0f, 0.0f);
 		data.slotParams = uint4(definition.textureIndex, index, definition.slotBase, definition.quota);
 		data.uvScale = float4(definition.uvScale.x, definition.uvScale.y, 0.0f, 0.0f);
+		data.lightParams = float4(0.0f, 0.0f,
+			EmitterDefinition::PackLightControlPayload(
+				definition.sceneLight.receiveParticleLights,
+				definition.sceneLight.lightCacheMode,
+				definition.sceneLight.emitLight,
+				definition.renderMode == RenderMode::Mesh,
+				definition.litAmount > 0.0f,
+				definition.sceneLight.receiveLightMask),
+			0.0f);
 		const auto& material = definition.material;
 		data.materialBaseOpacity = float4(material.baseColor[0], material.baseColor[1], material.baseColor[2], material.opacity);
 		data.materialEmission = float4(material.emissionColor[0], material.emissionColor[1], material.emissionColor[2], material.emissionStrength);
 		data.materialParams = float4(material.opticalDepth,
-			static_cast<float>(GPUParticlesMaterial::SourceFlags(material, definition.textureIndex != kNoTexture)), 0, 0);
+			static_cast<float>(GPUParticlesMaterial::SourceFlags(material, definition.textureIndex != kNoTexture)),
+			definition.additivity, definition.sceneLight.dirWrap);
 		const auto& indices = definition.materialTextureIndices;
 		data.materialTextureIndices = uint4(indices[0], indices[1], indices[2], indices[3]);
 	}
@@ -2944,9 +3246,24 @@ void GPUParticles::PreparePhysicalInputs()
 			if (definition.volume && definition.quota > 0)
 				requests.push_back({ definition.volumeAsset, index, definition.slotBase, definition.quota, EmitterOccluded(definition) });
 			if (wantsTransmittance && !definition.volume &&
+				definition.additivity < 0.999f &&
 				GPUParticlesShadows::Classify(definition.castShadows, definition.volume, definition.renderMode == RenderMode::Mesh,
 					definition.blendMode == BlendMode::Opaque) == GPUParticlesShadows::Route::Transmittance &&
 				(definition.quota || definition.renderMode == RenderMode::Ribbon) &&
+				(definition.material.opticalDepth > 0 || definition.materialTextureIndices[2] != kNoTexture))
+				wantsSurface = true;
+		}
+		for (const auto& participant : dynamicRenderParticipants) {
+			if (participant.quota == 0 || participant.slotBase == UINT32_MAX || participant.presetEmitterIndex >= emitters.size())
+				continue;
+			const auto& definition = emitters[participant.presetEmitterIndex];
+			if (definition.volume)
+				requests.push_back({ definition.volumeAsset, participant.globalInstanceId, participant.slotBase, participant.quota, participant.occlude });
+			if (wantsTransmittance && !definition.volume &&
+				definition.additivity < 0.999f &&
+				GPUParticlesShadows::Classify(definition.castShadows, definition.volume, definition.renderMode == RenderMode::Mesh,
+					definition.blendMode == BlendMode::Opaque) == GPUParticlesShadows::Route::Transmittance &&
+				(participant.quota > 0 || (definition.renderMode == RenderMode::Ribbon && participant.ribbonDense < ribbonRuntime.flows.size())) &&
 				(definition.material.opticalDepth > 0 || definition.materialTextureIndices[2] != kNoTexture))
 				wantsSurface = true;
 		}
@@ -2961,21 +3278,19 @@ void GPUParticles::PreparePhysicalInputs()
 		if ((!assets.density || !assets.metadata || !assets.count) && !wantsSurface) return;
 		BuildEmitterRenderData();
 		const auto count = static_cast<uint32_t>(emitterRenderDataScratch.size());
-		if (!physicalMaterialBuffer || physicalMaterialCapacity != count) {
-			D3D11_BUFFER_DESC desc{};
-			desc.Usage = D3D11_USAGE_DYNAMIC; desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE; desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-			desc.StructureByteStride = sizeof(EmitterRenderData); desc.ByteWidth = sizeof(EmitterRenderData) * count;
-			physicalMaterialBuffer = eastl::make_unique<StructuredBuffer>(desc, count, "GPUParticles::PhysicalMaterials");
-			physicalMaterialBuffer->CreateSRV(); physicalMaterialCapacity = count;
-		}
-		physicalMaterialBuffer->Update(emitterRenderDataScratch.data(), count * sizeof(EmitterRenderData));
+		if (!GPUParticlesBatch::EnsureDynamicStructuredBuffer<EmitterRenderData>(
+				physicalMaterialBuffer, physicalMaterialCapacity, count, "GPUParticles::PhysicalMaterials", 1u, true))
+			return;
+		GPUParticlesBatch::UploadDynamicStructuredBuffer<EmitterRenderData>(
+			*physicalMaterialBuffer,
+			std::span<const EmitterRenderData>(emitterRenderDataScratch.data(), count),
+			GPUParticlesBatch::DynamicTailPolicy::LeaveUninitialized);
 		physicalMaterialScratch = emitterRenderDataScratch;
 		PhysicalInputs prepared;
 		prepared.frame = state.frame; prepared.particleGeneration = state.generation;
 		prepared.materialGeneration = ++physicalMaterialGeneration;
 		prepared.assets = std::move(assets);
-		prepared.materials.copy_from(physicalMaterialBuffer->SRV());
+		prepared.materials.copy_from(physicalMaterialBuffer->srv.get());
 		if (emitterTextureArray) prepared.preparedTextures = emitterTextureArray->srv;
 		for (uint32_t i = 0; i < 4; ++i)
 			if (materialTextureArrays[i]) prepared.materialTextures[i] = materialTextureArrays[i]->srv;
@@ -3007,86 +3322,155 @@ bool GPUParticles::IsPhysicalInputsCurrent(const PhysicalInputs& inputs) const
 		inputs.materials.get() == current.materials.get();
 }
 
-void GPUParticles::UploadEmitterRenderData(const ParticleLighting::Frame& frame)
+void GPUParticles::UpdateSlabMetaTable()
 {
-	const uint32_t count = static_cast<uint32_t>(emitters.size());
-	if (count == 0)
+	if (!globals::d3d::device)
 		return;
 
-	// The buffer is sized by the emitter count, which only changes when the emitters
-	// are (re)loaded. StructuredBuffer::Update copies the buffer's full byte width,
-	// so the staging array has to be exactly as long as the buffer.
-	if (!emitterRenderDataBuffer || renderDataCapacity != count) {
-		D3D11_BUFFER_DESC desc{};
-		// D3D11_USAGE_DYNAMIC with CPU access, because StructuredBuffer::Update
-		// opens the buffer with Map(D3D11_MAP_WRITE_DISCARD), and D3D11 only lets
-		// that map succeed on a buffer that was created for the CPU to write. A
-		// D3D11_USAGE_DEFAULT buffer answers the map with E_INVALIDARG, the call
-		// throws, and the throw leaves Draw() - which has no handler around it - and
-		// takes the game down with it (docs/issues/texture-array.md).
-		desc.Usage = D3D11_USAGE_DYNAMIC;
-		desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-		desc.StructureByteStride = sizeof(EmitterRenderData);
-		desc.ByteWidth = sizeof(EmitterRenderData) * count;
+	const uint32_t poolSlots = std::max(bufferCapacity, GetParticleCapacity());
+	const uint32_t pageCount = (poolSlots + GPUParticlesBatch::kSlabMetaPageSlots - 1u) / GPUParticlesBatch::kSlabMetaPageSlots;
+	if (pageCount == 0)
+		return;
 
-		try {
-			emitterRenderDataBuffer = eastl::make_unique<StructuredBuffer>(desc, count, "GPUParticles::EmitterRenderData");
-			emitterRenderDataBuffer->CreateSRV();
-		} catch (const std::exception& e) {
-			logger::error("[GPU Particles] The emitter render data buffer could not be created ({}); the particles are not drawn", e.what());
+	slabMetaScratch.assign(pageCount, GPUParticlesBatch::SlabMetaEntry{});
+
+	auto stampPages = [&](uint32_t a_slotBase, uint32_t a_quota, uint32_t a_instanceId, uint32_t a_renderMode, uint32_t a_sidecarBase, uint32_t a_flags) {
+		if (a_quota == 0 || a_slotBase >= poolSlots)
+			return;
+		const uint32_t firstPage = a_slotBase / GPUParticlesBatch::kSlabMetaPageSlots;
+		const uint32_t endSlot = std::min(poolSlots, a_slotBase + a_quota);
+		const uint32_t endPage = (endSlot + GPUParticlesBatch::kSlabMetaPageSlots - 1u) / GPUParticlesBatch::kSlabMetaPageSlots;
+		for (uint32_t page = firstPage; page < endPage && page < pageCount; ++page) {
+			auto& entry = slabMetaScratch[page];
+			entry.instanceId = a_instanceId;
+			entry.sidecarSlabBase = a_sidecarBase == GPUParticlesBatch::kSlabMetaNoSidecar
+				? GPUParticlesBatch::kSlabMetaNoSidecar
+				: a_sidecarBase + (page - firstPage) * GPUParticlesBatch::kSlabMetaPageSlots;
+			entry.renderMode = a_renderMode;
+			entry.flags = a_flags;
+		}
+	};
+
+	for (uint32_t i = 0; i < static_cast<uint32_t>(emitters.size()); ++i) {
+		const auto& e = emitters[i];
+		const uint32_t flags = GPUParticlesBatch::kSlabMetaFlagActive |
+			(EmitterOccluded(e) ? GPUParticlesBatch::kSlabMetaFlagOcclude : 0u);
+		uint32_t sidecarBase = GPUParticlesBatch::kSlabMetaNoSidecar;
+		if (e.renderMode == RenderMode::CrossBillboard) {
+			sidecarBase = e.crossAuxiliaryBase;
+		} else if (e.renderMode == RenderMode::Mesh && meshRuntime && meshRuntime->committed && meshRuntime->states) {
+			for (const auto& alloc : meshRuntime->states->Plan().allocations) {
+				if (alloc.main.emitterIndex == i) {
+					sidecarBase = alloc.auxiliaryBase;
+					break;
+				}
+			}
+		}
+		stampPages(e.slotBase, e.quota, i, static_cast<uint32_t>(e.renderMode), sidecarBase, flags);
+	}
+
+	for (const auto& p : dynamicRenderParticipants) {
+		const uint32_t flags = (p.draining ? GPUParticlesBatch::kSlabMetaFlagDraining : GPUParticlesBatch::kSlabMetaFlagActive) |
+			(p.occlude ? GPUParticlesBatch::kSlabMetaFlagOcclude : 0u);
+		stampPages(p.slotBase, p.quota, p.globalInstanceId, p.renderMode, p.sidecarSlabBase, flags);
+	}
+
+	try {
+		if (!GPUParticlesBatch::EnsureDynamicStructuredBuffer<GPUParticlesBatch::SlabMetaEntry>(
+				slabMetaBuffer, slabMetaCapacity, pageCount, "GPUParticles::SlabMetaTable", 256u))
+			return;
+		GPUParticlesBatch::UploadDynamicStructuredBuffer<GPUParticlesBatch::SlabMetaEntry>(
+			*slabMetaBuffer,
+			std::span<const GPUParticlesBatch::SlabMetaEntry>(slabMetaScratch),
+			GPUParticlesBatch::DynamicTailPolicy::ZeroUnused);
+	} catch (const std::exception& e) {
+		logger::warn("[GPU Particles] SlabMetaTable upload failed: {}", e.what());
+	}
+}
+
+void GPUParticles::UploadEmitterRenderData(const ParticleLighting::Frame& frame)
+{
+	const uint32_t staticCount = static_cast<uint32_t>(emitters.size());
+	const uint32_t dynamicCount = static_cast<uint32_t>(dynamicRenderDataScratch.size());
+	const uint32_t totalCount = staticCount + dynamicCount;
+	if (totalCount == 0)
+		return;
+
+	try {
+		if (!GPUParticlesBatch::EnsureDynamicStructuredBuffer<EmitterRenderData>(
+				emitterRenderDataBuffer, renderDataCapacity, totalCount, "GPUParticles::EmitterRenderData")) {
 			emitterRenderDataBuffer = nullptr;
 			renderDataCapacity = 0;
 			return;
 		}
-
-		emitterRenderDataScratch.assign(count, EmitterRenderData{});
-		renderDataCapacity = count;
-	}
-
-	// The upload copies the buffer's WHOLE byte width, so the staging array has to be
-	// exactly as long as the buffer: a shorter one is read past its end. The scratch is
-	// sized when the buffer is created, so the two agree - but the upload's size comes
-	// from the buffer, not from the array, so the two are checked rather than assumed
-	// (docs/issues/texture-array.md).
-	if (emitterRenderDataScratch.size() != count) {
-		logger::warn("[GPU Particles] The emitter render data staging array holds {} entries while the buffer holds {}; it is resized before the upload",
-			emitterRenderDataScratch.size(), count);
-		emitterRenderDataScratch.assign(count, EmitterRenderData{});
+	} catch (const std::exception& e) {
+		logger::error("[GPU Particles] The emitter render data buffer could not be created ({}); the particles are not drawn", e.what());
+		emitterRenderDataBuffer = nullptr;
+		renderDataCapacity = 0;
+		return;
 	}
 
 	PhysicalInputs prepared;
-	if (globals::state && QueryPhysicalInputs(globals::state->frameCount, prepared) && physicalMaterialScratch.size() == count)
-		emitterRenderDataScratch = physicalMaterialScratch;
-	else
-		BuildEmitterRenderData(); // LateFallback or failed physical consumer keeps the original display path.
-	for (uint32_t index = 0; index < count; ++index) {
-		const auto& definition = emitters[index];
-		emitterRenderDataScratch[index].lightParams = float4(frame.EffectiveLit(definition.litAmount), frame.directionalShadow.available ? 1.0f : 0.0f, 0.0f, 0.0f);
+	if (staticCount > 0 && globals::state && QueryPhysicalInputs(globals::state->frameCount, prepared) && physicalMaterialScratch.size() == staticCount) {
+		emitterRenderDataScratch.resize(totalCount, EmitterRenderData{});
+		std::copy(physicalMaterialScratch.begin(), physicalMaterialScratch.end(), emitterRenderDataScratch.begin());
+	} else {
+		BuildEmitterRenderData();
+		emitterRenderDataScratch.resize(totalCount, EmitterRenderData{});
 	}
 
-	// The upload is the one step of this that can fail at the driver level, and
-	// Draw() calls it without a handler around it: a failure here has to degrade
-	// into "the particles are not drawn", never into a crash. Dropping the buffer
-	// makes the depth sort unavailable, and the emitters fall back to additive.
+	for (uint32_t index = 0; index < staticCount; ++index) {
+		const auto& definition = emitters[index];
+		const uint32_t localAtlasSlotPlusOne = index < instanceLocalAtlasSlotPlusOne.size() ? instanceLocalAtlasSlotPlusOne[index] : 0u;
+		emitterRenderDataScratch[index].lightParams = float4(
+			frame.EffectiveLit(definition.litAmount),
+			frame.directionalShadow.available ? 1.0f : 0.0f,
+			EmitterDefinition::PackLightControlPayload(
+				definition.sceneLight.receiveParticleLights,
+				definition.sceneLight.lightCacheMode,
+				definition.sceneLight.emitLight,
+				definition.renderMode == RenderMode::Mesh,
+				definition.litAmount > 0.0f,
+				definition.sceneLight.receiveLightMask,
+				localAtlasSlotPlusOne),
+			0.0f);
+		emitterRenderDataScratch[index].materialParams.w = definition.sceneLight.dirWrap;
+	}
+	for (uint32_t slot = 0; slot < dynamicCount; ++slot) {
+		emitterRenderDataScratch[staticCount + slot] = dynamicRenderDataScratch[slot];
+	}
+	for (const auto& participant : dynamicRenderParticipants) {
+		if (participant.globalInstanceId < totalCount) {
+			const uint32_t localAtlasSlotPlusOne = participant.globalInstanceId < instanceLocalAtlasSlotPlusOne.size() ?
+				instanceLocalAtlasSlotPlusOne[participant.globalInstanceId] : 0u;
+			emitterRenderDataScratch[participant.globalInstanceId].lightParams = float4(
+				frame.EffectiveLit(participant.litAmount),
+				frame.directionalShadow.available ? 1.0f : 0.0f,
+				EmitterDefinition::PackLightControlPayload(
+					participant.receiveParticleLights,
+					participant.lightCacheMode,
+					participant.emitsLight,
+					participant.renderMode == static_cast<uint32_t>(RenderMode::Mesh),
+					participant.litAmount > 0.0f,
+					participant.receiveLightMask,
+					localAtlasSlotPlusOne),
+				0.0f);
+			emitterRenderDataScratch[participant.globalInstanceId].materialParams.w = participant.dirWrap;
+		}
+	}
+
 	try {
-		// UpdateList() is a template on the ELEMENT type and takes its argument BY
-		// REFERENCE, so handing it the scratch pointer deduced T as the pointer type:
-		// the call then copied from the address of the pointer VARIABLE - a stack slot -
-		// while Update() copies the buffer's whole byte width, so it read far past that
-		// slot. The regression that pins this down is
-		// tools/gpuparticles-regression/template_pointer_probe.cpp (build/ALL/gp-audit):
-		// the old call records a different address and a 32 byte size where the direct
-		// one records the payload's own address and its 768 bytes.
-		// Update() with an explicit byte count is the form that says what it means
-		// (docs/issues/texture-array.md).
-		emitterRenderDataBuffer->Update(emitterRenderDataScratch.data(), emitterRenderDataScratch.size() * sizeof(EmitterRenderData));
+		GPUParticlesBatch::UploadDynamicStructuredBuffer<EmitterRenderData>(
+			*emitterRenderDataBuffer,
+			std::span<const EmitterRenderData>(emitterRenderDataScratch.data(), totalCount),
+			GPUParticlesBatch::DynamicTailPolicy::ZeroUnused);
 	} catch (const std::exception& e) {
 		logger::error("[GPU Particles] The emitter render data could not be uploaded ({}); the alpha and premultiplied emitters draw additively instead", e.what());
 		emitterRenderDataBuffer = nullptr;
 		renderDataCapacity = 0;
 	}
+
+	UpdateSlabMetaTable();
 }
 
 bool GPUParticles::ResolveCameraMatrices(PerFrameData& a_frame, float3& a_cameraPosAdjustOut, float3& a_cameraPosAdjustEngineOut, MatrixSource& a_sourceOut)
@@ -3221,6 +3605,37 @@ void GPUParticles::DrawSettings()
 			ImGui::Text("Binder: Rules=%zu  Dormant=%zu  Active=%zu",
 				binderRules.size(), binderScheduler.DormantCount(), binderScheduler.ActiveCount());
 		}
+		{
+			const auto& ct = runtimeKernel.ContactTelemetry();
+			ImGui::Text("Tier1Contact=%u/%u  CpuPick=%u  DrainOnly=%u  DowngradedGpu=%u  Rejected=%llu  Preempted=%llu",
+				ct.usedSlots, ct.capacitySlots,
+				ct.cpuActiveCount, ct.drainOnlyCount, ct.downgradedActiveCount,
+				ct.rejectedTotal, ct.preemptedTotal);
+			if (ct.eventVersion != 0ull && !ct.lastEventPreset.empty()) {
+				ImGui::TextDisabled("LastContactEvent: preset='%s' need=%u free=%u (%s)",
+					ct.lastEventPreset.c_str(), ct.lastEventNeed, ct.lastEventAvail,
+					ct.lastEventReason ? ct.lastEventReason : "");
+			}
+			static int bounceSlotsEdit = 256;
+			ImGui::SliderInt("Tier-1 Bounce Slots", &bounceSlotsEdit, 0, 1024, "%d slots");
+			if (ImGui::IsItemDeactivatedAfterEdit()) {
+				settings.DynamicSurfaceBounceSlots = static_cast<uint32_t>(std::clamp(bounceSlotsEdit, 0, 1024));
+				particlePoolRebuildPending = true;
+			} else if (!ImGui::IsItemActive()) {
+				bounceSlotsEdit = static_cast<int>(std::clamp(settings.DynamicSurfaceBounceSlots, 0u, 1024u));
+			}
+			static const char* const kOverflowPolicyLabels[] = {
+				"RejectSpawn",
+				"DowngradeToGpu",
+				"PreemptThenReject",
+				"PreemptThenDowngrade"
+			};
+			int policyIdx = std::clamp(settings.DynamicCollisionOverflowPolicy, 0, 3);
+			if (ImGui::Combo("Collision Overflow Policy", &policyIdx, kOverflowPolicyLabels, IM_ARRAYSIZE(kOverflowPolicyLabels))) {
+				settings.DynamicCollisionOverflowPolicy = policyIdx;
+				runtimeKernel.SetCollisionOverflowPolicy(static_cast<GPUParticlesKernel::CollisionOverflowPolicy>(policyIdx));
+			}
+		}
 		if (ImGui::Button("Reload Bindings")) {
 			LoadBindings();
 		}
@@ -3255,6 +3670,17 @@ void GPUParticles::DrawSettings()
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Slot count of the particle buffer, which caps how many particles an emitter can keep alive. The buffers are rebuilt as soon as the edit settles, so no restart is needed. Ctrl+click the slider to type an exact value, or edit ParticleCapacity in the Community Shaders settings file.");
 
+	{
+		int meshPeakMiB = static_cast<int>(std::clamp<uint64_t>(settings.MeshGpuPeakBytes / (1024ull * 1024ull), 512ull, 4096ull));
+		ImGui::SliderInt(T(TKEY("mesh_gpu_peak_mb"), "Mesh GPU Peak Budget"), &meshPeakMiB, 512, 4096, "%d MiB");
+		if (ImGui::IsItemDeactivatedAfterEdit()) {
+			settings.MeshGpuPeakBytes = static_cast<uint64_t>(std::clamp(meshPeakMiB, 512, 4096)) * 1024ull * 1024ull;
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("mesh_gpu_peak_mb_tooltip"), "Maximum aggregate GPU memory budget for Mesh particle assets, shadow snapshots, and sort bridges. Takes effect on Reload Emitters."));
+		}
+	}
+
 	ImGui::SeparatorText(T(TKEY("section_lighting"), "Lighting & Shadows"));
 
 	DrawTransmittanceSettings();
@@ -3266,6 +3692,29 @@ void GPUParticles::DrawSettings()
 	if (ImGui::SliderInt(T(TKEY("max_scene_lights"), "Max Particle Scene Lights"), &maxSceneLights, 0, 256)) {
 		settings.MaxParticleSceneLights = static_cast<uint32_t>(std::clamp(maxSceneLights, 0, 256));
 	}
+	ImGui::SliderFloat(T(TKEY("scene_proxy_temporal_weight"), "Scene Light Proxy Temporal Smoothing"), &settings.SceneProxyTemporalWeight, 0.0f, 0.90f, "%.2f");
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("scene_proxy_temporal_weight_tooltip"), "Blends the scene point-light 3D proxy with reprojected previous-frame irradiance (0 disables temporal smoothing)."));
+	}
+	{
+		const char* proxyDebugLabels[] = {
+			"Off",
+			"Proxy Irradiance Only",
+			"Routing Path Colors",
+			"Temporal Reprojection"
+		};
+		int proxyDbg = static_cast<int>(std::min(lightProxyDebugMode, 3u));
+		if (ImGui::Combo(T(TKEY("light_proxy_debug_view"), "Light Proxy Debug View"), &proxyDbg, proxyDebugLabels, 4)) {
+			lightProxyDebugMode = static_cast<uint32_t>(std::clamp(proxyDbg, 0, 3));
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("light_proxy_debug_view_tooltip"),
+				"Session-only visualization for sprite/Cross/Ribbon point lighting.\n"
+				"- Proxy Irradiance Only: shows direct local proxy + VS Seg C without sun/ambient/emissive/T5 bounce.\n"
+				"- Routing Path Colors: Green=LocalAtlas, Yellow=SceneProxy+VS Seg C, Magenta=Scene+ParticleProxy, Blue=SceneProxy only, Gray=Unlit.\n"
+				"- Temporal Reprojection: Red=history blend weight, Green=reactive diff, Blue=fresh/unreprojected, Cyan=SceneProxy inactive."));
+		}
+	}
 	{
 		uint32_t sceneLightEmitterCount = 0;
 		for (const auto& emitter : emitters) {
@@ -3275,6 +3724,12 @@ void GPUParticles::DrawSettings()
 		const bool llfLoaded = globals::features::lightLimitFix.loaded;
 		ImGui::Text(T(TKEY("scene_lighting_status"), "Particle scene lighting: emitters=%u; cap=%u; LightLimitFix=%s"),
 			sceneLightEmitterCount, settings.MaxParticleSceneLights, llfLoaded ? "Ready" : "Not loaded");
+		ImGui::Text(T(TKEY("light_proxy_status"), "Light proxy: scene=%s (temporal=%s, w=%.2f) | particle=%s | localAtlas=%u"),
+			lightProxy.lastSceneValid ? "on" : "off",
+			lightProxy.lastSceneTemporalUsed ? "on" : "off",
+			settings.SceneProxyTemporalWeight,
+			lightProxy.lastParticleValid ? "on" : "off",
+			lightProxy.lastLocalAtlasSlots);
 	}
 	ImGui::Checkbox(T(TKEY("screen_space_bounce"), "Screen-Space Bounce"), &settings.EnableScreenSpaceBounce);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
@@ -3406,6 +3861,20 @@ void GPUParticles::DrawSettings()
 				ImGui::SetTooltip("%s", emitter.attachLabel.c_str());
 		} else {
 			ImGui::TextDisabled("| node: -");
+		}
+
+		if (emitter.litAmount > 0.0f || emitter.sceneLight.emitLight) {
+			static constexpr const char* kCacheModeNames[] = { "Auto", "FrustumProxy", "VertexDirect", "LocalAtlas" };
+			const char* cacheName = kCacheModeNames[std::min(emitter.sceneLight.lightCacheMode, 3u)];
+			const uint32_t atlasSlot = emitterIndex < instanceLocalAtlasSlotPlusOne.size() ? instanceLocalAtlasSlotPlusOne[emitterIndex] : 0u;
+			ImGui::SameLine();
+			if (atlasSlot > 0u) {
+				ImGui::Text("| emitCh:0x%02X recv:0x%02X %s(slot=%u)",
+					emitter.sceneLight.emitLightChannel, emitter.sceneLight.receiveLightMask, cacheName, atlasSlot - 1u);
+			} else {
+				ImGui::Text("| emitCh:0x%02X recv:0x%02X %s",
+					emitter.sceneLight.emitLightChannel, emitter.sceneLight.receiveLightMask, cacheName);
+			}
 		}
 
 		ImGui::SameLine();
@@ -5377,6 +5846,15 @@ void GPUParticles::LoadSettings(json& o_json)
 			*found = static_cast<uint32_t>(std::clamp<int64_t>(val, 0, 256));
 		}
 	}
+	if (auto found = effective.find("SceneProxyTemporalWeight"); found != effective.end()) {
+		if (!found->is_number()) {
+			*found = 0.75f;
+			logger::warn("[GPU Particles] SceneProxyTemporalWeight must be a number; using 0.75");
+		} else {
+			const float val = found->get<float>();
+			*found = std::isfinite(val) ? std::clamp(val, 0.0f, 0.90f) : 0.75f;
+		}
+	}
 	if (auto found = effective.find("EnableScreenSpaceBounce"); found != effective.end() && !found->is_boolean()) {
 		*found = false;
 		logger::warn("[GPU Particles] EnableScreenSpaceBounce must be a boolean; keeping baseline lighting");
@@ -5385,9 +5863,27 @@ void GPUParticles::LoadSettings(json& o_json)
 		*found = false;
 		logger::warn("[GPU Particles] TransparentMotionVectors must be a boolean; using false");
 	}
+	if (auto found = effective.find("DynamicSurfaceBounceSlots"); found != effective.end()) {
+		if (!found->is_number_unsigned() && !found->is_number_integer()) {
+			*found = defaults.DynamicSurfaceBounceSlots;
+		} else {
+			*found = static_cast<uint32_t>(std::clamp<int64_t>(found->get<int64_t>(), 0, 1024));
+		}
+	}
+	if (auto found = effective.find("DynamicCollisionOverflowPolicy"); found != effective.end()) {
+		if (!found->is_number_integer()) {
+			*found = defaults.DynamicCollisionOverflowPolicy;
+		} else {
+			*found = static_cast<int>(std::clamp<int64_t>(found->get<int64_t>(), 0, 3));
+		}
+	}
 	const bool previousMotionVectors = settings.TransparentMotionVectors;
+	const uint32_t previousBounceSlots = settings.DynamicSurfaceBounceSlots;
 	settings = effective;
 	if (previousMotionVectors != settings.TransparentMotionVectors) ClearShaderCache();
+	if (previousBounceSlots != settings.DynamicSurfaceBounceSlots) particlePoolRebuildPending = true;
+	runtimeKernel.SetCollisionOverflowPolicy(
+		static_cast<GPUParticlesKernel::CollisionOverflowPolicy>(std::clamp(settings.DynamicCollisionOverflowPolicy, 0, 3)));
 	if (meshRuntime) { meshRuntime->committed = false; particlePoolRebuildPending = true; }
 	// Attachments live in the settings file, so a settings reload (a profile apply, the remote
 	// control, a hand edited file) can change them under definitions that were built earlier.
@@ -5404,8 +5900,13 @@ void GPUParticles::RestoreDefaultSettings()
 {
 	InvalidateTransmittance();
 	const bool hadMotionVectors = settings.TransparentMotionVectors;
+	const uint32_t previousBounceSlots = settings.DynamicSurfaceBounceSlots;
 	settings = {};
+	lightProxyDebugMode = 0u;
 	if (hadMotionVectors) ClearShaderCache();
+	if (previousBounceSlots != settings.DynamicSurfaceBounceSlots) particlePoolRebuildPending = true;
+	runtimeKernel.SetCollisionOverflowPolicy(
+		static_cast<GPUParticlesKernel::CollisionOverflowPolicy>(std::clamp(settings.DynamicCollisionOverflowPolicy, 0, 3)));
 	if (meshRuntime) { meshRuntime->committed = false; particlePoolRebuildPending = true; }
 	ApplyAttachments();
 }
@@ -5471,6 +5972,9 @@ void GPUParticles::SetupResources()
 	shaderCacheClearRequested.exchange(false, std::memory_order_acq_rel);
 	ApplyShaderCacheClear();
 	pointLighting = {};
+	lightProxy.Reset();
+	instanceLocalAtlasSlotPlusOne.clear();
+	frameLocalAtlasSlots.clear();
 	sceneLightInject = {};
 	logger::info("[GPU Particles] SetupResources begin");
 	CreateParticleBuffer();
@@ -5485,6 +5989,11 @@ void GPUParticles::SetupResources()
 	emitterRenderDataBuffer = nullptr;
 	renderDataCapacity = 0;
 	emitterRenderDataScratch.clear();
+	slabMetaBuffer = nullptr;
+	slabMetaCapacity = 0;
+	slabMetaScratch.clear();
+	sortWorkSpanBuffer = nullptr;
+	sortWorkSpanCapacity = 0;
 	// Frustum culling is disabled again (2026-10-18, docs/design/culling-indirect.md
 	// section 20.16): the engine / CS already culls off screen particles, so this pass
 	// bought nothing and its profiler interaction is unexplained. Restore as a block.
@@ -5501,6 +6010,7 @@ void GPUParticles::SetupResources()
 
 	emitterCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<EmitterData>(), "GPUParticles::EmitterCB");
 	perFrameCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<PerFrameData>(), "GPUParticles::PerFrameCB");
+	sortBatchedCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<SortBatchedCBData>(), "GPUParticles::SortBatchedCB");
 
 	// The fixed world anchor probe (see ShadowAnchorDiagnostics). Three resources
 	// and a constant buffer:
@@ -5633,7 +6143,10 @@ void GPUParticles::Reset()
 	// Present releases only CPU publications/borrowed producer references. Persistent
 	// buffers/stages are prepared transactionally; resolution-dependent native depth
 	// is matched before geometry and retired by EVENT, never rebuilt on every Reset.
-	if (meshRuntime && meshRuntime->surface) meshRuntime->surface->EndFrame();
+	if (meshRuntime) {
+		meshRuntime->worldDepthCamera.EndFrame();
+		if (meshRuntime->surface) meshRuntime->surface->EndFrame();
+	}
 	RetireMeshSunShadowDiagnostics();
 }
 
@@ -5669,8 +6182,7 @@ void GPUParticles::ApplyShaderCacheClear()
 	ClearTransmittanceShaders();
 	shaderCompilationAttempted = false;
 	updateShaderCompilationAttempted = false;
-	pointLighting.compilationAttempted = false;
-	pointLighting.shader = nullptr;
+	lightProxy.ClearShaders();
 	screenSpaceBounce = {};
 	sceneLightInject.shader = nullptr;
 	sceneLightInject.compilationAttempted = false;
@@ -5680,6 +6192,8 @@ void GPUParticles::ApplyShaderCacheClear()
 	// from paying for five HLSL compiles inline.
 	crossEmitCS = nullptr;
 	crossSimulateCS = nullptr;
+	emitBatchedCrossCS = nullptr;
+	simulateBatchedCrossCS = nullptr;
 	crossRenderVS = nullptr;
 	crossRenderVSSorted = nullptr;
 	crossShaderCompilationAttempted = false;
@@ -5696,6 +6210,14 @@ void GPUParticles::ApplyShaderCacheClear()
 	renderPSProbe = nullptr;
 	simulateCS = nullptr;
 	emitCS = nullptr;
+	cullCS = nullptr;
+	sortBuildCS = nullptr;
+	sortBuildBatchedCS = nullptr;
+	sortHistogramCS = nullptr;
+	sortScanCS = nullptr;
+	sortScatterCS = nullptr;
+	anchorProbeVS = nullptr;
+	anchorProbePS = nullptr;
 	meshEmission.Reset();
 	meshSceneCapture.Reset();
 }
@@ -5730,13 +6252,6 @@ void GPUParticles::ClearPendingSceneMeshCapture()
 void GPUParticles::OnSceneMeshDrawIndexed(ID3D11DeviceContext* a_context, void (*a_origDraw)(ID3D11DeviceContext*, UINT, UINT, INT), UINT a_count, UINT a_start, INT a_base)
 {
 	meshSceneCapture.OnDrawIndexed(a_context, meshEmission, a_origDraw, a_count, a_start, a_base);
-	cullCS = nullptr;
-	sortBuildCS = nullptr;
-	sortHistogramCS = nullptr;
-	sortScanCS = nullptr;
-	sortScatterCS = nullptr;
-	anchorProbeVS = nullptr;
-	anchorProbePS = nullptr;
 }
 
 namespace
@@ -5811,7 +6326,10 @@ void GPUParticles::CreateParticleBuffer()
 	const uint32_t staticSlots = ComputeStaticTotalSlots();
 	const uint32_t dynBlocks = ComputeDynamicSuperblocks(staticSlots);
 	const uint32_t totalSlots = staticSlots + dynBlocks * GPUParticlesKernel::TwoLevelSlabAllocator::kSuperblockSlots;
-	if (nativeContactSlots == 0) RetireNativeContact();
+	tier1ContactSlots = (dynBlocks > 0 && GPUParticlesContact::NativeContactSupported())
+		? std::clamp(settings.DynamicSurfaceBounceSlots, 0u, 1024u)
+		: 0u;
+	if (TotalContactSlots() == 0) RetireNativeContact();
 	// One freelist head per emitter, plus dynamic instance heads.
 	const uint32_t staticEmitterCount = std::max<uint32_t>(1u, static_cast<uint32_t>(emitters.size()));
 	const uint32_t emitterCount = staticEmitterCount + (dynBlocks > 0 ? kMaxDynamicInstances : 0u);
@@ -5831,7 +6349,10 @@ void GPUParticles::CreateParticleBuffer()
 		dynamicSlotBase = 0;
 		dynamicSuperblocks = 0;
 		dynamicDeadCountBase = emitterCount;
+		tier1ContactSlots = 0;
 		runtimeKernel.ConfigurePool(dynamicSlotBase, dynamicSuperblocks, dynamicDeadCountBase);
+		runtimeKernel.ConfigureContactPool(0u,
+			static_cast<GPUParticlesKernel::CollisionOverflowPolicy>(std::clamp(settings.DynamicCollisionOverflowPolicy, 0, 3)));
 		CreateCrossResources(); // Also releases all optional Cross objects when C=0.
 		particlePoolRebuildPending = false;
 		return;
@@ -6017,6 +6538,9 @@ void GPUParticles::CreateParticleBuffer()
 	dynamicSuperblocks = dynBlocks;
 	dynamicDeadCountBase = staticEmitterCount;
 	runtimeKernel.ConfigurePool(dynamicSlotBase, dynamicSuperblocks, dynamicDeadCountBase);
+	runtimeKernel.ConfigureContactPool(tier1ContactSlots,
+		static_cast<GPUParticlesKernel::CollisionOverflowPolicy>(std::clamp(settings.DynamicCollisionOverflowPolicy, 0, 3)));
+	ValidateContactBindingFeasibility();
 	CreateCrossResources();
 	if (meshRuntime && meshRuntime->mainAdditionalBytes) {
 		meshRuntime->matchedMain[0].copy_from(particleBuffer->resource.get());
@@ -6047,6 +6571,8 @@ void GPUParticles::CreateSortResources()
 		return;
 	}
 
+	const uint32_t allocEntries = std::min(kMaxSortPrimitives, std::max(maxEntries, std::max(4096u, sortCapacity * 2u)));
+
 	// The three list buffers: the slots, their distance keys, and the sorted list.
 	// All three are uint arrays of the group's length.
 	D3D11_BUFFER_DESC listDesc{};
@@ -6054,7 +6580,7 @@ void GPUParticles::CreateSortResources()
 	listDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 	listDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
 	listDesc.StructureByteStride = sizeof(uint32_t);
-	listDesc.ByteWidth = static_cast<UINT>(sizeof(uint32_t) * maxEntries);
+	listDesc.ByteWidth = static_cast<UINT>(sizeof(uint32_t) * allocEntries);
 
 	// The buffers are built into locals and only handed over at the very end.
 	// A creation that fails halfway through (the views are the part that can
@@ -6076,13 +6602,13 @@ void GPUParticles::CreateSortResources()
 	listSrvDesc.Format = DXGI_FORMAT_UNKNOWN;
 	listSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
 	listSrvDesc.Buffer.FirstElement = 0;
-	listSrvDesc.Buffer.NumElements = maxEntries;
+	listSrvDesc.Buffer.NumElements = allocEntries;
 
 	D3D11_UNORDERED_ACCESS_VIEW_DESC listUavDesc{};
 	listUavDesc.Format = DXGI_FORMAT_UNKNOWN;
 	listUavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
 	listUavDesc.Buffer.FirstElement = 0;
-	listUavDesc.Buffer.NumElements = maxEntries;
+	listUavDesc.Buffer.NumElements = allocEntries;
 	listUavDesc.Buffer.Flags = 0;
 
 	for (auto* buffer : { slots.get(), keys.get(), sorted.get() }) {
@@ -6125,7 +6651,7 @@ void GPUParticles::CreateSortResources()
 	sortKeyBuffer = std::move(keys);
 	sortSortedSlotBuffer = std::move(sorted);
 	if(!keepBins){sortBinBuffer=std::move(bins);sortRankBuffer=std::move(ranks);}
-	sortCapacity = maxEntries;
+	sortCapacity = allocEntries;
 }
 
 /**
@@ -6192,7 +6718,16 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 	auto context = globals::d3d::context;
 	if (!context || a_group.totalEntries == 0)
 		return;
-	if(a_group.hasMesh)for(auto index:a_group.emitters)if(!MeshSortEmitterCB(index) || (emitters[index].renderMode==RenderMode::Ribbon && !MeshSortRibbonOutputCB(index)))throw std::runtime_error("Mesh sort publication unavailable before submission");
+	const bool useBatchedSort = sortBuildBatchedCS && sortBatchedCB && !a_group.batchedSpans.empty();
+	if (a_group.hasMesh) {
+		for (auto index : a_group.emitters) {
+			const bool ribbon = emitters[index].renderMode == RenderMode::Ribbon;
+			if (!useBatchedSort && !MeshSortEmitterCB(index))
+				throw std::runtime_error("Mesh sort publication unavailable before submission");
+			if (ribbon && (!MeshSortEmitterCB(index) || !MeshSortRibbonOutputCB(index)))
+				throw std::runtime_error("Mesh ribbon sort publication unavailable before submission");
+		}
+	}
 	std::optional<GPUParticlesRibbon::ProducerBindings> ribbonSortBindings;
 	if(ribbonConsumer.ready)ribbonSortBindings.emplace(context,std::array<ID3D11Resource*,5>{sortSlotBuffer->resource.get(),sortKeyBuffer->resource.get(),sortSortedSlotBuffer->resource.get(),sortBinBuffer->resource.get(),sortRankBuffer->resource.get()});
 
@@ -6223,6 +6758,120 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 		context->ClearUnorderedAccessViewUint(sortRankBuffer->uav.get(), zero);
 	}
 
+	if (useBatchedSort) {
+		const uint32_t spanCount = static_cast<uint32_t>(a_group.batchedSpans.size());
+		if (!GPUParticlesBatch::EnsureDynamicStructuredBuffer<GPUParticlesBatch::SortWorkSpan>(
+				sortWorkSpanBuffer, sortWorkSpanCapacity, spanCount, "GPUParticles::SortWorkSpans"))
+			return;
+		GPUParticlesBatch::UploadDynamicStructuredBuffer<GPUParticlesBatch::SortWorkSpan>(
+			*sortWorkSpanBuffer,
+			std::span<const GPUParticlesBatch::SortWorkSpan>(a_group.batchedSpans),
+			GPUParticlesBatch::DynamicTailPolicy::LeaveUninitialized);
+		sortBatchedCB->Update(SortBatchedCBData{ spanCount, a_group.totalEntries, kMaxSortPrimitives, 0u });
+
+		const uint32_t totalGroups = (a_group.totalEntries + kSortThreadGroupSize - 1) / kSortThreadGroupSize;
+
+		// Pass 1a: 1 Dispatch for all non-Ribbon static + dynamic spans.
+		{
+			clearComputeState();
+			ID3D11UnorderedAccessView* views[] = { sortSlotBuffer->uav.get(), sortKeyBuffer->uav.get() };
+			context->CSSetUnorderedAccessViews(0, 2, views, nullptr);
+			ID3D11ShaderResourceView* inputs[] = { particleBuffer->srv.get(), sortWorkSpanBuffer->srv.get() };
+			context->CSSetShaderResources(0, 2, inputs);
+			ID3D11Buffer* perFrameBuf = perFrameCB->CB();
+			ID3D11Buffer* batchedBuf = sortBatchedCB->CB();
+			context->CSSetConstantBuffers(1, 1, &perFrameBuf);
+			context->CSSetConstantBuffers(2, 1, &batchedBuf);
+			context->CSSetShader(sortBuildBatchedCS.get(), nullptr, 0);
+			context->Dispatch(std::min(totalGroups, 1024u), (totalGroups + 1023u) / 1024u, 1);
+			ID3D11Buffer* nullB2 = nullptr;
+			context->CSSetConstantBuffers(2, 1, &nullB2);
+		}
+
+		// Pass 1b: Static Ribbon segments in this group (if any).
+		if (a_group.hasRibbon) {
+			for (uint32_t emitterIndex : a_group.emitters) {
+				const auto& definition = emitters[emitterIndex];
+				if (definition.renderMode != RenderMode::Ribbon)
+					continue;
+				const uint32_t entries = EmitterSortEntryCount(definition);
+				const uint32_t groups = (entries + kSortThreadGroupSize - 1) / kSortThreadGroupSize;
+				clearComputeState();
+				ID3D11UnorderedAccessView* views[] = { sortSlotBuffer->uav.get(), sortKeyBuffer->uav.get() };
+				context->CSSetUnorderedAccessViews(0, 2, views, nullptr);
+				ID3D11Buffer* preparedEmitter = a_group.hasMesh ? MeshSortEmitterCB(emitterIndex) : nullptr;
+				ID3D11Buffer* preparedRibbonOut = a_group.hasMesh ? MeshSortRibbonOutputCB(emitterIndex) : nullptr;
+				ID3D11Buffer* constantBuffers[] = { preparedEmitter ? preparedEmitter : (ribbonConsumer.ready ? ribbonConsumer.emitters[emitterIndex]->CB() : emitterCB->CB()), perFrameCB->CB() };
+				context->CSSetConstantBuffers(0, 2, constantBuffers);
+				ID3D11ShaderResourceView* inputs[]{ ribbonRuntime.endpoints->srv.get(), ribbonRuntime.segments->srv.get() };
+				context->CSSetShaderResources(0, 2, inputs);
+				ID3D11Buffer* ribbonConstants[]{ ribbonConsumer.configurations[definition.ribbonDense]->CB(), preparedRibbonOut ? preparedRibbonOut : ribbonConsumer.outputs[definition.ribbonDense]->CB() };
+				context->CSSetConstantBuffers(3, 2, ribbonConstants);
+				context->CSSetShader(ribbonConsumer.sort.get(), nullptr, 0);
+				context->Dispatch(std::min(groups, 1024u), (groups + 1023u) / 1024u, 1);
+			}
+			for (const auto& span : a_group.dynamicRibbonSpans) {
+				if (span.dense >= ribbonRuntime.flows.size() || span.entries == 0u)
+					continue;
+				const uint32_t groups = (span.entries + kSortThreadGroupSize - 1u) / kSortThreadGroupSize;
+				clearComputeState();
+				ID3D11UnorderedAccessView* views[] = { sortSlotBuffer->uav.get(), sortKeyBuffer->uav.get() };
+				context->CSSetUnorderedAccessViews(0, 2, views, nullptr);
+				ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+				context->CSSetConstantBuffers(0, 2, constantBuffers);
+				ID3D11ShaderResourceView* inputs[]{ ribbonRuntime.endpoints->srv.get(), ribbonRuntime.segments->srv.get() };
+				context->CSSetShaderResources(0, 2, inputs);
+				ID3D11Buffer* ribbonConstants[]{ ribbonConsumer.configurations[span.dense]->CB(), ribbonConsumer.outputs[span.dense]->CB() };
+				context->CSSetConstantBuffers(3, 2, ribbonConstants);
+				context->CSSetShader(ribbonConsumer.sort.get(), nullptr, 0);
+				context->Dispatch(std::min(groups, 1024u), (groups + 1023u) / 1024u, 1);
+			}
+		}
+
+		EmitterData groupEmitterData{};
+		groupEmitterData.maxParticles = a_group.totalEntries;
+		groupEmitterData.groupParams = uint4(0u, a_group.totalEntries, 0u, kMaxSortPrimitives);
+		emitterCB->Update(groupEmitterData);
+
+		// Pass 2: 1 Dispatch for the entire group's histogram.
+		{
+			clearComputeState();
+			ID3D11UnorderedAccessView* views[] = { sortBinBuffer->uav.get() };
+			context->CSSetUnorderedAccessViews(0, 1, views, nullptr);
+			ID3D11ShaderResourceView* keyViews[] = { sortKeyBuffer->srv.get() };
+			context->CSSetShaderResources(0, 1, keyViews);
+			ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+			context->CSSetConstantBuffers(0, 2, constantBuffers);
+			context->CSSetShader(sortHistogramCS.get(), nullptr, 0);
+			context->Dispatch(std::min(totalGroups, 1024u), (totalGroups + 1023u) / 1024u, 1);
+		}
+
+		// Pass 3: Scan.
+		{
+			clearComputeState();
+			ID3D11UnorderedAccessView* views[] = { sortBinBuffer->uav.get() };
+			context->CSSetUnorderedAccessViews(0, 1, views, nullptr);
+			context->CSSetShader(sortScanCS.get(), nullptr, 0);
+			context->Dispatch(1, 1, 1);
+		}
+
+		// Pass 4: 1 Dispatch for the entire group's scatter.
+		{
+			clearComputeState();
+			ID3D11UnorderedAccessView* views[] = { sortRankBuffer->uav.get(), sortSortedSlotBuffer->uav.get() };
+			context->CSSetUnorderedAccessViews(0, 2, views, nullptr);
+			ID3D11ShaderResourceView* readViews[] = { sortKeyBuffer->srv.get(), sortSlotBuffer->srv.get(), sortBinBuffer->srv.get() };
+			context->CSSetShaderResources(0, 3, readViews);
+			ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
+			context->CSSetConstantBuffers(0, 2, constantBuffers);
+			context->CSSetShader(sortScatterCS.get(), nullptr, 0);
+			context->Dispatch(std::min(totalGroups, 1024u), (totalGroups + 1023u) / 1024u, 1);
+		}
+
+		clearComputeState();
+		return;
+	}
+
 	// Passes 1 and 2, once per emitter of the group. The emitter block has to be the
 	// one being sorted: the build pass reads the slot range and the quota out of it,
 	// and the camera position comes from the per frame block, which the draw loop has
@@ -6232,7 +6881,7 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 		if (!a_group.hasMesh && !ribbonConsumer.ready) emitterCB->Update(BuildEmitterData(definition, definition.previousWorldPosition, emitterIndex, definition.slotBase, 0));
 		ID3D11Buffer* preparedEmitter = a_group.hasMesh ? MeshSortEmitterCB(emitterIndex) : ribbonConsumer.ready ? ribbonConsumer.emitters[emitterIndex]->CB() : emitterCB->CB();
 		const bool ribbon = definition.renderMode == RenderMode::Ribbon;
-		const uint32_t entries = ribbon ? ribbonRuntime.flows[definition.ribbonDense].data.ranges.y * definition.ribbon.subdivisions : definition.quota;
+		const uint32_t entries = EmitterSortEntryCount(definition);
 		const uint32_t groups = (entries + kSortThreadGroupSize - 1) / kSortThreadGroupSize;
 
 		// Pass 1: the slot list and the distance key of every entry. The entries go
@@ -6249,7 +6898,7 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 				context->CSSetShader(ribbonConsumer.sort.get(),nullptr,0);context->Dispatch(std::min(groups,1024u),(groups+1023u)/1024u,1);
 			}else{
 				ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get() };context->CSSetShaderResources(0, 1, particleViews);
-				context->CSSetShader(sortBuildCS.get(), nullptr, 0);context->Dispatch(groups,1,1);
+				context->CSSetShader(sortBuildCS.get(), nullptr, 0);context->Dispatch(std::min(groups,1024u),(groups+1023u)/1024u,1);
 			}
 		}
 
@@ -6263,7 +6912,7 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 			ID3D11Buffer* constantBuffers[] = { preparedEmitter, perFrameCB->CB() };
 			context->CSSetConstantBuffers(0, 2, constantBuffers);
 			context->CSSetShader(sortHistogramCS.get(), nullptr, 0);
-			context->Dispatch(groups, 1, 1);
+			context->Dispatch(std::min(groups, 1024u), (groups + 1023u) / 1024u, 1);
 		}
 	}
 
@@ -6283,8 +6932,7 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 		const auto& definition = emitters[emitterIndex];
 		if (!a_group.hasMesh && !ribbonConsumer.ready) emitterCB->Update(BuildEmitterData(definition, definition.previousWorldPosition, emitterIndex, definition.slotBase, 0));
 		ID3D11Buffer* preparedEmitter = a_group.hasMesh ? MeshSortEmitterCB(emitterIndex) : ribbonConsumer.ready ? ribbonConsumer.emitters[emitterIndex]->CB() : emitterCB->CB();
-		const bool ribbon = definition.renderMode == RenderMode::Ribbon;
-		const uint32_t entries = ribbon ? ribbonRuntime.flows[definition.ribbonDense].data.ranges.y * definition.ribbon.subdivisions : definition.quota;
+		const uint32_t entries = EmitterSortEntryCount(definition);
 		const uint32_t groups = (entries + kSortThreadGroupSize - 1) / kSortThreadGroupSize;
 
 		clearComputeState();
@@ -6295,7 +6943,7 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 		ID3D11Buffer* constantBuffers[] = { preparedEmitter, perFrameCB->CB() };
 		context->CSSetConstantBuffers(0, 2, constantBuffers);
 		context->CSSetShader(sortScatterCS.get(), nullptr, 0);
-		context->Dispatch(groups, 1, 1);
+		context->Dispatch(std::min(groups, 1024u), (groups + 1023u) / 1024u, 1);
 	}
 
 	// The sorted list is read by the vertex shader right after this returns, so the
@@ -6456,7 +7104,9 @@ void GPUParticles::CreateShaders()
 //	cullCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\CullCS.hlsl", {}, "cs_5_0")));
 	// The four sort passes (docs/design/depth-sorting.md): build the list and the keys,
 	// count the bins, turn the counts into offsets, scatter the list into order.
+	const std::vector<std::pair<const char*, const char*>> batchedSortDefines{ { "GPUPARTICLES_BATCHED_SORT", "1" } };
 	sortBuildCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SortBuildCS.hlsl", {}, "cs_5_0")));
+	sortBuildBatchedCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SortBuildCS.hlsl", batchedSortDefines, "cs_5_0")));
 	sortHistogramCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SortHistogramCS.hlsl", {}, "cs_5_0")));
 	sortScanCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SortScanCS.hlsl", {}, "cs_5_0")));
 	sortScatterCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GPUParticles\\SortScatterCS.hlsl", {}, "cs_5_0")));
@@ -6496,6 +7146,7 @@ void GPUParticles::CreateShaders()
 		renderPSProbe = nullptr;
 		cullCS = nullptr;
 		sortBuildCS = nullptr;
+		sortBuildBatchedCS = nullptr;
 		sortHistogramCS = nullptr;
 		sortScanCS = nullptr;
 		sortScatterCS = nullptr;
@@ -6751,7 +7402,9 @@ bool GPUParticles::PrepareParticleUpdate()
 		// The assets stay loaded: a capacity change does not edit any DDS or CSV, and
 		// re-reading them on a slider drag would hitch for nothing.
 		try {
-			LoadEmitters(false);
+			if (quotaCapacity != GetParticleCapacity()) {
+				LoadEmitters(false);
+			}
 			CreateParticleBuffer();
 		} catch (const std::exception& e) {
 			logger::error("[GPU Particles] Particle buffer rebuild failed ({}); skipping particles this frame and retrying next frame", e.what());
@@ -6833,7 +7486,7 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 	}
 	const auto native = nativeInputs.BeginUpdate(
 		{ frameLifecycle.Generation(), scene.epoch, scene.cell, scene.worldspace }, deltaTime > 0.0f, nativeEvents);
-	if ((nativeContactSlots != 0 || nativeContact) && !PrepareNativeContactFrame(deltaTime, false))
+	if ((TotalContactSlots() != 0 || nativeContact) && !PrepareNativeContactFrame(deltaTime, false))
 		throw std::runtime_error("native collision publication revoked before pool recovery");
 	auto context = globals::d3d::context;
 	auto* profiler = globals::profiler;
@@ -6841,6 +7494,8 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 		meshSceneCapture.FinalizeForEmit(globals::d3d::device, context, meshEmission);
 	const bool diagnosticFrame = updatePanelVisible && (updateTiming.frameIndex % 30) == 0;
 	for (size_t emitterIndex = 0; emitterIndex < emitters.size(); ++emitterIndex) {
+		if (emitterIndex < staticUpdatedByUnifiedBatch.size() && staticUpdatedByUnifiedBatch[emitterIndex] != 0u)
+			continue;
 		auto& definition = emitters[emitterIndex];
 		const uint32_t quota = definition.quota;
 		const bool isRibbon = definition.renderMode == RenderMode::Ribbon;
@@ -6849,15 +7504,10 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 			ribbonRuntime.flows[definition.ribbonDense].data.publication.x != globals::state->frameCount))
 			continue;
 		const bool isMesh = definition.renderMode == RenderMode::Mesh;
-		const bool opaqueMesh = isMesh && definition.blendMode == BlendMode::Opaque;
-		const GPUParticlesMesh::Motion::Identity motionIdentity{meshMainGeneration,
-			meshRuntime ? meshRuntime->generation : 0, globals::state->frameCount, updateTiming.frameIndex};
-		const bool updateMesh = isMesh && MeshReady(static_cast<uint32_t>(emitterIndex)) &&
-			(!opaqueMesh || (meshRuntime->motion && meshRuntime->motion->Ready(motionIdentity)));
+		const bool updateMesh = isMesh && MeshReady(static_cast<uint32_t>(emitterIndex));
 		if (isMesh && !updateMesh) { definition.pendingManualBursts = 0; definition.lastSpawnCount = 0; continue; }
 		std::optional<GPUParticlesRibbon::ProducerBindings> meshBindings;
-		if (updateMesh) meshBindings.emplace(context, std::array<ID3D11Resource*, 5>{particleBuffer->resource.get(), deadListBuffer->resource.get(), deadCountBuffer->resource.get(), meshRuntime->states->WritableResources()[0],
-			opaqueMesh ? meshRuntime->motion->WritableResources()[0] : nullptr});
+		if (updateMesh) meshBindings.emplace(context, std::array<ID3D11Resource*, 5>{particleBuffer->resource.get(), deadListBuffer->resource.get(), deadCountBuffer->resource.get(), meshRuntime->states->WritableResources()[0], nullptr});
 		const bool isCross = definition.renderMode == RenderMode::CrossBillboard;
 		bool updateCross = isCross && quota != 0 && CrossReady();
 		if (updateCross) {
@@ -6895,18 +7545,10 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 			const auto nativeSource = native.TicketFor(source);
 			definition.nativeContactBursts.Observe(nativeSource, sceneEventBursts);
 			const uint32_t index = static_cast<uint32_t>(emitterIndex);
-			if (updateMesh && nativeContact && nativeContact->ready) {
-				// BindEmitter validates the three *bound* main-pool identities, even
-				// though the CPU-owned contact shader never accesses the freelist output.
-				ID3D11UnorderedAccessView* main[]{ particleBuffer->uav.get(), deadListBuffer->uav.get(), deadCountBuffer->uav.get() };
-				context->CSSetUnorderedAccessViews(0, 3, main, nullptr);
-			}
-			const bool publish = nativeContact && nativeContact->ready &&
-				nativeContact->ready->HasInput(definition.contactInput, definition.contactBase, quota);
-			const bool matched = !publish || !updateMesh || (meshRuntime->states->BindEmitter(context, index, meshMainGeneration, updateTiming.frameIndex) &&
-				(!opaqueMesh || meshRuntime->motion->BindEmitter(context, index, motionIdentity)));
+			const bool matched = !updateMesh || (meshRuntime && meshRuntime->committed && meshRuntime->states &&
+				meshRuntime->states->Ready(meshMainGeneration, updateTiming.frameIndex));
 			if ((!isCross || updateCross) && matched)
-				AdvanceNativeContactEmitter(definition, index, opaqueMesh ? 3u : updateMesh ? 2u : updateCross ? 1u : 0u, deltaTime,
+				AdvanceNativeContactEmitter(definition, index, updateMesh ? 2u : updateCross ? 1u : 0u, deltaTime,
 					native.InheritedVelocity(source, definition.sourceVelocityScale), nativeSource);
 			if (updateCross) {
 				ID3D11UnorderedAccessView* empty = nullptr;
@@ -6959,14 +7601,19 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 			}
 			ribbonLogicalRate = static_cast<uint64_t>(whole);
 		}
-		const uint32_t rateCount = ComputeSpawnCount(definition, deltaTime, travelDistance, quota, emissionArea);
-		const uint32_t autoBurst = UpdateBurst(definition, deltaTime);
-		// Manual bursts ride on top of whatever the interval owed. burstCycles deliberately
-		// does not gate them: that counter paces the automatic schedule, and a swing that
-		// happens now must not be swallowed because the schedule ran out (section 7.4).
+		GPUParticlesKernel::EmissionClockState clock{
+			definition.emissionAccumulator,
+			definition.burstTimer,
+			definition.burstsFired
+		};
 		const uint64_t manualBurst = static_cast<uint64_t>(manualBursts) * static_cast<uint64_t>(definition.burstCount);
-		const uint64_t requested = static_cast<uint64_t>(rateCount) + static_cast<uint64_t>(autoBurst) + manualBurst;
-		uint32_t spawnCount = isCross && !updateCross ? 0u : static_cast<uint32_t>(std::min<uint64_t>(requested, quota));
+		const auto sched = AdvanceEmissionSchedule(
+			definition, clock, deltaTime, travelDistance, emissionArea, 1.0f, quota, manualBurst);
+		definition.emissionAccumulator = clock.accumulator;
+		definition.burstTimer = clock.burstTimer;
+		definition.burstsFired = clock.burstsFired;
+		const uint32_t autoBurst = sched.autoBurst;
+		uint32_t spawnCount = isCross && !updateCross ? 0u : sched.totalSpawnCount;
 		if (isRibbon && (manualBurst > UINT64_MAX - autoBurst || ribbonLogicalRate > UINT64_MAX - manualBurst - autoBurst)) {
 			InvalidateRibbon(false);
 			continue;
@@ -7023,14 +7670,13 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 		if (spawnCount > 0) {
 			profiler->BeginPass("GPUParticles::Emit");
 
-			context->CSSetShader(opaqueMesh ? meshRuntime->motion->EmitShader() : updateMesh ? meshRuntime->states->EmitShader() : updateRibbon ? ribbonRuntime.emit.get() : updateCross ? crossEmitCS.get() : emitCS.get(), nullptr, 0);
+			context->CSSetShader(updateMesh ? meshRuntime->states->EmitShader() : updateRibbon ? ribbonRuntime.emit.get() : updateCross ? crossEmitCS.get() : emitCS.get(), nullptr, 0);
 
 			// Slots 0-2 match the declarations in EmitCS.hlsl: the particles, then the
 			// freelist and its per emitter stack pointers.
 			ID3D11UnorderedAccessView* emitViews[] = { particleBuffer->uav.get(), deadListBuffer->uav.get(), deadCountBuffer->uav.get() };
 			context->CSSetUnorderedAccessViews(0, 3, emitViews, nullptr);
 			if (updateMesh && !meshRuntime->states->BindEmitter(context, static_cast<uint32_t>(emitterIndex), meshMainGeneration, updateTiming.frameIndex)) { profiler->EndPass(); continue; }
-			if (opaqueMesh && !meshRuntime->motion->BindEmitter(context, static_cast<uint32_t>(emitterIndex), motionIdentity)) { profiler->EndPass(); continue; }
 
 			ID3D11Buffer* emitConstantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
 			context->CSSetConstantBuffers(0, 2, emitConstantBuffers);
@@ -7126,12 +7772,6 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 
 			ID3D11UnorderedAccessView* nullEmitViews[] = { nullptr, nullptr, nullptr };
 			context->CSSetUnorderedAccessViews(0, 3, nullEmitViews, nullptr);
-			if (opaqueMesh) {
-				ID3D11UnorderedAccessView* history = nullptr;
-				ID3D11Buffer* publication = nullptr;
-				context->CSSetUnorderedAccessViews(4, 1, &history, nullptr);
-				context->CSSetConstantBuffers(4, 1, &publication);
-			}
 			ID3D11ShaderResourceView* nullCloudViews[] = { nullptr };
 			context->CSSetShaderResources(0, 1, nullCloudViews);
 			ID3D11Buffer* nullEmitConstantBuffers[] = { nullptr };
@@ -7179,7 +7819,10 @@ void GPUParticles::AdvanceParticles(float deltaTime)
 			context->CSSetConstantBuffers(2, 1, &emptyConstant);
 		}
 	}
-	if (nativeContactSlots != 0) FinishNativeContactFrame();
+	if (tier1ContactSlots != 0)
+		AdvanceDynamicContactInstances(deltaTime);
+	if (TotalContactSlots() != 0)
+		FinishNativeContactFrame();
 }
 
 void GPUParticles::InvalidateTransmittance()
@@ -7267,38 +7910,37 @@ void GPUParticles::BuildTransmittanceSurfaceDraws(GPUParticlesTransmittance::Inp
 	RibbonFrameState ribbon;
 	const bool ribbonReady = QueryRibbonFrameState(input.identity.frame, ribbon);
 	std::optional<bool> crossUploaded;
-	for (uint32_t index = 0; index < emitters.size(); ++index) {
-		const auto& emitter = emitters[index];
-		if (emitter.volume || GPUParticlesShadows::Classify(emitter.castShadows, emitter.volume,
+	auto appendSurfaceDraw = [&](const EmitterDefinition& emitter, uint32_t emitterId, uint32_t slotBase, uint32_t quota, uint32_t ribbonDense, uint32_t meshPresetIdx) {
+		if (emitter.volume || emitter.additivity >= 0.999f || GPUParticlesShadows::Classify(emitter.castShadows, emitter.volume,
 			emitter.renderMode == RenderMode::Mesh, emitter.blendMode == BlendMode::Opaque) != GPUParticlesShadows::Route::Transmittance ||
 			(emitter.material.opticalDepth <= 0 && emitter.materialTextureIndices[2] == kNoTexture))
-			continue;
+			return;
 		SurfaceDraw draw{};
 		draw.views[0] = input.identity.views[0];
-		uint64_t instances = emitter.quota;
+		uint64_t instances = quota;
 		uint32_t flags = 0;
 		switch (emitter.renderMode) {
 		case RenderMode::Volume:
-			continue;
+			return;
 		case RenderMode::Billboard:
 			draw.kind = SurfaceKind::Billboard;
 			break;
 		case RenderMode::CrossBillboard:
-			if (!emitter.quota || !emitter.cross.planeCount || !CrossReady()) continue;
+			if (!quota || !emitter.cross.planeCount || !CrossReady()) return;
 			if (!crossUploaded) crossUploaded = UploadCrossSnapshot(false);
-			if (!*crossUploaded) continue;
+			if (!*crossUploaded) return;
 			draw.kind = SurfaceKind::Cross;
-			draw.geometry = { emitter.cross.planeCount, emitter.quota, crossResourceGeneration, 0 };
-			draw.views[4] = crossEmitterBuffer->SRV();
+			draw.geometry = { emitter.cross.planeCount, quota, crossResourceGeneration, 0 };
+			draw.views[4] = crossEmitterBuffer->srv.get();
 			draw.views[5] = crossStateBuffer->srv.get();
 			instances *= emitter.cross.planeCount;
 			break;
 		case RenderMode::Ribbon: {
-			if (!ribbonReady || emitter.ribbonDense >= ribbonRuntime.flows.size()) continue;
-			const auto& data = ribbonRuntime.flows[emitter.ribbonDense].data;
-			if ((data.publication.w & 1u) == 0 || data.render.w != index) continue;
+			if (!ribbonReady || ribbonDense >= ribbonRuntime.flows.size()) return;
+			const auto& data = ribbonRuntime.flows[ribbonDense].data;
+			if ((data.publication.w & 1u) == 0 || data.render.w != emitterId) return;
 			instances = uint64_t(data.ranges.y) * data.render.z;
-			if (!instances || instances > UINT32_MAX) continue;
+			if (!instances || instances > UINT32_MAX) return;
 			draw.kind = SurfaceKind::Ribbon;
 			draw.geometry = { static_cast<uint32_t>(instances), 1u,
 				static_cast<uint32_t>(ribbon.resourceGeneration), static_cast<uint32_t>(ribbon.resourceGeneration >> 32) };
@@ -7310,15 +7952,15 @@ void GPUParticles::BuildTransmittanceSurfaceDraws(GPUParticlesTransmittance::Inp
 			break;
 		}
 		case RenderMode::Mesh: {
-			if (!MeshReady(index)) continue;
+			if (!MeshReady(meshPresetIdx)) return;
 			const auto& mesh = *meshRuntime;
-			if (index >= mesh.drawRows.size() || index >= mesh.frameMetadata.size() ||
-				!mesh.vertices || !mesh.triangles || !mesh.draws) continue;
-			const auto& row = mesh.drawRows[index];
-			const auto& publication = mesh.frameMetadata[index].publication;
-			if (row.w != 1 || !row.y) continue;
+			if (meshPresetIdx >= mesh.drawRows.size() || emitterId >= mesh.frameMetadata.size() ||
+				!mesh.vertices || !mesh.triangles || !mesh.draws) return;
+			const auto& row = mesh.drawRows[meshPresetIdx];
+			const auto& publication = mesh.frameMetadata[emitterId].publication;
+			if (row.w != 1 || !row.y) return;
 			instances *= row.y;
-			if (instances > mesh.limits.trianglesPerGroup || instances > GPUParticlesMesh::Geometry::MaximumBufferElements) continue;
+			if (instances > mesh.limits.trianglesPerGroup || instances > GPUParticlesMesh::Geometry::MaximumBufferElements) return;
 			draw.kind = SurfaceKind::Mesh;
 			draw.constants.meshPublication = { publication.x, publication.y, publication.z, publication.w };
 			draw.views[11] = mesh.vertices->srv.get();
@@ -7331,11 +7973,24 @@ void GPUParticles::BuildTransmittanceSurfaceDraws(GPUParticlesTransmittance::Inp
 			break;
 		}
 		}
-		if (!instances || instances > UINT32_MAX) continue;
-		const auto data = BuildEmitterData(emitter, emitter.previousWorldPosition, index, emitter.slotBase, 0);
+		if (!instances || instances > UINT32_MAX) return;
+		auto data = BuildEmitterData(emitter, emitter.previousWorldPosition, emitterId, slotBase, 0);
+		data.maxParticles = quota;
 		std::memcpy(draw.emitter.data(), &data, sizeof(data));
-		draw.constants.control = { index, flags, static_cast<uint32_t>(instances), 0 };
+		draw.constants.control = { emitterId, flags, static_cast<uint32_t>(instances), 0 };
 		input.surfaces.push_back(std::move(draw));
+	};
+	for (uint32_t index = 0; index < emitters.size(); ++index) {
+		const auto& emitter = emitters[index];
+		appendSurfaceDraw(emitter, index, emitter.slotBase, emitter.quota, emitter.ribbonDense, index);
+	}
+	for (const auto& p : dynamicRenderParticipants) {
+		const bool isHistoryRibbon = (p.renderMode == static_cast<uint32_t>(RenderMode::Ribbon)) &&
+			ribbonReady && p.ribbonDense < ribbonRuntime.flows.size() &&
+			ribbonRuntime.flows[p.ribbonDense].data.mode.x == 0u && p.ribbonEntries > 0u;
+		if ((!isHistoryRibbon && (p.quota == 0 || p.slotBase == UINT32_MAX)) || p.presetEmitterIndex >= emitters.size())
+			continue;
+		appendSurfaceDraw(emitters[p.presetEmitterIndex], p.globalInstanceId, p.slotBase, p.quota, p.ribbonDense, p.presetEmitterIndex);
 	}
 }
 
@@ -7368,7 +8023,7 @@ bool GPUParticles::HasConfiguredTransmittanceCasters() const noexcept
 			continue;
 		if (emitter.volume) {
 			if (emitter.quota > 0) return true;
-		} else if ((emitter.quota > 0 || emitter.renderMode == RenderMode::Ribbon) &&
+		} else if (emitter.additivity < 0.999f && (emitter.quota > 0 || emitter.renderMode == RenderMode::Ribbon) &&
 			(emitter.material.opticalDepth > 0 || emitter.materialTextureIndices[2] != kNoTexture)) {
 			return true;
 		}
@@ -7553,6 +8208,7 @@ void GPUParticles::InjectClusteredLights(
 	uint32_t& a_outMaxClusteredLights) noexcept
 {
 	a_outMaxClusteredLights = a_cpuLightCount;
+	sceneLightInject.valid = false;
 	if (!loaded || !settings.Enabled || !settings.EnableParticleSceneLighting || settings.MaxParticleSceneLights == 0)
 		return;
 	if (!a_lightsUAV || !a_totalCountUAV || a_cpuLightCount >= a_maxLights)
@@ -7572,12 +8228,12 @@ void GPUParticles::InjectClusteredLights(
 			return;
 
 		const auto& effects11 = globals::features::effects11;
-		for (const auto& emitter : emitters) {
-			if (!emitter.sceneLight.emitLight || emitter.quota == 0 || emitter.slotBase >= frameState.slotCount)
-				continue;
-			const uint32_t poolCount = std::min(emitter.quota, frameState.slotCount - emitter.slotBase);
+		auto appendLightEmitter = [&](const EmitterDefinition& emitter, uint32_t slotBase, uint32_t quota) {
+			if (!emitter.sceneLight.emitLight || quota == 0 || slotBase >= frameState.slotCount)
+				return;
+			const uint32_t poolCount = std::min(quota, frameState.slotCount - slotBase);
 			if (poolCount == 0)
-				continue;
+				return;
 
 			const uint32_t maxCount = std::clamp(emitter.sceneLight.maxCount, 1u, 256u);
 			const uint32_t stride = emitter.sceneLight.stride > 0 ?
@@ -7586,14 +8242,14 @@ void GPUParticles::InjectClusteredLights(
 			const uint32_t availableSteps = (poolCount + stride - 1u) / stride;
 			const uint32_t workCount = std::min(maxCount, availableSteps);
 			if (workCount == 0)
-				continue;
+				return;
 
 			SceneLightEmitterEntry entry{};
-			entry.range = uint4(emitter.slotBase, poolCount, stride, totalWorkItems);
+			entry.range = uint4(slotBase, poolCount, stride, totalWorkItems);
 			const uint32_t flags = (emitter.sceneLight.useInverseSquare ? 1u : 0u) |
 			                       (emitter.sceneLight.fadeInOut ? 2u : 0u) |
 			                       (emitter.sceneLight.useColorCurve ? 4u : 0u);
-			entry.countsAndFlags = uint4(workCount, flags, 0u, 0u);
+			entry.countsAndFlags = uint4(workCount, flags, emitter.sceneLight.emitLightChannel & 0xFFu, 0u);
 
 			const float emissiveScale = emitter.material.emissionStrength > 0.0f ? emitter.material.emissionStrength : 1.0f;
 			const bool hasEmissiveColor = emitter.material.emissionColor[0] > 0.0f || emitter.material.emissionColor[1] > 0.0f || emitter.material.emissionColor[2] > 0.0f;
@@ -7621,6 +8277,15 @@ void GPUParticles::InjectClusteredLights(
 
 			entries.push_back(entry);
 			totalWorkItems += workCount;
+		};
+
+		for (const auto& emitter : emitters) {
+			appendLightEmitter(emitter, emitter.slotBase, emitter.quota);
+		}
+		for (const auto& participant : dynamicRenderParticipants) {
+			if (participant.quota == 0 || participant.slotBase == UINT32_MAX || participant.presetEmitterIndex >= emitters.size())
+				continue;
+			appendLightEmitter(emitters[participant.presetEmitterIndex], participant.slotBase, participant.quota);
 		}
 
 		if (entries.empty() || totalWorkItems == 0)
@@ -7660,6 +8325,28 @@ void GPUParticles::InjectClusteredLights(
 			buf->CreateSRV(srvDesc);
 			sceneLightInject.entries = std::move(buf);
 			sceneLightInject.entryCapacity = newCap;
+		}
+		if (!sceneLightInject.owners) {
+			D3D11_BUFFER_DESC ownerDesc{};
+			ownerDesc.Usage = D3D11_USAGE_DEFAULT;
+			ownerDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+			ownerDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+			ownerDesc.StructureByteStride = sizeof(uint32_t) * 4u;
+			ownerDesc.ByteWidth = ownerDesc.StructureByteStride * LightLimitFix::MAX_LIGHTS;
+			auto ownerBuf = eastl::make_unique<Buffer>(ownerDesc, nullptr, "GPUParticles::SceneLightOwners");
+			D3D11_SHADER_RESOURCE_VIEW_DESC ownerSrv{};
+			ownerSrv.Format = DXGI_FORMAT_UNKNOWN;
+			ownerSrv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+			ownerSrv.Buffer.FirstElement = 0;
+			ownerSrv.Buffer.NumElements = LightLimitFix::MAX_LIGHTS;
+			ownerBuf->CreateSRV(ownerSrv);
+			D3D11_UNORDERED_ACCESS_VIEW_DESC ownerUav{};
+			ownerUav.Format = DXGI_FORMAT_UNKNOWN;
+			ownerUav.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+			ownerUav.Buffer.FirstElement = 0;
+			ownerUav.Buffer.NumElements = LightLimitFix::MAX_LIGHTS;
+			ownerBuf->CreateUAV(ownerUav);
+			sceneLightInject.owners = std::move(ownerBuf);
 		}
 
 		auto context = globals::d3d::context;
@@ -7710,12 +8397,12 @@ void GPUParticles::InjectClusteredLights(
 
 		ID3D11Buffer* cbs[] = { sceneLightInject.constants->CB() };
 		ID3D11ShaderResourceView* srvs[] = { frameState.particles.get(), sceneLightInject.entries->srv.get() };
-		ID3D11UnorderedAccessView* uavs[] = { a_lightsUAV, a_totalCountUAV };
+		ID3D11UnorderedAccessView* uavs[] = { a_lightsUAV, a_totalCountUAV, sceneLightInject.owners->uav.get() };
 
 		context->CSSetShader(sceneLightInject.shader.get(), nullptr, 0);
 		context->CSSetConstantBuffers(0, 1, cbs);
 		context->CSSetShaderResources(0, 2, srvs);
-		context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+		context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
 
 		const uint32_t groups = (totalWorkItems + 63u) / 64u;
 		if (globals::profiler)
@@ -7729,10 +8416,14 @@ void GPUParticles::InjectClusteredLights(
 		context->CSSetConstantBuffers(0, 1, &nullCB);
 		ID3D11ShaderResourceView* nullSRVs[2]{};
 		context->CSSetShaderResources(0, 2, nullSRVs);
-		ID3D11UnorderedAccessView* nullUAVs[2]{};
-		context->CSSetUnorderedAccessViews(0, 2, nullUAVs, nullptr);
+		ID3D11UnorderedAccessView* nullUAVs[3]{};
+		context->CSSetUnorderedAccessViews(0, 3, nullUAVs, nullptr);
 
 		a_outMaxClusteredLights = maxTotalLights;
+		sceneLightInject.lastFrame = a_frame;
+		sceneLightInject.lastCpuBase = a_cpuLightCount;
+		sceneLightInject.lastMaxTotal = maxTotalLights;
+		sceneLightInject.valid = true;
 	} catch (const std::exception& e) {
 		logger::error("[GPU Particles] InjectClusteredLights failed ({}); continuing with CPU lights only", e.what());
 		a_outMaxClusteredLights = a_cpuLightCount;
@@ -7770,7 +8461,7 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 	diagnosticsPanelVisible = false;
 	try {
 		if (shaderCacheClearRequested.exchange(false, std::memory_order_acq_rel)) ApplyShaderCacheClear();
-		if (nativeContactSlots == 0 && nativeContact) RetireNativeContact();
+		if (TotalContactSlots() == 0 && nativeContact) RetireNativeContact();
 		if (!loaded || !settings.Enabled || !globals::d3d::context || state->IsMainOrLoadingMenuOpen() || !RE::Main::WorldRootCamera()) {
 			if (nativeContact && !nativeContactSuspended) InvalidateNativeContact(true);
 			nativeContactSuspended = true;
@@ -7789,9 +8480,38 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 		if (nativeContact) ObserveNativeContactPause(paused);
 		const float simDt = paused ? 0.0f : (globals::game::deltaTime ? *globals::game::deltaTime : 0.0f);
 		UpdateBinderForFrame(simDt, paused);
+		float focusPosArr[3]{};
+		const float* focusPosPtr = nullptr;
+		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+			const auto p = player->GetPosition();
+			focusPosArr[0] = p.x;
+			focusPosArr[1] = p.y;
+			focusPosArr[2] = p.z;
+			focusPosPtr = focusPosArr;
+		}
 		std::vector<GPUParticlesKernel::PendingSlabClear> pendingKernelClears;
 		bool needKernelFullWipe = false;
-		runtimeKernel.ConsumeAndAdvance(simDt, paused, pendingKernelClears, needKernelFullWipe);
+		runtimeKernel.ConsumeAndAdvance(simDt, paused, pendingKernelClears, needKernelFullWipe, focusPosPtr);
+		{
+			const auto& ct = runtimeKernel.ContactTelemetry();
+			if (ct.eventVersion != 0ull) {
+				static uint64_t lastEventVer = 0ull;
+				static uint32_t lastWarnFrame = UINT32_MAX;
+				static std::string lastWarnPreset;
+				const uint32_t curFrame = state->frameCount;
+				if (ct.eventVersion != lastEventVer &&
+					(ct.lastEventPreset != lastWarnPreset || lastWarnFrame == UINT32_MAX || curFrame - lastWarnFrame >= 300u)) {
+					lastEventVer = ct.eventVersion;
+					lastWarnFrame = curFrame;
+					lastWarnPreset = ct.lastEventPreset;
+					logger::warn(
+						"[GPU Particles][Contact] Admission {}: preset='{}' need={} free={}/{} (CpuPick={} DrainOnly={} Downgraded={} Rejected={})",
+						ct.lastEventReason ? ct.lastEventReason : "overflow",
+						ct.lastEventPreset, ct.lastEventNeed, ct.lastEventAvail, ct.capacitySlots,
+						ct.cpuActiveCount, ct.drainOnlyCount, ct.downgradedActiveCount, ct.rejectedTotal);
+				}
+			}
+		}
 		updateTiming = {};
 		updateTiming.deltaTimeAndTime = float2(simDt, 0.0f);
 		updateTiming.frameIndex = frameIndex++;
@@ -7813,15 +8533,16 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 				if (a_phase == GPUParticlesFrame::Phase::Early)
 					AdvanceRibbonSources(updateTiming.deltaTimeAndTime.x, paused);
 			}
-			const bool revokePausedContact = paused && nativeContact && nativeContactSlots != 0 &&
+			const bool revokePausedContact = paused && nativeContact && TotalContactSlots() != 0 &&
 				(nativeContact->resetRanges || nativeContact->scene != GPUParticlesContact::CurrentScene() ||
 					nativeContact->pool != frameLifecycle.Generation());
-			if ((!paused || revokePausedContact) && particleBuffer && deadListBuffer && deadCountBuffer) {
+			const bool hasPendingKernelClear = needKernelFullWipe || !pendingKernelClears.empty();
+			if ((!paused || revokePausedContact || hasPendingKernelClear) && particleBuffer && deadListBuffer && deadCountBuffer) {
 				GPUParticlesFrame::UpdateBindings bindings(globals::d3d::context,
 					{ particleBuffer->resource.get(), deadListBuffer->resource.get(), deadCountBuffer->resource.get(), crossStateBuffer ? crossStateBuffer->resource.get() : nullptr });
 				PrepareAndRunDynamicBatchedUpdate(globals::d3d::context, simDt, paused, pendingKernelClears, needKernelFullWipe);
 				if (paused) {
-					if (!PrepareNativeContactFrame(0.0f, true)) throw std::runtime_error("paused native collision range cannot be revoked");
+					if (revokePausedContact && !PrepareNativeContactFrame(0.0f, true)) throw std::runtime_error("paused native collision range cannot be revoked");
 				} else {
 					BuildCrossSnapshot();
 					AdvanceParticles(updateTiming.deltaTimeAndTime.x);
@@ -7856,7 +8577,7 @@ void GPUParticles::OnMainMenuOpened()
 	runtimeKernel.OnMainMenuOpened();
 }
 
-void GPUParticles::ExecuteClearSlab(ID3D11DeviceContext* a_context, uint32_t a_slotBase, uint32_t a_quota, uint32_t a_deadCountIndex, bool a_resetDeadCount)
+void GPUParticles::ExecuteClearSlab(ID3D11DeviceContext* a_context, uint32_t a_slotBase, uint32_t a_quota, uint32_t a_deadCountIndex, bool a_resetDeadCount, uint32_t a_logicalQuota)
 {
 	if (!a_context || !clearSlabCS || !clearSlabCB || !particleBuffer || !deadListBuffer || !deadCountBuffer || a_quota == 0)
 		return;
@@ -7864,7 +8585,13 @@ void GPUParticles::ExecuteClearSlab(ID3D11DeviceContext* a_context, uint32_t a_s
 	cbData.slotBase = a_slotBase;
 	cbData.quota = a_quota;
 	cbData.deadCountIndex = a_deadCountIndex;
-	cbData.resetDeadCount = a_resetDeadCount ? 1u : 0u;
+	if (!a_resetDeadCount) {
+		cbData.resetDeadCount = 0u;
+	} else if (a_logicalQuota > 0 && a_logicalQuota < a_quota) {
+		cbData.resetDeadCount = 0x80000000u | (a_logicalQuota & 0x7FFFFFFFu);
+	} else {
+		cbData.resetDeadCount = 1u;
+	}
 	clearSlabCB->Update(cbData);
 
 	ID3D11Buffer* cbs[1] = { clearSlabCB->CB() };
@@ -8602,7 +9329,6 @@ void GPUParticles::Draw()
 	std::optional<GPUParticlesSceneMotion::ReadAliasScope> motionReadAliases;
 	if (motionTarget) motionReadAliases.emplace(context, engineMotion.texture);
 	GPUParticlesCross::DrawBindings crossSlots(context);
-	ParticlePointDetail::VertexResultSlot pointResultSlot(context);
 	std::optional<GPUParticlesRibbon::RenderBindings> ribbonSlots;
 	ribbonSlots.emplace(context);
 	PrepareRibbonConsumerResources();
@@ -8611,10 +9337,9 @@ void GPUParticles::Draw()
 
 	auto* profiler = globals::profiler;
 
-	// Simulated positions are final; sort indirection later still indexes this global-slot result.
+	// Point lighting now evaluates after UploadEmitterRenderData(lightingFrame) so
+	// EmitterRenderData carries this frame's latest static and dynamic receiver policies.
 	ParticleLighting::Frame lightingFrame(globals::state->frameCount);
-	ID3D11ShaderResourceView* pointResult = UpdatePointLighting(lightingFrame);
-	context->VSSetShaderResources(3, 1, &pointResult);
 
 	// Per emitter live counts, i.e. the number the pool actually let each emitter keep.
 	// deadCountBuffer[i] is emitter i's freelist head, so alive_i = quota_i - head_i
@@ -9063,6 +9788,10 @@ void GPUParticles::Draw()
 
 		ID3D11RenderTargetView* renderTargets[] = { main.RTV, motionTarget };
 		context->OMSetRenderTargets(motionTarget ? 2u : 1u, renderTargets, mainDSV);
+		if (lightProxyDebugMode != 0u) {
+			constexpr float kDebugBlack[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			context->ClearRenderTargetView(main.RTV, kDebugBlack);
+		}
 
 		// Clip probe (see kClipProbeWords). Cleared before the draw and bound as output merger UAVs at
 		// slots 1 and 2, which is where RenderPS.hlsl publishes one fragment's view space position. The
@@ -9122,7 +9851,6 @@ void GPUParticles::Draw()
 		} fogViewScope(context);
 		globals::features::exponentialHeightFog.BindIntegratedLightScatteringForMainView(context,
 			cameraResolvedThisFrame && volumeCameraMirrorValid ? lightingInputs.constants[2].Get() : nullptr, uploadedCameraPos);
-		lastLightingFrame = lightingFrame; // CPU verdicts only; COM references end with this scope.
 
 		// The per emitter data the draws read: the curves, the sprite's slice and the
 		// soft particle distances. The grouped draw has no per emitter constant buffer
@@ -9138,26 +9866,137 @@ void GPUParticles::Draw()
 		// it needs is missing.
 		lastFrameShadowAvailability = ShadowAvailabilityOf(lightingFrame.directionalShadow);
 		UploadEmitterRenderData(lightingFrame);
-		// Keep the existing RGB transport to the sprite/Cross VS, Volume PS and
-		// Ribbon endpoint interpolation. Never write to L3b's own output buffers.
+		const bool wantTransparentPoint = LegacyWantsPointLighting() || MeshWantsPointLighting();
+		const bool frozenOk = PrepareFrozenPointInputs(lightingFrame, wantTransparentPoint, true);
+		lastLightingFrame = lightingFrame; // CPU verdicts only; COM references end with this scope.
+
+		bool wantsSceneProxy = false;
+		bool wantsParticleProxy = false;
+		const auto accumulateProxyDemand = [&](uint32_t globalInstanceId, RenderMode mode, uint32_t entries, float litAmount, uint32_t policy, uint32_t mask, bool emitsLight, uint32_t cacheMode) {
+			if (mode == RenderMode::Volume || mode == RenderMode::Mesh || !entries || litAmount <= 0.0f) return;
+			if (globalInstanceId < instanceLocalAtlasSlotPlusOne.size() && instanceLocalAtlasSlotPlusOne[globalInstanceId] > 0u) return;
+			if ((mask & 0x01u) != 0u) wantsSceneProxy = true;
+			const bool routeToVS =
+				(policy != 2u) &&
+				((cacheMode == 2u && (mask & ~0x01u) != 0u) ||
+				 (policy == 0u && emitsLight) ||
+				 ((mask & ~0x03u) != 0u));
+			if (!routeToVS && policy != 2u && (mask & 0x02u) != 0u) wantsParticleProxy = true;
+		};
+		for (uint32_t ei = 0; ei < static_cast<uint32_t>(emitters.size()); ++ei) {
+			const auto& e = emitters[ei];
+			accumulateProxyDemand(ei, e.renderMode, EmitterSortEntryCount(e), e.litAmount,
+				e.sceneLight.receiveParticleLights, e.sceneLight.receiveLightMask,
+				e.sceneLight.emitLight, e.sceneLight.lightCacheMode);
+		}
+		for (const auto& p : dynamicRenderParticipants) {
+			const uint32_t entries = p.renderMode == static_cast<uint32_t>(RenderMode::Ribbon) ? p.ribbonEntries : p.quota;
+			accumulateProxyDemand(p.globalInstanceId, static_cast<RenderMode>(p.renderMode), entries, p.litAmount,
+				p.receiveParticleLights, p.receiveLightMask,
+				p.emitsLight, p.lightCacheMode);
+		}
+		const auto& llfSnapshot = globals::features::lightLimitFix.particleSnapshot;
+		const bool hasActiveParticleLights = frozenOk && sceneLightInject.valid &&
+			sceneLightInject.lastFrame == lightingFrame.frame &&
+			pointLighting.frozen.maxGpuClustered > pointLighting.frozen.clusteredCount;
+
+		GPUParticlesLightProxy::BakeInput bakeInput{};
+		if (frozenOk) {
+			const auto& f = pointLighting.frozen;
+			bakeInput.frame = f.frame;
+			bakeInput.view = f.view;
+			bakeInput.projection = f.projection;
+			bakeInput.invViewProj = f.invViewProj;
+			bakeInput.camera = f.camera;
+			bakeInput.depth = f.depth;
+			std::copy_n(f.clusterSize, 3, bakeInput.clusterSize);
+			bakeInput.clusteredCount = f.clusteredCount;
+			bakeInput.maxGpuClustered = f.maxGpuClustered;
+			bakeInput.ownerCapacity = f.ownerCapacity;
+			bakeInput.pointConstants = f.constants;
+			bakeInput.clusterCamera = f.clusterCamera;
+			bakeInput.srvs = f.srvs;
+			bakeInput.sampler = f.sampler;
+		} else {
+			bakeInput.clusteredCount = llfSnapshot.clusteredCount;
+		}
+		if (globals::features::linearLighting.loaded && globals::features::linearLighting.settings.enableLinearLighting) {
+			bakeInput.enableLinearLighting = 1u;
+			bakeInput.lightGamma = globals::features::linearLighting.settings.lightGamma;
+			bakeInput.pointLightMult = globals::features::linearLighting.settings.pointLightMult;
+		}
+		bakeInput.sceneTemporalWeight = settings.SceneProxyTemporalWeight;
+		bakeInput.debugMode = lightProxyDebugMode;
+		const auto bakeResult = lightProxy.Bake(
+			globals::d3d::device,
+			context,
+			bakeInput,
+			frozenOk && wantsSceneProxy,
+			frozenOk && wantsParticleProxy,
+			globals::features::inverseSquareLighting.loaded,
+			hasActiveParticleLights,
+			frozenOk ? std::span<const GPUParticlesLightProxy::LocalAtlasSlotInput>(frameLocalAtlasSlots) : std::span<const GPUParticlesLightProxy::LocalAtlasSlotInput>{});
+
+		ID3D11Buffer* proxyCB = lightProxy.SampleConstantsCB();
+		context->VSSetConstantBuffers(9, 1, &proxyCB);
+		context->PSSetConstantBuffers(9, 1, &proxyCB);
+		ID3D11ShaderResourceView* vsSegCViews[3]{
+			frozenOk ? pointLighting.frozen.srvs[0] : nullptr,
+			frozenOk ? pointLighting.frozen.srvs[8] : nullptr,
+			frozenOk ? pointLighting.frozen.srvs[7] : nullptr
+		};
+		context->VSSetShaderResources(16, 3, vsSegCViews);
+		const auto proxySrvs = lightProxy.ProxySRVs();
+		const auto localAtlasSrvs = lightProxy.LocalAtlasSRVs();
+		ID3D11ShaderResourceView* psProxyViews[4]{
+			bakeResult.sceneValid ? proxySrvs[0] : nullptr,
+			bakeResult.sceneValid ? proxySrvs[1] : nullptr,
+			bakeResult.particleValid ? proxySrvs[2] : nullptr,
+			bakeResult.particleValid ? proxySrvs[3] : nullptr
+		};
+		context->PSSetShaderResources(24, 4, psProxyViews);
+		ID3D11ShaderResourceView* psLocalAtlasViews[3]{
+			bakeResult.localAtlasValid ? localAtlasSrvs[0] : nullptr,
+			bakeResult.localAtlasValid ? localAtlasSrvs[1] : nullptr,
+			bakeResult.localAtlasValid ? localAtlasSrvs[2] : nullptr
+		};
+		context->PSSetShaderResources(47, 3, psLocalAtlasViews);
+
+		// Keep the existing RGB transport to the sprite/Cross VS and Ribbon endpoint interpolation
+		// for T5 screen-space bounce (direct light now travels through the dual-bucket 3D proxy / Seg C VS).
+		ID3D11ShaderResourceView* pointResult = nullptr;
 		std::optional<GPUParticlesScreenSpaceBounce::ScopedRibbonIrradiance> ribbonBounce;
 		if (settings.EnableScreenSpaceBounce && haveViewport && viewport.TopLeftX == 0 && viewport.TopLeftY == 0) {
-			const auto bounce = EvaluateScreenSpaceBounce(main.texture, pointResult);
+			const auto bounce = EvaluateScreenSpaceBounce(main.texture, nullptr);
 			if (bounce.centers) {
 				pointResult = bounce.centers;
-				context->VSSetShaderResources(3, 1, &pointResult);
 			}
 			if (bounce.endpoints)
 				ribbonBounce.emplace(ribbonConsumer.points, screenSpaceBounce.endpoints, ribbonConsumer.pointReady);
 		}
-		// Legacy optional consumers prepare their original population; Mesh owns only the post-sort bridge.
-		if (meshRuntime) meshRuntime->groupAdmission = false;
-		const bool crossDrawReady = PrepareCrossDraws();
-		// Commit the healthy native plan first. Ribbon keeps it until its optional transaction succeeds.
-		// A failed Cross preparation is excluded here, before any group is marked consumed.
+		context->VSSetShaderResources(3, 1, &pointResult);
+		// Stage A: collect shape admissions and build renderGroups once (frozen for all consumers).
+		RibbonFrameState publishedRibbon{};
+		const bool ribbonEligible = ribbonConsumer.available && globals::state &&
+			QueryRibbonFrameState(globals::state->frameCount, publishedRibbon) &&
+			ribbonConsumer.generation == publishedRibbon.resourceGeneration;
+		ribbonConsumer.ready = ribbonEligible;
+		const bool meshEligible = meshRuntime && meshRuntime->committed && globals::state &&
+			!(meshRuntime->groupsAttempt == globals::state->frameCount && !meshRuntime->sortPacketsReady);
+		if (meshRuntime) meshRuntime->groupAdmission = meshEligible;
 		BuildRenderGroups();
-		const bool ribbonDrawReady = PrepareRibbonDraws();
-		if (meshRuntime) PrepareMeshGroups();
+
+		// Stage B: bind each admitted consumer read-only against the frozen renderGroups.
+		const bool meshGroupsReady = meshEligible ? PrepareMeshGroups() : false;
+		const bool ribbonDrawReady = ribbonEligible ? PrepareRibbonDraws() : false;
+		if (ribbonEligible && !ribbonDrawReady && meshGroupsReady && meshRuntime && meshRuntime->groupAdmission) {
+			if (!PrepareMeshSortPackets()) {
+				meshRuntime->groupAdmission = false;
+				meshRuntime->sortPacketsReady = false;
+				BuildRenderGroups();
+			}
+		}
+		const bool crossDrawReady = PrepareCrossDraws();
 
 		// The anchor probe measures the SAME input, so the frame's answer
 		// applies to it too: with no shadow input there is nothing to measure,
@@ -9181,6 +10020,14 @@ void GPUParticles::Draw()
 		for (const auto& group : renderGroups)
 			maxGroupEntries = std::max(maxGroupEntries, group.totalEntries);
 
+		if (maxGroupEntries > sortCapacity && maxGroupEntries <= kMaxSortPrimitives) {
+			try {
+				CreateSortResources();
+			} catch (const std::exception& e) {
+				logger::warn("[GPU Particles] Dynamic sort resource grow failed ({}); falling back to unsorted draw", e.what());
+			}
+		}
+
 		const bool sortReady = settings.DepthSort && renderVSSorted && renderPS && premultipliedBlendState &&
 			sortBuildCS && sortHistogramCS && sortScanCS && sortScatterCS &&
 			emitterRenderDataBuffer && emitterTextureArray &&
@@ -9188,8 +10035,23 @@ void GPUParticles::Draw()
 
 		if (!sortReady && !sortFallbackReported) {
 			sortFallbackReported = true;
-			logger::warn("[GPU Particles] The depth sort is unavailable ({}); the alpha and premultiplied emitters are drawn additively instead",
-				!settings.DepthSort ? "the panel's Depth Sort switch is off" : "the sort shaders, buffers or blend state are missing");
+			logger::warn(
+				"[GPU Particles] The depth sort is unavailable ({}); detail: depthSort={} vsSorted={} ps={} pmaBlend={} cs=[{},{},{},{}] rdBuf={} texArr={} usable={} (cap={} need={} groups={}); the alpha and premultiplied emitters are drawn additively instead",
+				!settings.DepthSort ? "the panel's Depth Sort switch is off" : "the sort shaders, buffers or blend state are missing",
+				settings.DepthSort,
+				static_cast<bool>(renderVSSorted),
+				static_cast<bool>(renderPS),
+				static_cast<bool>(premultipliedBlendState),
+				static_cast<bool>(sortBuildCS),
+				static_cast<bool>(sortHistogramCS),
+				static_cast<bool>(sortScanCS),
+				static_cast<bool>(sortScatterCS),
+				static_cast<bool>(emitterRenderDataBuffer),
+				static_cast<bool>(emitterTextureArray),
+				SortResourcesUsable(maxGroupEntries),
+				sortCapacity,
+				maxGroupEntries,
+				renderGroups.size());
 		}
 
 		// Omit only emitters actually admitted to the sorted draw from the additive pass.
@@ -9205,8 +10067,9 @@ void GPUParticles::Draw()
 		// so an emitter without a sprite never reads the array.
 		ID3D11ShaderResourceView* spriteViews[] = { emitterTextureArray ? emitterTextureArray->srv.get() : nullptr };
 		context->PSSetShaderResources(0, 1, spriteViews);
-		ID3D11ShaderResourceView* renderDataViews[] = { emitterRenderDataBuffer ? emitterRenderDataBuffer->SRV() : nullptr };
+		ID3D11ShaderResourceView* renderDataViews[] = { emitterRenderDataBuffer ? emitterRenderDataBuffer->srv.get() : nullptr };
 		context->PSSetShaderResources(1, 1, renderDataViews);
+		context->VSSetShaderResources(2, 1, renderDataViews);
 		ID3D11ShaderResourceView* materialViews[4]{};
 		for (size_t usage = 0; usage < materialTextureArrays.size(); ++usage)
 			materialViews[usage] = materialTextureArrays[usage] ? materialTextureArrays[usage]->srv.get() : nullptr;
@@ -9274,6 +10137,8 @@ void GPUParticles::Draw()
 		// (docs/design/culling-indirect.md section 20.16), so every emitter below draws its
 		// full slot range and no survivor count is collected.
 		for (size_t emitterIndex = 0; emitterIndex < emitters.size(); ++emitterIndex) {
+			if (sortedEmitters[emitterIndex])
+				continue;
 			const auto& definition = emitters[emitterIndex];
 			if (definition.renderMode == RenderMode::Mesh) {
 				if (definition.blendMode != BlendMode::Additive || !MeshReady(static_cast<uint32_t>(emitterIndex))) continue;
@@ -9303,9 +10168,6 @@ void GPUParticles::Draw()
 				continue;
 			const uint32_t quota = definition.quota;
 			if (quota == 0)
-				continue;
-
-			if (sortedEmitters[emitterIndex])
 				continue;
 
 			// Both these emitters and the sorted path use the same premultiplied output.
@@ -9444,11 +10306,37 @@ void GPUParticles::Draw()
 			if (crossGeometry && !BindCrossDraw(quota, definition.cross.planeCount, instances)) continue;
 			if (spriteDepthDecision.drawSprites) context->DrawInstanced(4, instances, 0, 0);
 		}
-		if (spriteDepthDecision.drawSprites) {
-			context->OMSetBlendState(additiveDrawBlend, nullptr, 0xFFFFFFFF);
+		if (ribbonDrawReady && spriteDepthDecision.drawSprites) {
+			for (const auto& p : dynamicRenderParticipants) {
+				if (p.renderMode != static_cast<uint32_t>(RenderMode::Ribbon) || p.ribbonDense >= ribbonRuntime.flows.size() || p.presetEmitterIndex >= emitters.size())
+					continue;
+				const auto& definition = emitters[p.presetEmitterIndex];
+				if (definition.blendMode != BlendMode::Additive)
+					continue;
+				const auto& data = ribbonRuntime.flows[p.ribbonDense].data;
+				uint32_t instances = 0;
+				if (!BindRibbonDraw(data.ranges.y * data.render.z, 1u, p.ribbonDense, instances))
+					continue;
+				ID3D11ShaderResourceView* mainParticleView = particleBuffer ? particleBuffer->srv.get() : nullptr;
+				context->VSSetShaderResources(0, 1, &mainParticleView);
+				context->OMSetBlendState(additiveDrawBlend, nullptr, 0xFFFFFFFF);
+				context->OMSetDepthStencilState(p.occlude && mainDSV ? occludeDepthStates[depthFuncIndex].get() : noDepthState, 0);
+				context->VSSetShader(ribbonConsumer.vertex.get(), nullptr, 0);
+				context->PSSetShader(ribbonConsumer.pixel[clipProbeActive].get(), nullptr, 0);
+				EmitterData ed = BuildEmitterData(definition, definition.previousWorldPosition, p.globalInstanceId, p.slotBase, 0);
+				ed.maxParticles = data.ranges.y * definition.ribbon.subdivisions;
+				emitterCB->Update(ed);
+				ID3D11Buffer* constants = emitterCB->CB();
+				context->VSSetConstantBuffers(0, 1, &constants);
+				context->PSSetConstantBuffers(0, 1, &constants);
+				context->DrawInstanced(4, instances, 0, 0);
+			}
+		}
+		if (!sortReady && spriteDepthDecision.drawSprites) {
+			context->OMSetBlendState(transparentDrawBlend, nullptr, 0xFFFFFFFF);
 			context->PSSetShader(clipProbeActive ? renderPSProbe.get() : renderPS.get(), nullptr, 0);
 			context->OMSetDepthStencilState(settings.DepthOcclusion && mainDSV ? occludeDepthStates[depthFuncIndex].get() : noDepthState, 0);
-			DrawDynamicBatchedAdditive(context);
+			DrawDynamicUnsortedFallback(context);
 		}
 
 		// Then the alpha groups, one sorted draw per effective depth state. Additive
@@ -9473,16 +10361,25 @@ void GPUParticles::Draw()
 			if (group.hasMesh) {
 				if (!spriteDepthDecision.drawSprites || (meshSortReady && DrawMeshGroup(group, true, lightingFrame))) continue;
 				meshFallback = true;
+				{
+					static uint32_t lastMeshFallbackWarnFrame = UINT32_MAX;
+					const uint32_t curFrame = globals::state ? globals::state->frameCount : 0u;
+					if (lastMeshFallbackWarnFrame == UINT32_MAX || curFrame - lastMeshFallbackWarnFrame >= 300u) {
+						lastMeshFallbackWarnFrame = curFrame;
+						logger::warn("[GPU Particles] DrawMeshGroup fallback: meshSortReady={} entries={}/{} tris={}/{}",
+							meshSortReady, group.totalEntries, meshRuntime ? meshRuntime->bridgeEntries : 0u,
+							group.meshTriangles, meshRuntime ? meshRuntime->bridgeTriangles : 0u);
+					}
+				}
 				// Optional Mesh preparation failed before drawing. Re-sort only the intact legacy population.
 				std::erase_if(group.emitters, [&](uint32_t index) { return emitters[index].renderMode == RenderMode::Mesh; });
 				group.totalEntries = 0; group.hasMesh = false; group.hasCross = false; group.hasRibbon = false; group.planeBudget = 1; group.effectivePlanes = 0;
 				for (auto index : group.emitters) {
 					auto& e = emitters[index]; const bool ribbon = e.renderMode == RenderMode::Ribbon;
-					const uint32_t entries = ribbon ? ribbonRuntime.flows[e.ribbonDense].data.ranges.y * e.ribbon.subdivisions : e.quota;
+					const uint32_t entries = EmitterSortEntryCount(e);
 					e.groupEntryBase = group.totalEntries; group.totalEntries += entries;
-					const uint32_t planes = e.renderMode == RenderMode::CrossBillboard ? e.cross.planeCount : 1;
 					group.hasCross |= e.renderMode == RenderMode::CrossBillboard; group.hasRibbon |= ribbon;
-					group.planeBudget = std::max(group.planeBudget, planes); group.effectivePlanes += uint64_t(entries) * planes;
+					group.planeBudget = 1u; group.effectivePlanes += entries;
 				}
 				if (!group.totalEntries) continue;
 				SortRenderGroup(group);
@@ -9506,7 +10403,7 @@ void GPUParticles::Draw()
 			// from that variant entirely. The block is still bound, so the draw
 			// does not depend on that stripping.
 			context->VSSetShader(group.hasRibbon ? (group.hasCross?ribbonConsumer.crossVertex.get():ribbonConsumer.sortedVertex.get()) : (group.hasCross ? crossRenderVSSorted.get() : renderVSSorted.get()), nullptr, 0);
-			ID3D11ShaderResourceView* sortedViews[] = { particleBuffer ? particleBuffer->srv.get() : nullptr, sortSortedSlotBuffer->srv.get(), emitterRenderDataBuffer->SRV() };
+			ID3D11ShaderResourceView* sortedViews[] = { particleBuffer ? particleBuffer->srv.get() : nullptr, sortSortedSlotBuffer->srv.get(), emitterRenderDataBuffer->srv.get() };
 			context->VSSetShaderResources(0, 3, sortedViews);
 
 			ribbonSlots->RestoreRasterizer();
@@ -9538,7 +10435,7 @@ void GPUParticles::Draw()
 		volumeVisibilityAttempt.cameraGate = GPUParticlesVolume::VolumeCameraGate(volumeVisibilityTests, cameraResolvedThisFrame, volumeCameraMirrorValid,
 			haveViewport && drawGate.HasViewport() && globals::state && drawGate.CapturedFrame() == globals::state->frameCount && drawGate.Viewport().IsUsable() &&
 			viewport.MaxDepth > viewport.MinDepth && emitterRenderDataBuffer);
-		if (volumeVisibilityAttempt.cameraGate) {
+		if (lightProxyDebugMode == 0u && volumeVisibilityAttempt.cameraGate) {
 			std::vector<GPUParticlesVolume::Renderer::Request> volumeRequests;
 			for (uint32_t index = 0; index < emitters.size(); ++index) {
 				const auto& definition = emitters[index];
@@ -9550,7 +10447,26 @@ void GPUParticles::Draw()
 						definition.volumeShading.scatteringG,
 						definition.volumeShading.ambientOcclusion,
 						definition.volumeShading.maxSteps,
-						definition.volumeShading.multiScatter
+						definition.volumeShading.multiScatter,
+						definition.sceneLight.receiveParticleLights,
+						definition.sceneLight.receiveLightMask
+					});
+			}
+			for (const auto& participant : dynamicRenderParticipants) {
+				if (participant.quota == 0 || participant.slotBase == UINT32_MAX || participant.presetEmitterIndex >= emitters.size())
+					continue;
+				const auto& definition = emitters[participant.presetEmitterIndex];
+				if (definition.volume)
+					volumeRequests.push_back({
+						definition.volumeAsset, participant.globalInstanceId, participant.slotBase, participant.quota,
+						GPUParticlesVolume::VolumeOcclusion(volumeVisibilityTests, participant.occlude),
+						definition.volumeShading.shadowStrength,
+						definition.volumeShading.scatteringG,
+						definition.volumeShading.ambientOcclusion,
+						definition.volumeShading.maxSteps,
+						definition.volumeShading.multiScatter,
+						participant.receiveParticleLights,
+						participant.receiveLightMask
 					});
 			}
 			if (!volumeRequests.empty()) {
@@ -9619,13 +10535,21 @@ void GPUParticles::Draw()
 					GPUParticlesVolume::Renderer::PointLightInputs volumePointInputs{};
 					if (lightingFrame.point.available && globals::features::lightLimitFix.loaded) {
 						auto& llf = globals::features::lightLimitFix;
+						const uint32_t frameNum = globals::state ? globals::state->frameCount : 0u;
+						const bool particleLightsValid = sceneLightInject.valid &&
+							sceneLightInject.lastFrame == frameNum &&
+							sceneLightInject.lastCpuBase == llf.particleSnapshot.clusteredCount &&
+							sceneLightInject.owners != nullptr;
 						volumePointInputs.constants = pointLighting.constants ? pointLighting.constants->CB() : nullptr;
-						volumePointInputs.lights = pointLighting.lights ? pointLighting.lights->srv.get() : nullptr;
+						volumePointInputs.lights = llf.lights ? llf.lights->srv.get() : nullptr;
 						volumePointInputs.list = llf.lightIndexList ? llf.lightIndexList->srv.get() : nullptr;
 						volumePointInputs.grid = llf.lightGrid ? llf.lightGrid->srv.get() : nullptr;
 						volumePointInputs.shadows = pointLighting.shadows ? pointLighting.shadows->srv.get() : nullptr;
 						volumePointInputs.rooms = pointLighting.rooms ? pointLighting.rooms->srv.get() : nullptr;
 						volumePointInputs.shadowMap = pointLighting.activeShadowMap;
+						volumePointInputs.extraLights = pointLighting.extraLights ? pointLighting.extraLights->srv.get() : nullptr;
+						volumePointInputs.totalCount = llf.lightTotalCount ? llf.lightTotalCount->srv.get() : nullptr;
+						volumePointInputs.owners = particleLightsValid ? sceneLightInject.owners->srv.get() : nullptr;
 					}
 					GPUParticlesVolume::Renderer::BounceInputs volumeBounceInputs{};
 					if (settings.EnableScreenSpaceBounce && haveViewport && viewport.TopLeftX == 0 && viewport.TopLeftY == 0 && globals::state) {
@@ -9650,7 +10574,7 @@ void GPUParticles::Draw()
 					profiler->BeginPass("GPUParticles::Volume");
 					volumeRenderer.Draw(globals::d3d::device, context, volumeRequests, frame, forwardMatrix, main.RTV,
 						Util::GetCurrentSceneDepthSRV(true), particleBuffer->srv.get(),
-						emitterRenderDataBuffer->SRV(), pointResult,
+						emitterRenderDataBuffer->srv.get(), pointResult,
 						emitterTextureArray ? emitterTextureArray->srv.get() : nullptr, linearClampSampler.get(), motionTarget, &sceneMotionBlends, volumePointInputs, volumeBounceInputs);
 					volumeVisibilityAttempt.result = volumeRenderer.lastDrawResult;
 					profiler->EndPass();

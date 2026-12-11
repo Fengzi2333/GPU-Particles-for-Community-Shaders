@@ -29,17 +29,27 @@ namespace GPUParticlesUtil
 	{
 	public:
 		// Vertex stage: b0 is the emitter block, b1 the per frame block; t0 is the
-		// particle buffer, t1 the sorted list, t2 the emitter render data.
+		// particle buffer, t1 the sorted list, t2 the emitter render data, t3 T5 bounce centers.
+		// b9 / t16..t18 hold the shared LightProxy / VertexDirect Seg C exception slots.
 		static constexpr UINT kVertexConstantBufferCount = 2;
-		static constexpr UINT kVertexShaderResourceCount = 3;
+		static constexpr UINT kVertexShaderResourceCount = 4;
+		static constexpr UINT kVertexProxyConstantBufferIndex = 9;
+		static constexpr UINT kVertexProxyShaderResourceFirst = 16;
+		static constexpr UINT kVertexProxyShaderResourceCount = 3;
 
 		// Pixel stage: b12 is the engine's per frame block, whose DynamicResolution
 		// parameters the temporal AA shader reads for its UVs; t16 and t17 sit past
 		// the shared backup's sixteen slots and carry the depth variants, and binding
 		// the main depth view unbinds a view of that texture in either of them.
+		// b9 / t24..t27 carry the dual-bucket 3D light proxy inputs, and t47..t49 carry LocalLightAtlas3D for RenderPS/MeshRenderPS.
 		static constexpr UINT kPixelConstantBufferIndex = 12;
 		static constexpr UINT kPixelShaderResourceFirst = 16;
 		static constexpr UINT kPixelShaderResourceCount = 2;
+		static constexpr UINT kPixelProxyConstantBufferIndex = 9;
+		static constexpr UINT kPixelProxyShaderResourceFirst = 24;
+		static constexpr UINT kPixelProxyShaderResourceCount = 4;
+		static constexpr UINT kPixelLocalAtlasShaderResourceFirst = 47;
+		static constexpr UINT kPixelLocalAtlasShaderResourceCount = 3;
 
 		// Compute stage: the shared backup covers t0..t1 and u0.
 		static constexpr UINT kComputeShaderResourceFirst = 2;
@@ -97,18 +107,24 @@ namespace GPUParticlesUtil
 		 */
 		void ReleaseParticleBindings()
 		{
-			ID3D11ShaderResourceView* nullViews[4] = { nullptr, nullptr, nullptr, nullptr };
+			ID3D11ShaderResourceView* nullViews[4] = {};
 			ID3D11Buffer* nullBuffers[2] = { nullptr, nullptr };
 			ID3D11UnorderedAccessView* nullUavs[kOutputMergerSlotCount] = {};
 
-			context->VSSetShaderResources(0, 3, nullViews);
+			context->VSSetShaderResources(0, kVertexShaderResourceCount, nullViews);
+			context->VSSetShaderResources(kVertexProxyShaderResourceFirst, kVertexProxyShaderResourceCount, nullViews);
 			context->VSSetConstantBuffers(0, 2, nullBuffers);
+			ID3D11Buffer* nullVertexProxyCB[1] = { nullptr };
+			context->VSSetConstantBuffers(kVertexProxyConstantBufferIndex, 1, nullVertexProxyCB);
 
 			context->PSSetShaderResources(0, 2, nullViews);
 			context->PSSetShaderResources(kPixelShaderResourceFirst, kPixelShaderResourceCount, nullViews);
+			context->PSSetShaderResources(kPixelProxyShaderResourceFirst, kPixelProxyShaderResourceCount, nullViews);
+			context->PSSetShaderResources(kPixelLocalAtlasShaderResourceFirst, kPixelLocalAtlasShaderResourceCount, nullViews);
 			context->PSSetConstantBuffers(0, 2, nullBuffers);
-			ID3D11Buffer* nullPixelBuffer12[1] = { nullptr };
-			context->PSSetConstantBuffers(kPixelConstantBufferIndex, 1, nullPixelBuffer12);
+			ID3D11Buffer* nullPixelBuffer[1] = { nullptr };
+			context->PSSetConstantBuffers(kPixelConstantBufferIndex, 1, nullPixelBuffer);
+			context->PSSetConstantBuffers(kPixelProxyConstantBufferIndex, 1, nullPixelBuffer);
 
 			context->CSSetShaderResources(0, 4, nullViews);
 			context->CSSetConstantBuffers(0, 2, nullBuffers);
@@ -125,10 +141,15 @@ namespace GPUParticlesUtil
 		void RestoreSlots()
 		{
 			context->VSSetConstantBuffers(0, kVertexConstantBufferCount, vertexConstantBuffers);
+			context->VSSetConstantBuffers(kVertexProxyConstantBufferIndex, 1, &vertexProxyConstantBuffer);
 			context->VSSetShaderResources(0, kVertexShaderResourceCount, vertexShaderResources);
+			context->VSSetShaderResources(kVertexProxyShaderResourceFirst, kVertexProxyShaderResourceCount, vertexProxyShaderResources);
 
 			context->PSSetConstantBuffers(kPixelConstantBufferIndex, 1, &pixelConstantBuffer);
+			context->PSSetConstantBuffers(kPixelProxyConstantBufferIndex, 1, &pixelProxyConstantBuffer);
 			context->PSSetShaderResources(kPixelShaderResourceFirst, kPixelShaderResourceCount, pixelShaderResources);
+			context->PSSetShaderResources(kPixelProxyShaderResourceFirst, kPixelProxyShaderResourceCount, pixelProxyShaderResources);
+			context->PSSetShaderResources(kPixelLocalAtlasShaderResourceFirst, kPixelLocalAtlasShaderResourceCount, pixelLocalAtlasShaderResources);
 
 			// The compute stage's UAVs first: a view that aliases one of them must
 			// not be bound while the UAV is.
@@ -178,10 +199,15 @@ namespace GPUParticlesUtil
 			context = a_context;
 
 			context->VSGetConstantBuffers(0, kVertexConstantBufferCount, vertexConstantBuffers);
+			context->VSGetConstantBuffers(kVertexProxyConstantBufferIndex, 1, &vertexProxyConstantBuffer);
 			context->VSGetShaderResources(0, kVertexShaderResourceCount, vertexShaderResources);
+			context->VSGetShaderResources(kVertexProxyShaderResourceFirst, kVertexProxyShaderResourceCount, vertexProxyShaderResources);
 
 			context->PSGetConstantBuffers(kPixelConstantBufferIndex, 1, &pixelConstantBuffer);
+			context->PSGetConstantBuffers(kPixelProxyConstantBufferIndex, 1, &pixelProxyConstantBuffer);
 			context->PSGetShaderResources(kPixelShaderResourceFirst, kPixelShaderResourceCount, pixelShaderResources);
+			context->PSGetShaderResources(kPixelProxyShaderResourceFirst, kPixelProxyShaderResourceCount, pixelProxyShaderResources);
+			context->PSGetShaderResources(kPixelLocalAtlasShaderResourceFirst, kPixelLocalAtlasShaderResourceCount, pixelLocalAtlasShaderResources);
 
 			context->CSGetShaderResources(kComputeShaderResourceFirst, kComputeShaderResourceCount, computeShaderResources);
 			context->CSGetUnorderedAccessViews(kComputeUnorderedAccessFirst, kComputeUnorderedAccessCount, computeUnorderedAccessViews);
@@ -195,9 +221,14 @@ namespace GPUParticlesUtil
 		void Release()
 		{
 			Effects11Util::SafeReleaseArray(vertexConstantBuffers);
+			Effects11Util::SafeRelease(vertexProxyConstantBuffer);
 			Effects11Util::SafeReleaseArray(vertexShaderResources);
+			Effects11Util::SafeReleaseArray(vertexProxyShaderResources);
 			Effects11Util::SafeRelease(pixelConstantBuffer);
+			Effects11Util::SafeRelease(pixelProxyConstantBuffer);
 			Effects11Util::SafeReleaseArray(pixelShaderResources);
+			Effects11Util::SafeReleaseArray(pixelProxyShaderResources);
+			Effects11Util::SafeReleaseArray(pixelLocalAtlasShaderResources);
 			Effects11Util::SafeReleaseArray(computeShaderResources);
 			Effects11Util::SafeReleaseArray(computeUnorderedAccessViews);
 			Effects11Util::SafeReleaseArray(outputMergerUnorderedAccessViews);
@@ -208,9 +239,14 @@ namespace GPUParticlesUtil
 		bool restored = false;
 
 		ID3D11Buffer* vertexConstantBuffers[kVertexConstantBufferCount] = {};
+		ID3D11Buffer* vertexProxyConstantBuffer = nullptr;
 		ID3D11ShaderResourceView* vertexShaderResources[kVertexShaderResourceCount] = {};
+		ID3D11ShaderResourceView* vertexProxyShaderResources[kVertexProxyShaderResourceCount] = {};
 		ID3D11Buffer* pixelConstantBuffer = nullptr;
+		ID3D11Buffer* pixelProxyConstantBuffer = nullptr;
 		ID3D11ShaderResourceView* pixelShaderResources[kPixelShaderResourceCount] = {};
+		ID3D11ShaderResourceView* pixelProxyShaderResources[kPixelProxyShaderResourceCount] = {};
+		ID3D11ShaderResourceView* pixelLocalAtlasShaderResources[kPixelLocalAtlasShaderResourceCount] = {};
 		ID3D11ShaderResourceView* computeShaderResources[kComputeShaderResourceCount] = {};
 		ID3D11UnorderedAccessView* computeUnorderedAccessViews[kComputeUnorderedAccessCount] = {};
 		ID3D11UnorderedAccessView* outputMergerUnorderedAccessViews[kOutputMergerSlotCount] = {};

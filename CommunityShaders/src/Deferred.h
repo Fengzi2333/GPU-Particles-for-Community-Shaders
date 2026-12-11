@@ -60,7 +60,7 @@ public:
 	void SetupResources();
 
 	/** @brief Prepares opt-in native surface composition before geometry, within the complete owner cap. */
-	bool PrepareSurfaceComposition(uint64_t maximumOwnedBytes, std::string& error) noexcept;
+	bool PrepareSurfaceComposition(uint64_t maximumOwnedBytes, const D3D11_VIEWPORT& surfaceViewport, std::string& error) noexcept;
 	/** @brief Restores the original Masks2 target before geometry; old replacements retire asynchronously. */
 	bool ReleaseSurfaceComposition(std::string& error) noexcept;
 	/** @brief Reports the exact installed extended-target identity, independently of shader invalidation. */

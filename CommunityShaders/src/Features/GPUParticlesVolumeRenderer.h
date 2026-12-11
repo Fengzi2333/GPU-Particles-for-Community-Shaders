@@ -35,8 +35,9 @@ namespace GPUParticlesVolume
 			DirectX::XMFLOAT4 viewport{};
 			DirectX::XMFLOAT4 depthRange{}; // minDepth, maxDepth, tNear, tFar
 			DirectX::XMUINT4 control{};     // instanceCount, validDepth, useTextureColor, frameCount
+			DirectX::XMUINT4 flags{};       // x = receiveParticleLights (1=All, 2=Off)
 		};
-		static_assert(sizeof(BoxInstance) == 80 && sizeof(BoxConstants) == 96 && sizeof(ShadingParams) == 32 && sizeof(FroxelCB) == 192);
+		static_assert(sizeof(BoxInstance) == 80 && sizeof(BoxConstants) == 96 && sizeof(ShadingParams) == 32 && sizeof(FroxelCB) == 208);
 
 		template <class T>
 		using Ptr = Microsoft::WRL::ComPtr<T>;
@@ -200,6 +201,9 @@ namespace GPUParticlesVolume
 			ID3D11ShaderResourceView* shadows = nullptr;
 			ID3D11ShaderResourceView* rooms = nullptr;
 			ID3D11ShaderResourceView* shadowMap = nullptr;
+			ID3D11ShaderResourceView* extraLights = nullptr;
+			ID3D11ShaderResourceView* totalCount = nullptr;
+			ID3D11ShaderResourceView* owners = nullptr;
 		};
 		/// Drop old assets BEFORE an explicit reload builds the next atlas. Capacity-only
 		/// changes deliberately do not call this, so no asset is re-read or re-uploaded.
@@ -477,6 +481,15 @@ namespace GPUParticlesVolume
 					fcb.viewport = frame.viewport;
 					fcb.depthRange = { frame.depthRange.x, frame.depthRange.y, 16.0f, 8192.0f };
 					fcb.control = { static_cast<uint32_t>(froxelInstances.size()), frame.control.y, frame.control.z, frame.control.w };
+					uint32_t froxelReceivePolicy = 2u;
+					uint32_t froxelReceiveMask = 0u;
+					for (const auto& req : requests) {
+						froxelReceiveMask |= (req.receiveLightMask & 0xFFu);
+						if (req.receiveParticleLights != 2u) {
+							froxelReceivePolicy = 1u;
+						}
+					}
+					fcb.flags = { static_cast<uint32_t>((froxelReceivePolicy & 3u) | ((froxelReceiveMask & 0xFFu) << 8u) | (1u << 16u)), 0u, 0u, 0u };
 					Check(context->Map(froxelCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
 					std::memcpy(mapped.pData, &fcb, sizeof(fcb));
 					context->Unmap(froxelCB.Get(), 0);
@@ -504,7 +517,7 @@ namespace GPUParticlesVolume
 					constexpr UINT gy = (kFroxelDimY + 7u) / 8u;
 					constexpr UINT gz = (kFroxelDimZ + 3u) / 4u;
 					ID3D11UnorderedAccessView* nullUavs[5]{};
-					ID3D11ShaderResourceView* nullSrvs[6]{};
+					ID3D11ShaderResourceView* nullSrvs[9]{};
 					const bool froxelMotionActive = motionBlend != nullptr && EnsureFroxelMotionResources(device);
 
 					// Pass 1: Inject all volume particles into shared 3D froxel grid.
@@ -555,8 +568,11 @@ namespace GPUParticlesVolume
 					// Pass 2: Evaluate lighting + cross-cloud froxel self-shadowing, Volume AO, and real 3D point shadows.
 					ID3D11ShaderResourceView* lightSrvs[] = { froxelAlbedoSigma.srv.Get(), froxelEmission.srv.Get(), froxelParams.srv.Get(), froxelBounceActive ? froxelBounce.srv.Get() : nullptr, froxelScale.srv.Get() };
 					context->CSSetShaderResources(0, 5, lightSrvs);
-					ID3D11ShaderResourceView* pointSrvs[] = { pointInputs.lights, pointInputs.list, pointInputs.grid, pointInputs.shadows, pointInputs.rooms, pointInputs.shadowMap };
-					context->CSSetShaderResources(60, 6, pointSrvs);
+					ID3D11ShaderResourceView* pointSrvs[] = {
+						pointInputs.lights, pointInputs.list, pointInputs.grid, pointInputs.shadows, pointInputs.rooms,
+						pointInputs.shadowMap, pointInputs.extraLights, pointInputs.totalCount, pointInputs.owners
+					};
+					context->CSSetShaderResources(60, 9, pointSrvs);
 					if (pointInputs.constants)
 						context->CSSetConstantBuffers(7, 1, &pointInputs.constants);
 					ID3D11UnorderedAccessView* lightUavs[] = { froxelLit.uav.Get() };
@@ -565,7 +581,7 @@ namespace GPUParticlesVolume
 					context->Dispatch(gx, gy, gz);
 					context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
 					context->CSSetShaderResources(0, 5, nullSrvs);
-					context->CSSetShaderResources(60, 6, nullSrvs);
+					context->CSSetShaderResources(60, 9, nullSrvs);
 
 					// Pass 3: Front-to-back Beer-Lambert integration (reuses froxelEmission as integrated output).
 					ID3D11ShaderResourceView* intSrvs[] = { froxelLit.srv.Get(), froxelMotionActive ? froxelVelocity.srv.Get() : nullptr };
@@ -609,8 +625,14 @@ namespace GPUParticlesVolume
 				context->PSSetShaderResources(0, 6, resources);
 				context->PSSetShaderResources(16, 1, &preparedTextures);
 				context->PSSetShaderResources(17, 1, &sceneDepth);
+				ID3D11ShaderResourceView* obbPointSrvs[] = {
+					pointInputs.lights, pointInputs.list, pointInputs.grid, pointInputs.shadows, pointInputs.rooms,
+					pointInputs.shadowMap, pointInputs.extraLights, pointInputs.totalCount, pointInputs.owners
+				};
+				context->PSSetShaderResources(60, 9, obbPointSrvs);
 				auto* cb = frameBuffer.Get();
 				context->PSSetConstantBuffers(2, 1, &cb);
+				context->PSSetConstantBuffers(7, 1, &pointInputs.constants);
 				context->PSSetSamplers(1, 1, &sampler);
 				context->OMSetBlendState(motionBlend ? motionBlend : blend.Get(), nullptr, ~0u);
 				context->OMSetDepthStencilState(depth.Get(), 0);

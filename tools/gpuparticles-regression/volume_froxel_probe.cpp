@@ -67,8 +67,9 @@ namespace
 		float4 viewport{};
 		float4 depthRange{};
 		uint4 control{};
+		uint4 flags{};
 	};
-	static_assert(sizeof(FroxelCB) == 192);
+	static_assert(sizeof(FroxelCB) == 208);
 
 	struct ShadingParams
 	{
@@ -287,6 +288,7 @@ int main()
 		fcb.viewport = { 0, 0, float(W), float(H) };
 		fcb.depthRange = { 0, 1, 16.0f, 8192.0f };
 		fcb.control = { static_cast<uint32_t>(parts.size()), 1u, 0u, 1u };
+		fcb.flags = { 1u, 0u, 0u, 0u };
 		D3D11_MAPPED_SUBRESOURCE cm{};
 		ctx->Map(cb.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cm);
 		std::memcpy(cm.pData, &fcb, sizeof(fcb));
@@ -295,7 +297,7 @@ int main()
 		auto* cbp = cb.get();
 		auto* smp = samp.get();
 		ID3D11UnorderedAccessView* nullUavs[5]{};
-		ID3D11ShaderResourceView* nullSrvs[6]{};
+		ID3D11ShaderResourceView* nullSrvs[9]{};
 		ctx->CSSetConstantBuffers(2, 1, &cbp);
 		ctx->CSSetSamplers(1, 1, &smp);
 

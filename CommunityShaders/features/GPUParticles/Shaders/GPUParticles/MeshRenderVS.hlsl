@@ -4,9 +4,6 @@
 #undef main
 #include "GPUParticles/MeshState.hlsli"
 #include "GPUParticles/MeshRender.hlsli"
-#ifndef GPUPARTICLES_SORTED_LIST
-StructuredBuffer<EmitterRenderData> emitterRenderData : register(t2);
-#endif
 StructuredBuffer<uint2> MeshTriangleReferences : register(t10);
 StructuredBuffer<MeshVertex> MeshVertices : register(t11);
 StructuredBuffer<uint4> MeshTriangles : register(t12);
@@ -62,6 +59,8 @@ MeshRenderOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_Instance
         return MeshCopyLegacy(LegacyVertexMain(corner,reference.x*RibbonDraw.y));
     }
 #endif
+    bool isCrossPrimitive = GPUParticles_IsCrossPrimitive(slot);
+    if (isCrossPrimitive) slot = GPUParticles_UnpackCrossSlot(slot);
     particles.GetDimensions(count,stride);
     if (slot>=count) return empty;
     ParticleData particle=particles[slot];
@@ -71,8 +70,12 @@ MeshRenderOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_Instance
     if (draw.w==0) {
         uint legacyInstance=reference.x;
 #ifdef GPUPARTICLES_CROSS_BILLBOARD
-        if (GPUParticles_DrawGeometry.x==0 || reference.x>0xFFFFFFFFu/GPUParticles_DrawGeometry.x) return empty;
-        legacyInstance=reference.x*GPUParticles_DrawGeometry.x+plane;
+        if (isCrossPrimitive) {
+            if (plane!=0) return empty;
+        } else {
+            if (GPUParticles_DrawGeometry.x==0 || reference.x>0xFFFFFFFFu/GPUParticles_DrawGeometry.x) return empty;
+            legacyInstance=reference.x*GPUParticles_DrawGeometry.x+plane;
+        }
 #elif defined(GPUPARTICLES_RIBBON_RENDER)
         if (RibbonDraw.y==0 || reference.x>0xFFFFFFFFu/RibbonDraw.y) return empty;
         legacyInstance=reference.x*RibbonDraw.y+plane;
@@ -89,7 +92,7 @@ MeshRenderOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_Instance
     MeshStates.GetDimensions(count,stride); uint stateIndex;
     if (!MeshStateIndex(slot,count,config,stateIndex)) return empty;
     MeshState state=MeshStates[stateIndex]; float4 orientation;
-    if (state.valid!=1 || !MeshUnitQuaternion(MeshFinalOrientation(state,config),orientation)) return empty;
+    if ((state.valid&1u)==0u || !MeshUnitQuaternion(MeshFinalOrientation(state,config),orientation)) return empty;
     MeshTriangles.GetDimensions(count,stride);
     uint meshFaceIndex=draw.x+reference.y;
     if (meshFaceIndex>=count) return empty;
@@ -124,7 +127,7 @@ MeshRenderOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_Instance
     // V flipping reverses the tangent-space bitangent, as does mirrored geometry.
     result.tangentWS=float4(tangent,vertex.tangent.w*determinant*(config.axisScale.w!=0 ? -1 : 1));
     result.materialIndex=draw.z+meshFace.w; result.emitterIndex=particle.emitterIndex;
-    result.particleCenterWS=particle.position; result.meshFlags=uint2(1,determinant<0 ? 1 : 0);
+    result.particleCenterWS=particle.position; result.meshFlags=uint3(1,determinant<0 ? 1 : 0,slot);
     result.motionVelocityWS=particle.velocity;
 #ifndef GPUPARTICLES_MESH_OPAQUE
     uint pointCount, pointStride;

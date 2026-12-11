@@ -36,6 +36,7 @@ struct VS_OUTPUT
 
 	float3 ModelPosition: TEXCOORD12;
 #if defined(GPUPARTICLES_MESH_SURFACE)
+	nointerpolation uint3 MeshParticleIdentity: TEXCOORD13; // x: slot, y: emitterIndex, z: receivePolicy
 	nointerpolation uint MeshMaterialIndex: TEXCOORD14;
 	nointerpolation uint2 MeshFlags: TEXCOORD15; // x valid Mesh=1, y negative determinant=1
 	float3 MeshLinearTint: COLOR2; // particle/lifecycle linear RGB only; asset vertex RGBA stays in COLOR0

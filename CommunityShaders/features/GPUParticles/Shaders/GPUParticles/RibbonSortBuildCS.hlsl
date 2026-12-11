@@ -12,8 +12,9 @@ void main(uint3 id : SV_DispatchThreadID)
  uint local=id.x+id.y*(1024u*256u);
  if(local>=entryCount)return;
  uint count,stride,keyCount;sortSlots.GetDimensions(count,stride);sortKeys.GetDimensions(keyCount,stride);
+ uint limit=min(min(count,keyCount),GPUPARTICLES_MAX_SORT_PRIMITIVES);
  uint output=sortOutputBase+local;
- if(output<sortOutputBase || output>=min(count,keyCount))return;
+ if(output<sortOutputBase || output>=limit)return;
  sortSlots[output]=R_INVALID;sortKeys[output]=32767u;
  uint segmentIndex=segmentBase+local;RibbonSegments.GetDimensions(count,stride);
  if(RibbonEmitter.ranges.y==0 || RibbonEmitter.ranges.y>65536u || RibbonEmitter.render.z==0 || RibbonEmitter.render.z>64u)return;

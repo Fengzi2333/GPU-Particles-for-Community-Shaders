@@ -15,6 +15,7 @@ cbuffer VolumeFroxelCB : register(b2)
 	float4 froxelViewport;
 	float4 froxelDepthRange; // x = MinDepth, y = MaxDepth, z = tNear, w = tFar
 	uint4 froxelControl;     // x = instanceCount, y = validDepth, z = useTextureColor, w = frameCount
+	uint4 froxelFlags;       // x = receiveParticleLights (1=All, 2=Off), y/z/w = reserved
 };
 
 float FroxelSliceDepth(float zNorm, float tNear, float tFar)

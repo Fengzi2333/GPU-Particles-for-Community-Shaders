@@ -20,12 +20,19 @@ cbuffer EmitterCB : register(b0)
 
 [numthreads(256, 1, 1)] void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
-	const uint index = dispatchThreadID.x;
-	if (index >= emitter.maxParticles)
+	const uint index = dispatchThreadID.x + dispatchThreadID.y * (1024u * 256u);
+	const uint entryCount = emitter.groupParams.y > 0u ? emitter.groupParams.y : emitter.maxParticles;
+	if (index >= entryCount)
 		return;
 
 	// The emitter's first entry inside its render group's list.
 	const uint groupBase = emitter.groupParams.x;
-	const uint bin = sortKeys[groupBase + index];
+	const uint maxPrimitives = emitter.groupParams.w > 0u ? min(emitter.groupParams.w, GPUPARTICLES_MAX_SORT_PRIMITIVES) : GPUPARTICLES_MAX_SORT_PRIMITIVES;
+	uint keyCount = 0u, keyStride = 0u;
+	sortKeys.GetDimensions(keyCount, keyStride);
+	const uint limit = min(keyCount, maxPrimitives);
+	if (groupBase > limit || index >= limit - groupBase)
+		return;
+	const uint bin = min(sortKeys[groupBase + index], GPUPARTICLES_SORT_BIN_COUNT - 1u);
 	InterlockedAdd(sortBins[bin], 1u);
 }

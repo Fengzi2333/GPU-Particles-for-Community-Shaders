@@ -45,3 +45,13 @@
 - **后续取舍：** 用户明确「优化先跳过，之后引进距离场再说」。保留当前可用的原生查询，不再推进盒查询或端点缓存，也不借恢复预算来掩盖漏查。CS 的地形阴影高度图、Skylighting 探针和草地碰撞纹理没有作为本阶段的场景碰撞输入；场景距离场尚未实现。优化及其验收留到引入距离场时另议，不是本阶段的结案条件。
 
 本次仅整理文档，不改代码、发射器或已交付包，不补跑旧探针、游戏或离线门禁。实际接触的归属、支持范围与性能验收标准见[原生世界查询设计](../design/surface-bounce.md)。
+
+---
+
+## 8. 动态控制面并轨与 `1-50-0` 控制面自愈（2026-12-07）
+
+- **既有静态结论保持不变**：`1-22-0`（当前环境静态 `SurfaceContact` 功能验收基线）与 `1-22-3`（空发射器修复收尾）的结案范围和性能观察不受动态控制面并轨影响。
+- **动态 `SurfaceContact` 并轨（`1-49-0` ~ `1-50-0`）**：
+  - `1-49-0` 通过 [NativeContactPublishCS.hlsl](../../CommunityShaders/features/GPUParticles/Shaders/GPUParticles/NativeContactPublishCS.hlsl) 的 `ContactPublishSpan` / `ActiveSlabChunk` 将动态实例接入原生表面接触合批发布，交付 [GPUParticles-1-49-0-U4-DynamicContact-Delta.zip](../../CommunityShaders/build/ALL/GPUParticles-1-49-0-U4-DynamicContact-Delta.zip)（`5,957,895 B`，SHA-256 `015A3D9405ED79D9EE8AA570BAF5771432F5C8C0BC4A63D37DDA53C14724565C`）。
+  - `1-49-0` 实机排查发现三处控制面/绘制问题：① 未配 `"maxQuota"` 的动态规则默认按 `4096` 索要槽位，超过默认 `256` 槽 Tier-1 上限后直接静默降级；② 溢出策略未正交区分「拒生 / 降级 / 先抢占后拒生 / 先抢占后降级」，且缺失代次门控与 `NativeContactRuntime` 自愈；③ `DepthSort` 关闭时 `DrawDynamicUnsortedFallback()` 漏掉动态 `CpuNativePick` Billboard。
+  - `1-50-0` 已在 [runtime-control-plane.md §10](../design/runtime-control-plane.md#10-稀缺子池统一准入自愈与正交溢出控制1-50-0) 与 [unified-instance-pipeline.md §5.5](../design/unified-instance-pipeline.md#55-阶段-u4-实施记录1-46-0--1-50-0) 完成控制面重构、自愈及兜底绘制修复，通过全部离线编译、FXC（`2160/2160`）与单元/WARP 门禁，交付增量包 [GPUParticles-1-50-0-U4-DynamicContact-ControlPlane-Delta.zip](../../CommunityShaders/build/ALL/GPUParticles-1-50-0-U4-DynamicContact-ControlPlane-Delta.zip)（`5,964,434 B`，SHA-256 `C4AA2D44F69D9C321D022961624CF00930A4FC6FB16233845FB38CB9413DB3CF`，基于 `1-49-0` 覆盖安装），**待实机验证**。

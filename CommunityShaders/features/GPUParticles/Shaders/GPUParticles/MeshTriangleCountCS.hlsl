@@ -1,4 +1,5 @@
 #include "GPUParticles/GPUParticles.hlsli"
+#include "GPUParticles/SortCommon.hlsli"
 #include "GPUParticles/MeshTriangleCommon.hlsli"
 StructuredBuffer<uint> SortedReferences : register(t0);
 StructuredBuffer<ParticleData> Particles : register(t1);
@@ -24,8 +25,10 @@ void main(uint3 thread : SV_DispatchThreadID)
  }
  Particles.GetDimensions(n,s);
  if(particleCount>n) {BridgeFault(4);return;}
- if(reference>=particleCount) return;
- ParticleData p=Particles[reference];
+ const bool isCrossPrimitive = GPUParticles_IsCrossPrimitive(reference);
+ const uint particleSlot = isCrossPrimitive ? GPUParticles_UnpackCrossSlot(reference) : reference;
+ if(particleSlot>=particleCount) return;
+ ParticleData p=Particles[particleSlot];
  // Only reclaim a definitely dead/uninitialized slot here. Billboard retains
  // its life>=maxLife terminal frame; Cross/Ribbon/Mesh VS own the stricter
  // geometry checks. Counting an ultimately empty triangle is conservative.
@@ -37,7 +40,7 @@ void main(uint3 thread : SV_DispatchThreadID)
  if(d.w!=1) {BridgeFault(8);return;}
  uint count=0;
  if(d.x==0) count=2;
- else if(d.x==2 && d.z>0 && d.z<=0x7FFFFFFFu) count=d.z*2;
+ else if(d.x==2 && d.z>0 && d.z<=0x7FFFFFFFu) count=isCrossPrimitive ? 2u : d.z*2;
  else if(d.x==4 && d.y>0) count=d.y;
  else {BridgeFault(8);return;}
  Counts[i]=count;

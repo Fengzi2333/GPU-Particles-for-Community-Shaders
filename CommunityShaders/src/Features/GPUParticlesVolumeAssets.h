@@ -40,6 +40,8 @@ namespace GPUParticlesVolume
 			float ambientOcclusion = 1.0f;
 			uint32_t maxSteps = 48;
 			float multiScatter = 0.25f;
+			uint32_t receiveParticleLights = 0u;
+			uint32_t receiveLightMask = 0xFFu;
 		};
 		struct Snapshot
 		{

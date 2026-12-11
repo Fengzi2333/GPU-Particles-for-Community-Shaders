@@ -74,6 +74,8 @@ namespace GPUParticlesContact
 		float jitter{}, surfaceBias{}, spread{}, speedMin{}, speedMax{}, lifeMin = 1, lifeMax = 1;
 		std::span<const Vec3> points;
 		Vec3 inheritedVelocity{}; // Already scaled; world units per simulation second, birth only.
+		bool sizeJitter = true;
+		float sizeJitterRange = 0.25f;
 	};
 
 	enum class QueryKind { Unknown, Miss, Hit };
@@ -372,7 +374,9 @@ namespace GPUParticlesContact
 		particle.maxLife = std::lerp(input.lifeMin, input.lifeMax, detail::Rand(seed));
 		const float ageOffset = -(1.0f - fraction) * dt;
 		particle.life = particle.maxLife * detail::Rand(seed) * 0.05f + ageOffset;
-		particle.size = std::lerp(0.75f, 1.25f, detail::Rand(seed));
+		const float sizeRand = detail::Rand(seed);
+		const float jitterRange = input.sizeJitter ? std::clamp(input.sizeJitterRange, 0.0f, 0.99f) : 0.0f;
+		particle.size = std::lerp(1.0f - jitterRange, 1.0f + jitterRange, sizeRand);
 		const float brightness = std::lerp(0.85f, 1.15f, detail::Rand(seed));
 		particle.color = { brightness, brightness, brightness };
 		particle.emitterIndex = emitterIndex;

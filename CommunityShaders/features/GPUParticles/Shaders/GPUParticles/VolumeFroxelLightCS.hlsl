@@ -9,11 +9,9 @@ SamplerState GPUParticles_MaterialSampler : register(s1);
 #undef LinearSampler
 
 #if defined(LIGHT_LIMIT_FIX)
-#include "LightLimitFix/LightLimitFix.hlsli"
-#include "Common/LocalLightReceiver.hlsli"
-#if defined(ISL)
-#include "InverseSquareLighting/InverseSquareLighting.hlsli"
-#endif
+#define GPUPARTICLES_POINT_VOLUME
+#include "GPUParticles/PointLighting.hlsli"
+#undef GPUPARTICLES_POINT_VOLUME
 #endif
 
 Texture3D<float4> froxelAlbedoSigma : register(t0);
@@ -38,134 +36,6 @@ float SampleFroxelSigmaWS(float3 worldPos, float tNear, float tFar)
 		return 0.0f;
 	return max(0.0f, froxelAlbedoSigma.SampleLevel(GPUParticles_MaterialSampler, uvw, 0).a);
 }
-
-#if defined(LIGHT_LIMIT_FIX)
-cbuffer VolumePointLightingCB : register(b7)
-{
-	row_major float4x4 VolumePointView;
-	row_major float4x4 VolumePointProjection;
-	float4 VolumePointCamera;
-	float4 VolumePointDepth;
-	uint4 VolumePointCluster;
-	uint4 VolumePointCounts; // x = lightCount, y = roomCount, z = centerCount, w = shadowEpoch
-};
-StructuredBuffer<LightLimitFix::Light> VolumePointLights : register(t60);
-StructuredBuffer<uint> VolumePointList : register(t61);
-StructuredBuffer<LightLimitFix::LightGrid> VolumePointGrid : register(t62);
-StructuredBuffer<ParticlePointShadow> VolumePointShadows : register(t63);
-StructuredBuffer<ParticlePointRoom> VolumePointRooms : register(t64);
-Texture2DArray<float> VolumePointShadowMap : register(t65);
-
-float3 VolumeEvaluateFrozenPointLight(uint lightIdx, float3 sampleWS, float3 cameraPosWS, uint4 rooms, out float3 outToLight, out float outDist)
-{
-	outToLight = 0.0f.xxx;
-	outDist = 0.0f;
-	uint lightCount = 0u, stride = 0u;
-	VolumePointLights.GetDimensions(lightCount, stride);
-	if (lightIdx >= min(lightCount, VolumePointCounts.x))
-		return 0.0f.xxx;
-
-	const LightLimitFix::Light light = VolumePointLights[lightIdx];
-	if ((light.lightFlags & LightLimitFix::LightFlags::Disabled) != 0u)
-		return 0.0f.xxx;
-	if (!isfinite(light.radius) || light.radius <= 0.0f || !isfinite(light.fade) || light.fade <= 0.0f)
-		return 0.0f.xxx;
-	if ((light.lightFlags & LightLimitFix::LightFlags::PortalStrict) != 0u && any(rooms != 0u) && !any((rooms & light.roomFlags) != 0u))
-		return 0.0f.xxx;
-
-	outToLight = (VolumePointCamera.xyz + light.positionWS.xyz) - sampleWS;
-	outDist = length(outToLight);
-	if (!isfinite(outDist) || outDist <= 1e-4f || outDist >= light.radius)
-		return 0.0f.xxx;
-
-#if defined(ISL)
-	LightLimitFix::Light evalLight = light;
-	evalLight.invRadius = rcp(evalLight.radius);
-	evalLight.sizeBias = max(isfinite(evalLight.sizeBias) ? evalLight.sizeBias : 0.0f, 1e-4f);
-	if (!isfinite(evalLight.fadeZone) || evalLight.fadeZone < 0.0f)
-		return 0.0f.xxx;
-	const float atten = InverseSquareLighting::GetAttenuation(outDist, evalLight);
-	if (atten < 1e-5f)
-		return 0.0f.xxx;
-#else
-	const float factor = saturate(outDist / light.radius);
-	if (factor >= 1.0f)
-		return 0.0f.xxx;
-	const float atten = 1.0f - factor * factor;
-#endif
-
-	const float shadowVis = LocalLightReceiver::Shadow(lightIdx, sampleWS, VolumePointShadows, VolumePointShadowMap, GPUParticles_MaterialSampler, VolumePointCounts.w);
-	const bool isLinear = (light.lightFlags & LightLimitFix::LightFlags::Linear) != 0u;
-	// 0.25x volumetric 4*pi spherical scattering normalization relative to 1/pi surface BRDF.
-	return Color::PointLight(light.color.xyz, isLinear) * atten * light.fade * shadowVis * Color::VanillaNormalization() * 0.25f;
-}
-
-float3 VolumeGatherSpatialPointLighting(float3 sampleWS, float2 screenUV, float3 cameraPosWS, out float3 dominantPointDirWS, out bool hasPointDir)
-{
-	dominantPointDirWS = float3(0.0f, 0.0f, 1.0f);
-	hasPointDir = false;
-	if (VolumePointCounts.x == 0u)
-		return 0.0f.xxx;
-
-	const uint4 rooms = LocalLightReceiver::Rooms(sampleWS, VolumePointRooms, VolumePointCounts.y);
-	const float3 relPos = sampleWS - cameraPosWS;
-	const float3 viewPos = FrameBuffer::WorldToView(relPos);
-	uint clusterIndex = 0u;
-	const bool hasCluster = all(VolumePointCluster.xyz > 0u) &&
-		VolumePointDepth.x > 0.0f && VolumePointDepth.y > VolumePointDepth.x &&
-		LightLimitFix::TryGetLogarithmicClusterIndex(screenUV, viewPos.z, VolumePointDepth.x, VolumePointDepth.y, VolumePointCluster.xyz, clusterIndex);
-
-	float3 accum = 0.0f.xxx;
-	float3 weightedDir = 0.0f.xxx;
-	if (hasCluster) {
-		const uint gridCount = VolumePointGrid[clusterIndex].lightCount;
-		const uint lightOffset = VolumePointGrid[clusterIndex].offset;
-		[loop] for (uint i = 0u; i < gridCount; ++i)
-		{
-			const uint lightIdx = VolumePointList[lightOffset + i];
-			float3 toLight = 0.0f.xxx;
-			float dist = 0.0f;
-			const float3 contrib = VolumeEvaluateFrozenPointLight(lightIdx, sampleWS, cameraPosWS, rooms, toLight, dist);
-			if (any(contrib > 1e-6f)) {
-				accum += contrib;
-				const float lum = dot(contrib, float3(0.2126f, 0.7152f, 0.0722f));
-				weightedDir += (toLight / dist) * lum;
-			}
-		}
-		// Unclustered tail lights (particle lights / extras beyond VolumePointCluster.w).
-		[loop] for (uint j = VolumePointCluster.w; j < VolumePointCounts.x; ++j)
-		{
-			float3 toLight = 0.0f.xxx;
-			float dist = 0.0f;
-			const float3 contrib = VolumeEvaluateFrozenPointLight(j, sampleWS, cameraPosWS, rooms, toLight, dist);
-			if (any(contrib > 1e-6f)) {
-				accum += contrib;
-				const float lum = dot(contrib, float3(0.2126f, 0.7152f, 0.0722f));
-				weightedDir += (toLight / dist) * lum;
-			}
-		}
-	} else {
-		[loop] for (uint k = 0u; k < min(VolumePointCounts.x, 64u); ++k)
-		{
-			float3 toLight = 0.0f.xxx;
-			float dist = 0.0f;
-			const float3 contrib = VolumeEvaluateFrozenPointLight(k, sampleWS, cameraPosWS, rooms, toLight, dist);
-			if (any(contrib > 1e-6f)) {
-				accum += contrib;
-				const float lum = dot(contrib, float3(0.2126f, 0.7152f, 0.0722f));
-				weightedDir += (toLight / dist) * lum;
-			}
-		}
-	}
-
-	const float dirLenSq = dot(weightedDir, weightedDir);
-	if (dirLenSq > 1e-8f) {
-		dominantPointDirWS = weightedDir * rsqrt(dirLenSq);
-		hasPointDir = true;
-	}
-	return accum;
-}
-#endif
 
 [numthreads(8, 8, 4)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -224,7 +94,14 @@ void main(uint3 id : SV_DispatchThreadID)
 	float3 dominantPointDirWS = float3(0.0f, 0.0f, 1.0f);
 	bool hasPointDir = false;
 #if defined(LIGHT_LIMIT_FIX)
-	pointLight = VolumeGatherSpatialPointLighting(posWS, screenUV, froxelEye.xyz, dominantPointDirWS, hasPointDir);
+	{
+		GPUParticles_LightReceiverIdentity receiver = (GPUParticles_LightReceiverIdentity)0;
+		GPUParticles_DecodeReceiverWord(froxelFlags.x, receiver.policy, receiver.receiveChannelMask);
+		receiver.flags = 4u;
+		if ((froxelFlags.x & (1u << 16u)) == 0u && froxelFlags.x > 2u)
+			receiver.policy = GPUPARTICLES_RECEIVE_LIGHTS_ALL;
+		pointLight = GPUParticles_GatherPointLighting(posWS, receiver, dominantPointDirWS, hasPointDir);
+	}
 #endif
 
 	const float3 dirLight = terms.directional * GPUParticles_ShadowFactor(terms);

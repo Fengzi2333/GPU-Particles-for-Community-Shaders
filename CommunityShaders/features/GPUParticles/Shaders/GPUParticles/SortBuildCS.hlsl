@@ -15,6 +15,9 @@
 // what lets the group be sorted as one list.
 
 StructuredBuffer<ParticleData> particles : register(t0);
+#ifdef GPUPARTICLES_BATCHED_SORT
+StructuredBuffer<GPUParticles_SortWorkSpan> sortWorkSpans : register(t1);
+#endif
 
 // The pool slot of each entry, in the emitter's local numbering. The scatter pass
 // copies these into the sorted list.
@@ -26,6 +29,16 @@ cbuffer EmitterCB : register(b0)
 {
 	EmitterData emitter;
 };
+
+#ifdef GPUPARTICLES_BATCHED_SORT
+cbuffer SortBatchedCB : register(b2)
+{
+	uint sortSpanCount;
+	uint sortTotalEntries;
+	uint sortMaxPrimitives;
+	uint sortBatchedPad;
+};
+#endif
 
 // Per frame constants, byte for byte the same block SimulateCS.hlsl / EmitCS.hlsl
 // declare and GPUParticles.h:PerFrameData mirrors. This pass reads the camera
@@ -45,15 +58,94 @@ cbuffer PerFrameCB : register(b1)
 
 [numthreads(256, 1, 1)] void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
-	const uint localSlot = dispatchThreadID.x;
-	if (localSlot >= emitter.maxParticles)
+	const uint linearThread = dispatchThreadID.x + dispatchThreadID.y * (1024u * 256u);
+
+#ifdef GPUPARTICLES_BATCHED_SORT
+	if (linearThread >= sortTotalEntries || sortSpanCount == 0u)
 		return;
 
-	// The emitter's first entry inside its render group's list.
-	const uint groupBase = emitter.groupParams.x;
-	const uint slotIndex = emitter.slotBase + localSlot;
-	const ParticleData particle = particles[slotIndex];
+	uint lo = 0u;
+	uint hi = sortSpanCount - 1u;
+	while (lo < hi) {
+		const uint mid = (lo + hi) >> 1u;
+		if (linearThread < sortWorkSpans[mid].entryEnd)
+			hi = mid;
+		else
+			lo = mid + 1u;
+	}
+	const GPUParticles_SortWorkSpan span = sortWorkSpans[lo];
+	if (linearThread < span.entryStart || linearThread >= span.entryEnd)
+		return;
 
-	sortSlots[groupBase + localSlot] = slotIndex;
-	sortKeys[groupBase + localSlot] = GPUParticles_SortBin(particle.position, GPUParticles_CameraPosAdjust.xyz);
+	const uint localEntry = linearThread - span.entryStart;
+	const uint output = linearThread;
+	const uint slotBase = span.slotBase;
+	const uint maxParticles = span.maxParticles;
+	const uint crossPlanes = span.crossPlanes;
+	const uint maxPrimitives = sortMaxPrimitives > 0u ? min(sortMaxPrimitives, GPUPARTICLES_MAX_SORT_PRIMITIVES) : GPUPARTICLES_MAX_SORT_PRIMITIVES;
+#else
+	const uint localEntry = linearThread;
+	const uint entryCount = emitter.groupParams.y > 0u ? emitter.groupParams.y : emitter.maxParticles;
+	if (localEntry >= entryCount)
+		return;
+
+	const uint groupBase = emitter.groupParams.x;
+	const uint slotBase = emitter.slotBase;
+	const uint maxParticles = emitter.maxParticles;
+	const uint crossPlanes = emitter.groupParams.z;
+	const uint maxPrimitives = emitter.groupParams.w > 0u ? min(emitter.groupParams.w, GPUPARTICLES_MAX_SORT_PRIMITIVES) : GPUPARTICLES_MAX_SORT_PRIMITIVES;
+#endif
+
+	uint slotCount = 0u, slotStride = 0u;
+	uint keyCount = 0u, keyStride = 0u;
+	sortSlots.GetDimensions(slotCount, slotStride);
+	sortKeys.GetDimensions(keyCount, keyStride);
+	const uint limit = min(min(slotCount, keyCount), maxPrimitives);
+#ifdef GPUPARTICLES_BATCHED_SORT
+	if (output >= limit)
+		return;
+#else
+	if (groupBase > limit || localEntry >= limit - groupBase)
+		return;
+	const uint output = groupBase + localEntry;
+#endif
+
+	uint particleCount = 0u, particleStride = 0u;
+	particles.GetDimensions(particleCount, particleStride);
+
+	if (crossPlanes > 0u) {
+		const uint localSlot = localEntry / crossPlanes;
+		const uint plane = localEntry % crossPlanes;
+		const uint slotIndex = slotBase + localSlot;
+		if (localSlot >= maxParticles ||
+			slotIndex < slotBase ||
+			slotIndex >= particleCount ||
+			slotIndex > GPUPARTICLES_SORT_CROSS_SLOT_MASK ||
+			plane > GPUPARTICLES_SORT_CROSS_PLANE_MASK) {
+			sortSlots[output] = GPUPARTICLES_SORT_INVALID;
+			sortKeys[output] = GPUPARTICLES_SORT_BIN_COUNT - 1u;
+			return;
+		}
+		const ParticleData particle = particles[slotIndex];
+		if (!isfinite(particle.maxLife) || particle.maxLife <= 0.0 || particle.life >= particle.maxLife || !all(isfinite(particle.position))) {
+			sortSlots[output] = GPUPARTICLES_SORT_INVALID;
+			sortKeys[output] = GPUPARTICLES_SORT_BIN_COUNT - 1u;
+			return;
+		}
+		sortSlots[output] = GPUParticles_PackCrossPrimitive(slotIndex, plane);
+		const uint maxBaseBin = (GPUPARTICLES_SORT_BIN_COUNT - 1u) - min(crossPlanes - 1u, GPUPARTICLES_SORT_BIN_COUNT - 1u);
+		const uint baseBin = min(GPUParticles_SortBin(particle.position, GPUParticles_CameraPosAdjust.xyz), maxBaseBin);
+		sortKeys[output] = baseBin + plane;
+		return;
+	}
+
+	const uint slotIndex = slotBase + localEntry;
+	if (slotIndex < slotBase || slotIndex >= particleCount) {
+		sortSlots[output] = GPUPARTICLES_SORT_INVALID;
+		sortKeys[output] = GPUPARTICLES_SORT_BIN_COUNT - 1u;
+		return;
+	}
+	const ParticleData particle = particles[slotIndex];
+	sortSlots[output] = slotIndex;
+	sortKeys[output] = all(isfinite(particle.position)) ? GPUParticles_SortBin(particle.position, GPUParticles_CameraPosAdjust.xyz) : (GPUPARTICLES_SORT_BIN_COUNT - 1u);
 }

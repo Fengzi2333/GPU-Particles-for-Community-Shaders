@@ -12,7 +12,7 @@ struct InstanceSimData
 	float4 nativeBirthVelocity;   // xyz = velocity, w = validFlag
 	uint4 slotParams;             // x = slotBase, y = quota, z = instanceSlot, w = deadCountIndex
 	uint4 shapeParams;            // x = shapeType, y = shapeMode, z = spawnCount, w = reserved
-	float4 overrides;             // x = rateScale, y = emissiveScale, z = activeFlag, w = reserved
+	float4 overrides;             // x = rateScale, y = emissiveScale, z = activeFlag, w = effectiveSizeJitterRange (0 = off, 0.25 = 0.75..1.25)
 };
 
 struct EmitPrefixEntry
@@ -27,6 +27,14 @@ struct ActiveSlabChunk
 {
 	uint chunkBase;
 	uint instanceSlot;
+};
+
+struct GPUParticles_SlabMeta
+{
+	uint instanceId;
+	uint sidecarSlabBase;
+	uint renderMode;
+	uint flags;
 };
 
 #endif

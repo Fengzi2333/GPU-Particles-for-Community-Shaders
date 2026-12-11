@@ -56,7 +56,7 @@ struct EmitterRenderData
 	float4 lightParams;
 	float4 materialBaseOpacity;   // offset 208: linear RGB, opacity
 	float4 materialEmission;      // offset 224: linear RGB, strength
-	float4 materialParams;        // offset 240: reference tau, numeric source flags (bits 0..5), reserved
+	float4 materialParams;        // offset 240: reference tau, numeric source flags (bits 0..5), additivity [0..1], reserved
 	uint4 materialTextureIndices; // offset 256: base, opacity, optical depth, emission; stride 272
 };
 
@@ -72,9 +72,10 @@ struct EmitterData
 	float lifeMax;       // maximum lifetime in seconds
 	float softness;      // depth fade distance in world units, 0 = hard edge
 	float softenNearFade; // fade out anything nearer than this, 0 = disabled
-	// Four point curves, sampled at t = 0, 1/3, 2/3 and 1. Only .x of each size
-	// key is read; the float4 keeps every key on its own 16 byte constant buffer
-	// row so the curve helper can index into the array directly.
+	// Four point curves, sampled at t = 0, 1/3, 2/3 and 1. .x of each size key is
+	// the size curve stop; sizeKeys[0].y is the effective birth size jitter range in
+	// [0.0, 0.99] (0 = disabled / fixed 1.0, 0.25 = default 0.75..1.25). The float4
+	// keeps every key on its own 16 byte constant buffer row for shader indexing.
 	float4 sizeKeys[4];
 	float4 colorKeys[4];
 	float2 speedMinMax;  // initial speed range, x = min, y = max

@@ -227,6 +227,72 @@ namespace
 		// Clamped rule consumes 1 Superblock (4096); allowLargeQuota rule consumes 3 Superblocks (12288) -> 8 - 4 = 4 free.
 		assert(kernel.Slabs().FreeSuperblockCount() == 4u);
 	}
+
+	void TestEvictOnDeactivateAndReloadForLongLifePreset()
+	{
+		RuntimeKernel kernel(8);
+		kernel.ConfigurePool(0u, 4u, 0u);
+		kernel.OnReloadEmitters(std::make_shared<const ArchetypeRegistry>(std::vector<ArchetypeSummary>{
+			ArchetypeSummary{ "statue_long_life", 1, 64, 3600.0f, 0.0f, false }
+		}));
+
+		BindingScheduler sched;
+		sched.UpsertDormant(DormantBinding{
+			.bindingKey = 301,
+			.priority = Priority::NearbyProp,
+			.preset = "statue_long_life",
+			.hostKind = HostKind::WorldPosition,
+			.targetHandle = 301,
+			.worldPos = { 100.0f, 0.0f, 0.0f },
+			.activateDistance = 400.0f,
+			.deactivateDistance = 800.0f,
+			.drainOnDeactivate = false });
+
+		const float playerNear[3] = { 0.0f, 0.0f, 0.0f };
+		const float playerFar[3] = { 1200.0f, 0.0f, 0.0f };
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+
+		sched.TickSpatialAndAdmission(playerNear, 8u, kernel);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(sched.ActiveCount() == 1u);
+		assert(kernel.ActiveOrDrainingCount() == 1u);
+
+		// Moving past deactivateDistance must immediately evict (not stall 3600s in Draining).
+		sched.TickSpatialAndAdmission(playerFar, 8u, kernel);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(sched.ActiveCount() == 0u);
+		assert(kernel.ActiveOrDrainingCount() == 0u);
+		assert(!clears.empty());
+
+		// Reload (StopAllAndClear with default a_drain=false) must immediately evict long-life instances.
+		sched.TickSpatialAndAdmission(playerNear, 8u, kernel);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(kernel.ActiveOrDrainingCount() == 1u);
+		sched.StopAllAndClear(kernel, false);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(kernel.ActiveOrDrainingCount() == 0u);
+		assert(!clears.empty());
+
+		// Opt-in drainOnDeactivate=true should still transition to Draining when leaving range.
+		sched.UpsertDormant(DormantBinding{
+			.bindingKey = 302,
+			.priority = Priority::NearbyProp,
+			.preset = "statue_long_life",
+			.hostKind = HostKind::WorldPosition,
+			.targetHandle = 302,
+			.worldPos = { 100.0f, 0.0f, 0.0f },
+			.activateDistance = 400.0f,
+			.deactivateDistance = 800.0f,
+			.drainOnDeactivate = true });
+		sched.TickSpatialAndAdmission(playerNear, 8u, kernel);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(kernel.ActiveOrDrainingCount() == 1u);
+		sched.TickSpatialAndAdmission(playerFar, 8u, kernel);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(sched.ActiveCount() == 0u);
+		assert(kernel.ActiveOrDrainingCount() == 1u);
+	}
 }
 
 int main()
@@ -236,6 +302,7 @@ int main()
 	TestSpatialHysteresisAndPriorityPreemption();
 	TestHotReloadStopAllAndClearLeavesNoOrphans();
 	TestPerRuleAllowLargeQuota();
+	TestEvictOnDeactivateAndReloadForLongLifePreset();
 	std::printf("PHASE_C_BINDER_TESTS=PASS\n");
 	return 0;
 }
