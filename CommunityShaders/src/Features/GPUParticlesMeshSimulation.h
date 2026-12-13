@@ -242,6 +242,29 @@ namespace GPUParticlesMesh
             return false;
         }
 
+        bool BindDynamicEmitter(ID3D11DeviceContext* context, const EmitterGpu& row, uint64_t currentMainGeneration, uint32_t frame) noexcept
+        {
+            try {
+                ValidateDevice();
+                if (!context || context != globals::d3d::context || !Ready(currentMainGeneration, frame))
+                    throw std::invalid_argument("Mesh frame is not prepared for this context/main generation64");
+                if (!FiniteRow(row))
+                    throw std::invalid_argument("Dynamic Mesh emitter metadata is non-finite");
+                ValidateBoundMain(context);
+                if (!dynamicEmitterConstant_)
+                    dynamicEmitterConstant_ = std::make_unique<ConstantBuffer>(ConstantBufferDesc<EmitterGpu>(), "GPUParticles::MeshDynamicEmitterCB");
+                dynamicEmitterConstant_->Update(row);
+                ID3D11Buffer* constants[]{ dynamicEmitterConstant_->CB(), publication_->CB() };
+                ID3D11UnorderedAccessView* output = states_->uav.get();
+                context->CSSetConstantBuffers(2, 2, constants);
+                context->CSSetUnorderedAccessViews(3, 1, &output, nullptr);
+                return true;
+            } catch (const std::exception& failure) { error_ = failure.what(); }
+            catch (...) { error_ = "Dynamic Mesh emitter binding failed"; }
+            ready_ = false;
+            return false;
+        }
+
         /** @brief Marks device/shader loss; existing live states are never silently recreated empty. */
         void Invalidate(const char* reason) noexcept
         {
@@ -303,6 +326,7 @@ namespace GPUParticlesMesh
         std::array<winrt::com_ptr<ID3D11Buffer>, 3> mainBuffers_;
         std::unique_ptr<Buffer> states_, metadata_;
         std::vector<std::unique_ptr<ConstantBuffer>> emitterConstants_;
+        std::unique_ptr<ConstantBuffer> dynamicEmitterConstant_;
         std::unique_ptr<ConstantBuffer> publication_;
         winrt::com_ptr<ID3D11Resource> stateResource_;
         winrt::com_ptr<ID3D11ComputeShader> emit_, simulate_;

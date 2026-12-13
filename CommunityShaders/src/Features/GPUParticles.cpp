@@ -2701,6 +2701,10 @@ GPUParticles::EmissionScheduleResult GPUParticles::AdvanceEmissionSchedule(
 	if (a_travelDistance > 0.0f)
 		a_clock.accumulator += std::max(a_definition.spawnRateDistance, 0.0f) * rateScale * a_travelDistance;
 
+	const double wholeDouble = std::floor(double(a_clock.accumulator));
+	if (std::isfinite(wholeDouble) && wholeDouble >= 0.0 && wholeDouble < double(UINT64_MAX)) {
+		result.uncappedRateCount = static_cast<uint64_t>(wholeDouble);
+	}
 	const float whole = std::floor(a_clock.accumulator);
 	a_clock.accumulator -= whole;
 	const uint32_t capped = static_cast<uint32_t>(std::min(whole, static_cast<float>(a_definition.maxSpawnPerFrame)));
@@ -7176,6 +7180,7 @@ namespace
 
 void GPUParticles::PostPostLoad()
 {
+	GPUParticlesNativeInputs::Inputs::Get().AnchorGameThread(REX::W32::GetCurrentThreadId());
 	// The engine's post processing entry point is a single call instruction, and
 	// two features patching the same call instruction means one of them silently
 	// stops running. The ownership is therefore explicit:
@@ -7462,366 +7467,6 @@ RE::ObjectRefHandle GPUParticles::NativeEmitterSource(const EmitterDefinition& d
 			return player->GetHandle();
 	}
 	return {};
-}
-
-void GPUParticles::AdvanceParticles(float deltaTime)
-{
-	const bool nativeEvents = std::any_of(emitters.begin(), emitters.end(), [](const auto& emitter) {
-		return emitter.quota && emitter.burstCount && emitter.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None;
-	});
-	const bool nativeVelocity = std::any_of(emitters.begin(), emitters.end(), [](const auto& emitter) {
-		return emitter.quota && emitter.sourceVelocityScale != 0.0f;
-	});
-	const auto scene = nativeEvents || nativeVelocity ? GPUParticlesContact::CurrentScene() : GPUParticlesContact::Scene{};
-	auto& nativeInputs = GPUParticlesNativeInputs::Inputs::Get();
-	if (scene) {
-		const auto updateThread = REX::W32::GetCurrentThreadId();
-		static uint32_t reportedThread = 0;
-		if (std::exchange(reportedThread, updateThread) != updateThread) {
-			const auto mainThread = nativeInputs.GameThreadID();
-			logger::info("[GPU Particles] Native emitter inputs: installed={} main_thread={} update_thread={} actor_read_allowed={}",
-				mainThread != 0, mainThread, updateThread, mainThread == updateThread);
-		}
-	}
-	const auto native = nativeInputs.BeginUpdate(
-		{ frameLifecycle.Generation(), scene.epoch, scene.cell, scene.worldspace }, deltaTime > 0.0f, nativeEvents);
-	if ((TotalContactSlots() != 0 || nativeContact) && !PrepareNativeContactFrame(deltaTime, false))
-		throw std::runtime_error("native collision publication revoked before pool recovery");
-	auto context = globals::d3d::context;
-	auto* profiler = globals::profiler;
-	if (meshSceneCapture.HasActiveTargets())
-		meshSceneCapture.FinalizeForEmit(globals::d3d::device, context, meshEmission);
-	const bool diagnosticFrame = updatePanelVisible && (updateTiming.frameIndex % 30) == 0;
-	for (size_t emitterIndex = 0; emitterIndex < emitters.size(); ++emitterIndex) {
-		if (emitterIndex < staticUpdatedByUnifiedBatch.size() && staticUpdatedByUnifiedBatch[emitterIndex] != 0u)
-			continue;
-		auto& definition = emitters[emitterIndex];
-		const uint32_t quota = definition.quota;
-		const bool isRibbon = definition.renderMode == RenderMode::Ribbon;
-		if (isRibbon && (definition.ribbon.source == GPUParticlesRibbon::SourceKind::SourceHistory ||
-			!ribbonRuntime.available || definition.ribbonDense >= ribbonRuntime.flows.size() ||
-			ribbonRuntime.flows[definition.ribbonDense].data.publication.x != globals::state->frameCount))
-			continue;
-		const bool isMesh = definition.renderMode == RenderMode::Mesh;
-		const bool updateMesh = isMesh && MeshReady(static_cast<uint32_t>(emitterIndex));
-		if (isMesh && !updateMesh) { definition.pendingManualBursts = 0; definition.lastSpawnCount = 0; continue; }
-		std::optional<GPUParticlesRibbon::ProducerBindings> meshBindings;
-		if (updateMesh) meshBindings.emplace(context, std::array<ID3D11Resource*, 5>{particleBuffer->resource.get(), deadListBuffer->resource.get(), deadCountBuffer->resource.get(), meshRuntime->states->WritableResources()[0], nullptr});
-		const bool isCross = definition.renderMode == RenderMode::CrossBillboard;
-		bool updateCross = isCross && quota != 0 && CrossReady();
-		if (updateCross) {
-			try {
-				crossEmitterCB->Update(crossSnapshot[emitterIndex]);
-				ID3D11Buffer* crossConstant = crossEmitterCB->CB();
-				context->CSSetConstantBuffers(2, 1, &crossConstant);
-				ID3D11UnorderedAccessView* crossOutput = crossStateBuffer->uav.get();
-				context->CSSetUnorderedAccessViews(3, 1, &crossOutput, nullptr);
-			} catch (const std::exception& error) {
-				crossAvailable = false;
-				updateCross = false;
-				logger::error("[GPU Particles] Cross emitter upload failed: {}; Cross disabled until matching pool rebuild", error.what());
-			}
-		}
-
-		// Manual bursts are taken before the starvation check below, so a trigger aimed at
-		// an emitter the pool starved is dropped instead of piling up until the pool frees
-		// up. That is the same "truncated, never queued" rule every other over budget spawn
-		// follows here (section 5.4). Taking it as a count rather than a flag is what lets
-		// three triggers in one frame still produce three bursts.
-		const auto source = quota && (definition.sourceVelocityScale != 0.0f ||
-			(definition.burstCount && definition.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None)) ?
-			NativeEmitterSource(definition) : RE::ObjectRefHandle{};
-		// Notices collected before a Ribbon's automatic rebind cannot target that new node.
-		const uint32_t sceneEventBursts = definition.burstCount && !(isRibbon && definition.ribbonSourceRebound) ?
-			native.ManualBursts(definition.triggerEvent, source) : 0;
-		const auto manualBursts = static_cast<uint32_t>(std::min<uint64_t>(uint64_t(definition.pendingManualBursts) + sceneEventBursts, UINT32_MAX));
-		if (definition.contactBase == UINT32_MAX) definition.pendingManualBursts = 0;
-
-		if (quota == 0)
-			continue;
-
-		if (definition.contactBase != UINT32_MAX) {
-			const auto nativeSource = native.TicketFor(source);
-			definition.nativeContactBursts.Observe(nativeSource, sceneEventBursts);
-			const uint32_t index = static_cast<uint32_t>(emitterIndex);
-			const bool matched = !updateMesh || (meshRuntime && meshRuntime->committed && meshRuntime->states &&
-				meshRuntime->states->Ready(meshMainGeneration, updateTiming.frameIndex));
-			if ((!isCross || updateCross) && matched)
-				AdvanceNativeContactEmitter(definition, index, updateMesh ? 2u : updateCross ? 1u : 0u, deltaTime,
-					native.InheritedVelocity(source, definition.sourceVelocityScale), nativeSource);
-			if (updateCross) {
-				ID3D11UnorderedAccessView* empty = nullptr;
-				ID3D11Buffer* emptyConstant = nullptr;
-				context->CSSetUnorderedAccessViews(3, 1, &empty, nullptr);
-				context->CSSetConstantBuffers(2, 1, &emptyConstant);
-			}
-			continue;
-		}
-
-		// CPU side emission state, all of it per emitter. The origin is resolved in
-		// world space because that is the space the shaders interpolate between
-		// (section 4.2), and the recorded previous origin is one frame behind on
-		// purpose: EmitterData carries that value, so the block has to be uploaded
-		// before it is replaced.
-		const auto* ribbonData = isRibbon ? &ribbonRuntime.flows[definition.ribbonDense].data : nullptr;
-		const float3 worldOrigin = ribbonData ? float3(ribbonData->currentSource.x, ribbonData->currentSource.y, ribbonData->currentSource.z) : ResolveWorldOrigin(definition);
-		if (ribbonData)
-			definition.previousWorldPosition = float3(ribbonData->previousSource.x, ribbonData->previousSource.y, ribbonData->previousSource.z);
-		if (!definition.emitterInitialized) {
-			// First frame, or the first frame after the emitters were reloaded: prev == cur
-			// makes the interpolation degenerate to "spawn at the current origin", instead
-			// of dragging particles in from wherever the emitter used to be, and it keeps
-			// the distance mode from charging this frame for a move it never saw.
-			definition.previousWorldPosition = worldOrigin;
-			definition.emitterInitialized = true;
-		}
-
-		// World units the origin actually travelled since the previous frame: the distance
-		// mode's input. Measured before the emitter block is built, because that block
-		// still carries the previous origin on purpose (section 4.2).
-		const float travelDistance = (worldOrigin - definition.previousWorldPosition).Length();
-
-		// The rate modes and the bursts are kept separate here because they answer to
-		// different rules: the rates share one remainder accumulator and are clipped by
-		// maxSpawnPerFrame, while a burst is a discrete event that only the quota may
-		// clip. Their sum is what EmitCS.hlsl dispatches over, and it must stay inside
-		// this emitter's own slot range, so the quota clamps the total.
-		const float emissionArea = definition.spawnRateArea > 0.0f ? ResolveEmissionSurfaceArea(definition, emitterIndex) : 0.0f;
-		uint64_t ribbonLogicalRate = 0;
-		if (isRibbon) {
-			float accumulator = definition.emissionAccumulator;
-			if (deltaTime > 0.0f) accumulator += std::max(definition.spawnRate, 0.0f) * deltaTime;
-			if (deltaTime > 0.0f && emissionArea > 0.0f && definition.spawnRateArea > 0.0f) accumulator += definition.spawnRateArea * emissionArea * deltaTime;
-			if (travelDistance > 0.0f) accumulator += std::max(definition.spawnRateDistance, 0.0f) * travelDistance;
-			const double whole = std::floor(double(accumulator));
-			if (!std::isfinite(whole) || whole < 0 || whole >= double(UINT64_MAX)) {
-				InvalidateRibbon(false);
-				continue;
-			}
-			ribbonLogicalRate = static_cast<uint64_t>(whole);
-		}
-		GPUParticlesKernel::EmissionClockState clock{
-			definition.emissionAccumulator,
-			definition.burstTimer,
-			definition.burstsFired
-		};
-		const uint64_t manualBurst = static_cast<uint64_t>(manualBursts) * static_cast<uint64_t>(definition.burstCount);
-		const auto sched = AdvanceEmissionSchedule(
-			definition, clock, deltaTime, travelDistance, emissionArea, 1.0f, quota, manualBurst);
-		definition.emissionAccumulator = clock.accumulator;
-		definition.burstTimer = clock.burstTimer;
-		definition.burstsFired = clock.burstsFired;
-		const uint32_t autoBurst = sched.autoBurst;
-		uint32_t spawnCount = isCross && !updateCross ? 0u : sched.totalSpawnCount;
-		if (isRibbon && (manualBurst > UINT64_MAX - autoBurst || ribbonLogicalRate > UINT64_MAX - manualBurst - autoBurst)) {
-			InvalidateRibbon(false);
-			continue;
-		}
-		const bool updateRibbon = isRibbon && BeginRibbonBirths(definition, ribbonLogicalRate + autoBurst + manualBurst, spawnCount);
-		// Panel readout: what this emitter actually got to spawn once the quota had its say,
-		// which is what makes "the pool capped me" visible next to the live count below.
-		definition.lastSpawnCount = spawnCount;
-
-		const EmitterData emitterData = BuildEmitterData(definition, worldOrigin, static_cast<uint32_t>(emitterIndex), definition.slotBase, spawnCount);
-		if (isRibbon || isMesh) {
-			try { emitterCB->Update(emitterData); }
-			catch (...) {
-				if (isMesh) meshRuntime->states->Invalidate("Mesh main-emitter upload failed");
-				else { InvalidateRibbon(false); RibbonProduction::Unbind(context); }
-				continue;
-			}
-		} else {
-			emitterCB->Update(emitterData);
-		}
-		// What was actually uploaded for this emitter, next to the origin it was built from. The
-		// block deliberately carries the PREVIOUS origin (section 4.2), so printing both turns
-		// "the source moved" and "the emitter teleported" into one line each instead of two
-		// frames to compare by eye. Logged before previousWorldPosition advances, so the value
-		// printed is the one the block above actually carries
-		// (docs/particle-emission-pool.md section 17.4).
-		if (diagnosticFrame)
-			logger::info("[GPU Particles] DIAGE emitter={} file='{}' name='{}' position=({:.2f},{:.2f},{:.2f}) prevPosition=({:.2f},{:.2f},{:.2f}) spawnCount={} travel={:.2f} quota={}",
-				emitterIndex, definition.fileName, definition.name,
-				emitterData.position.x, emitterData.position.y, emitterData.position.z,
-				emitterData.prevPosition.x, emitterData.prevPosition.y, emitterData.prevPosition.z,
-				emitterData.spawnCount, travelDistance, quota);
-
-		// Attached node, on the same 1-in-30 frames: its name, type, live world position and the
-		// distance to the origin the draw just used. delta is the whole point of the attachment
-		// test, and printing it here means the log carries the answer without the panel.
-		if (diagnosticFrame && definition.attachNode) {
-			const RE::NiPoint3 nodeWorld = definition.attachNode->world.translate;
-			const float3 nodePosition(nodeWorld.x, nodeWorld.y, nodeWorld.z);
-			const auto* nodeRtti = definition.attachNode->GetRTTI();
-			logger::info("[GPU Particles] DIAGA emitter={} file='{}' source={} node='{}' <{}> world=({:.2f}, {:.2f}, {:.2f}) origin=({:.2f}, {:.2f}, {:.2f}) delta={:.4f} rotate={}",
-				emitterIndex, definition.fileName, NodeSourceName(definition.attachSource),
-				definition.attachNode->name.c_str(),
-				(nodeRtti && nodeRtti->GetName()) ? nodeRtti->GetName() : "NiAVObject",
-				nodePosition.x, nodePosition.y, nodePosition.z,
-				worldOrigin.x, worldOrigin.y, worldOrigin.z,
-				(worldOrigin - nodePosition).Length(), definition.attachRotateDirection);
-		}
-		definition.previousWorldPosition = worldOrigin;
-
-		// Pass 1a: hand this frame's spawns to the pool. Skipped when nothing is due, which
-		// is the common case for an emitter whose spawn rate is below one particle per frame.
-		bool boundMeshEmission = false;
-		if (spawnCount > 0) {
-			profiler->BeginPass("GPUParticles::Emit");
-
-			context->CSSetShader(updateMesh ? meshRuntime->states->EmitShader() : updateRibbon ? ribbonRuntime.emit.get() : updateCross ? crossEmitCS.get() : emitCS.get(), nullptr, 0);
-
-			// Slots 0-2 match the declarations in EmitCS.hlsl: the particles, then the
-			// freelist and its per emitter stack pointers.
-			ID3D11UnorderedAccessView* emitViews[] = { particleBuffer->uav.get(), deadListBuffer->uav.get(), deadCountBuffer->uav.get() };
-			context->CSSetUnorderedAccessViews(0, 3, emitViews, nullptr);
-			if (updateMesh && !meshRuntime->states->BindEmitter(context, static_cast<uint32_t>(emitterIndex), meshMainGeneration, updateTiming.frameIndex)) { profiler->EndPass(); continue; }
-
-			ID3D11Buffer* emitConstantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
-			context->CSSetConstantBuffers(0, 2, emitConstantBuffers);
-			ID3D11Buffer* nativeVelocityConstants = nullptr;
-			const auto velocity = native.InheritedVelocity(source, definition.sourceVelocityScale);
-			if (velocity != GPUParticlesNativeInputs::Velocity{}) {
-				try {
-					if (!nativeBirthVelocityAttempted) {
-						nativeBirthVelocityAttempted = true;
-						nativeBirthVelocityBuffer = std::make_unique<ConstantBuffer>(ConstantBufferDesc<float4>(), "GPUParticles::NativeBirthVelocity");
-					}
-					if (nativeBirthVelocityBuffer) {
-						nativeBirthVelocityBuffer->Update(float4(velocity.x, velocity.y, velocity.z, 1.0f));
-						nativeVelocityConstants = nativeBirthVelocityBuffer->CB();
-					}
-				} catch (const std::exception& error) {
-					nativeBirthVelocityBuffer.reset();
-					logger::warn("[GPU Particles] Native birth velocity disabled until device setup ({})", error.what());
-				}
-			}
-			context->CSSetConstantBuffers(7, 1, &nativeVelocityConstants);
-
-			// Point cloud shape input: EmitCS.hlsl reads the selected emitter's cloud at
-			// t0. Every emitter binds its own buffer (null for the analytic shapes), so
-			// there is no shared cloud index and no "first emitter" fallback anywhere.
-			ID3D11ShaderResourceView* cloudViews[] = { definition.shape.pointCloud ? definition.shape.pointCloud->srv.get() : nullptr };
-			context->CSSetShaderResources(0, 1, cloudViews);
-
-			if (definition.shape.type == ShapeType::Mesh) {
-				if (definition.shape.meshSource == MeshShapeSource::Scene) {
-					std::shared_ptr<GPUParticlesMeshEmission::Surface> sceneSurface;
-					DirectX::XMFLOAT4X4 sceneTransform{};
-					bool sceneApplyTransform = false;
-					if (meshSceneCapture.ResolveForEmit(static_cast<uint32_t>(emitterIndex), sceneSurface, sceneTransform, sceneApplyTransform) && sceneSurface) {
-						if (definition.shape.meshNormalSmooth > 0.0f &&
-							(!sceneSurface->hasSmoothField || std::abs(sceneSurface->builtSmoothRadius - definition.shape.meshNormalSmoothRadius) > 1e-3f)) {
-							meshEmission.ComputeSmoothNormals(globals::d3d::device, context, *sceneSurface, definition.shape.meshNormalSmoothRadius);
-						}
-						boundMeshEmission = meshEmission.BindForEmit(
-							globals::d3d::device, context, *sceneSurface, sceneTransform, definition.shape.meshUseSurfaceNormal, sceneApplyTransform, definition.shape.meshNormalSmooth, definition.shape.meshNormalSmoothRadius);
-					}
-				} else if (emitterIndex < meshEmissionSurfaces.size()) {
-					const auto& meshSurface = meshEmissionSurfaces[emitterIndex];
-					if (meshSurface && meshRuntime && meshSurface->generation == meshRuntime->generation) {
-						if (definition.shape.meshNormalSmooth > 0.0f &&
-							(!meshSurface->hasSmoothField || std::abs(meshSurface->builtSmoothRadius - definition.shape.meshNormalSmoothRadius) > 1e-3f)) {
-							meshEmission.ComputeSmoothNormals(globals::d3d::device, context, *meshSurface, definition.shape.meshNormalSmoothRadius);
-						}
-						float3 axis = definition.direction;
-						const float axisLenSq = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z;
-						if (axisLenSq > 1e-12f) {
-							const float inv = 1.0f / std::sqrt(axisLenSq);
-							axis = float3(axis.x * inv, axis.y * inv, axis.z * inv);
-						} else {
-							axis = float3(0.0f, 0.0f, 1.0f);
-						}
-						float3 tangent(1.0f, 0.0f, 0.0f), bitangent(0.0f, 1.0f, 0.0f);
-						if (std::abs(axis.z) > 0.999f) {
-							bitangent = axis.z > 0.0f ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, -1.0f, 0.0f);
-						} else {
-							const float3 rawT(-axis.y, axis.x, 0.0f);
-							const float tInv = 1.0f / std::sqrt(rawT.x * rawT.x + rawT.y * rawT.y);
-							tangent = float3(rawT.x * tInv, rawT.y * tInv, 0.0f);
-							bitangent = float3(
-								axis.y * tangent.z - axis.z * tangent.y,
-								axis.z * tangent.x - axis.x * tangent.z,
-								axis.x * tangent.y - axis.y * tangent.x);
-						}
-						const float3 sc = definition.shape.scale;
-						DirectX::XMFLOAT4X4 meshTransform{
-							tangent.x * sc.x, bitangent.x * sc.y, axis.x * sc.z, worldOrigin.x,
-							tangent.y * sc.x, bitangent.y * sc.y, axis.y * sc.z, worldOrigin.y,
-							tangent.z * sc.x, bitangent.z * sc.y, axis.z * sc.z, worldOrigin.z,
-							0.0f,             0.0f,               0.0f,          1.0f
-						};
-						boundMeshEmission = meshEmission.BindForEmit(
-							globals::d3d::device, context, *meshSurface, meshTransform, definition.shape.meshUseSurfaceNormal, true, definition.shape.meshNormalSmooth, definition.shape.meshNormalSmoothRadius);
-					}
-				}
-			}
-
-			// EmitCS.hlsl keeps the spawn position in absolute world space and reads no
-			// FrameBuffer state, so it needs no register(b12) binding here. The camera
-			// relative conversion belongs to the consumers instead: RenderVS.hlsl binds b12
-			// itself before the draw.
-
-			// One thread per particle this frame, so the dispatch comes straight from the
-			// count the CPU published in EmitterData.
-			context->Dispatch((spawnCount + kThreadGroupSize - 1) / kThreadGroupSize, 1, 1);
-
-			if (boundMeshEmission)
-				meshEmission.UnbindForEmit(context);
-
-			ID3D11UnorderedAccessView* nullEmitViews[] = { nullptr, nullptr, nullptr };
-			context->CSSetUnorderedAccessViews(0, 3, nullEmitViews, nullptr);
-			ID3D11ShaderResourceView* nullCloudViews[] = { nullptr };
-			context->CSSetShaderResources(0, 1, nullCloudViews);
-			ID3D11Buffer* nullEmitConstantBuffers[] = { nullptr };
-			context->CSSetConstantBuffers(0, 1, nullEmitConstantBuffers);
-			context->CSSetShader(nullptr, nullptr, 0);
-
-			profiler->EndPass();
-		}
-
-		// Pass 1b: advance every slot of this emitter's range. Nothing but the emitter
-		// parameters left the CPU, so this pass costs the same whether it drives sixteen
-		// particles or sixteen thousand.
-		{
-			profiler->BeginPass("GPUParticles::Simulate");
-
-			context->CSSetShader(updateMesh ? meshRuntime->states->SimShader() : updateCross ? crossSimulateCS.get() : simulateCS.get(), nullptr, 0);
-
-			// The same three slots as the emission pass: the simulation pushes retired slots
-			// back onto the freelist and never pops from it.
-			ID3D11UnorderedAccessView* unorderedAccessViews[] = { particleBuffer->uav.get(), deadListBuffer->uav.get(), deadCountBuffer->uav.get() };
-			context->CSSetUnorderedAccessViews(0, 3, unorderedAccessViews, nullptr);
-			if (updateMesh && !meshRuntime->states->BindEmitter(context, static_cast<uint32_t>(emitterIndex), meshMainGeneration, updateTiming.frameIndex)) { profiler->EndPass(); continue; }
-
-			ID3D11Buffer* constantBuffers[] = { emitterCB->CB(), perFrameCB->CB() };
-			context->CSSetConstantBuffers(0, 2, constantBuffers);
-
-			context->Dispatch((quota + kThreadGroupSize - 1) / kThreadGroupSize, 1, 1);
-
-			// Unbind before the draw, so that the buffer is not still bound as an output
-			// while the vertex shader reads it as an input.
-			ID3D11UnorderedAccessView* nullViews[] = { nullptr, nullptr, nullptr };
-			context->CSSetUnorderedAccessViews(0, 3, nullViews, nullptr);
-			ID3D11Buffer* nullBuffers[] = { nullptr, nullptr };
-			context->CSSetConstantBuffers(0, 2, nullBuffers);
-			context->CSSetShader(nullptr, nullptr, 0);
-
-			profiler->EndPass();
-		}
-		if (updateRibbon)
-			FinishRibbonChain(definition);
-		if (updateCross) {
-			ID3D11UnorderedAccessView* emptyOutput = nullptr;
-			ID3D11Buffer* emptyConstant = nullptr;
-			context->CSSetUnorderedAccessViews(3, 1, &emptyOutput, nullptr);
-			context->CSSetConstantBuffers(2, 1, &emptyConstant);
-		}
-	}
-	if (tier1ContactSlots != 0)
-		AdvanceDynamicContactInstances(deltaTime);
-	if (TotalContactSlots() != 0)
-		FinishNativeContactFrame();
 }
 
 void GPUParticles::InvalidateTransmittance()
@@ -8519,6 +8164,11 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 		if (paused || sourcesWerePaused)
 			SynchronizePausedSources();
 		sourcesWerePaused = paused;
+		if (!paused) {
+			BuildCrossSnapshot();
+			if (CrossReady())
+				CreateCrossShaders();
+		}
 		{
 			std::optional<GPUParticlesRibbon::ProducerBindings> ribbonBindings;
 			if (ribbonRuntime.available) {
@@ -8537,14 +8187,62 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 					nativeContact->pool != frameLifecycle.Generation());
 			const bool hasPendingKernelClear = needKernelFullWipe || !pendingKernelClears.empty();
 			if ((!paused || revokePausedContact || hasPendingKernelClear) && particleBuffer && deadListBuffer && deadCountBuffer) {
+				bool nativeEvents = false;
+				bool nativeVelocity = false;
+				if (!paused) {
+					nativeEvents = std::any_of(emitters.begin(), emitters.end(), [](const auto& emitter) {
+						return emitter.quota && emitter.burstCount && emitter.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None;
+					});
+					if (!nativeEvents && dynamicSuperblocks > 0) {
+						for (const auto& rec : runtimeKernel.Instances()) {
+							if (rec.state != GPUParticlesKernel::InstanceState::Active || rec.targetHandle == 0u)
+								continue;
+							for (const auto& emitter : emitters) {
+								if (emitter.name == rec.presetName && emitter.burstCount && emitter.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None) {
+									nativeEvents = true;
+									break;
+								}
+							}
+							if (nativeEvents) break;
+						}
+					}
+					nativeVelocity = std::any_of(emitters.begin(), emitters.end(), [](const auto& emitter) {
+						return emitter.quota && emitter.sourceVelocityScale != 0.0f;
+					});
+					if (!nativeVelocity && dynamicSuperblocks > 0) {
+						for (const auto& rec : runtimeKernel.Instances()) {
+							if (rec.state != GPUParticlesKernel::InstanceState::Active || rec.targetHandle == 0u)
+								continue;
+							for (const auto& emitter : emitters) {
+								if (emitter.name == rec.presetName && emitter.sourceVelocityScale != 0.0f) {
+									nativeVelocity = true;
+									break;
+								}
+							}
+							if (nativeVelocity) break;
+						}
+					}
+				}
+				const auto scene = (!paused && (nativeEvents || nativeVelocity)) ? GPUParticlesContact::CurrentScene() : GPUParticlesContact::Scene{};
+				auto& nativeInputs = GPUParticlesNativeInputs::Inputs::Get();
+				if (scene) {
+					const auto updateThread = REX::W32::GetCurrentThreadId();
+					static uint32_t reportedThread = 0;
+					if (std::exchange(reportedThread, updateThread) != updateThread) {
+						const auto mainThread = nativeInputs.GameThreadID();
+						logger::info("[GPU Particles] Native emitter inputs: installed={} main_thread={} update_thread={} actor_read_allowed={}",
+							mainThread != 0, mainThread, updateThread, mainThread == updateThread);
+					}
+				}
+				const auto nativeUpdate = nativeInputs.BeginUpdate(
+					{ frameLifecycle.Generation(), scene.epoch, scene.cell, scene.worldspace }, !paused && simDt > 0.0f, !paused && nativeEvents);
 				GPUParticlesFrame::UpdateBindings bindings(globals::d3d::context,
 					{ particleBuffer->resource.get(), deadListBuffer->resource.get(), deadCountBuffer->resource.get(), crossStateBuffer ? crossStateBuffer->resource.get() : nullptr });
-				PrepareAndRunDynamicBatchedUpdate(globals::d3d::context, simDt, paused, pendingKernelClears, needKernelFullWipe);
+				PrepareAndRunDynamicBatchedUpdate(globals::d3d::context, simDt, paused, pendingKernelClears, needKernelFullWipe, paused ? nullptr : &nativeUpdate);
 				if (paused) {
 					if (revokePausedContact && !PrepareNativeContactFrame(0.0f, true)) throw std::runtime_error("paused native collision range cannot be revoked");
 				} else {
-					BuildCrossSnapshot();
-					AdvanceParticles(updateTiming.deltaTimeAndTime.x);
+					StepNativeContactBackend(updateTiming.deltaTimeAndTime.x, nativeUpdate);
 				}
 			}
 			if (a_phase == GPUParticlesFrame::Phase::Early)

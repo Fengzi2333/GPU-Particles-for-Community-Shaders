@@ -186,6 +186,7 @@
 
 ### 待办
 
+- [ ] **通用第三方 Mod 事件监听（`RE::BSAnimationGraphEvent` + `SKSE::ModCallbackEvent`）**：在 `GPUParticlesNativeInputs` 接入通用动画事件与 SKSE Mod 事件通道，支持按事件名字符串触发爆发（如 `Anim:TKDodgeStart` 等第三方闪避/战斗 Mod 事件），无需针对单个 Mod 写专属补丁，见 [U5 §6.4](./design/unified-instance-pipeline.md#64-后续拓展待办通用第三方-mod-事件监听)。
 - [x] **Dead List 回收能力已落地**：当前采用[一帧延迟回收 freelist](./design/emission-pool.md)，原先扩展 `Buffer.h` append / consume 的提案不再作为未完成前置任务。
 - [ ] **图形能力扩展优先**：顺序已定（用户决定，2026-10-25）——
   ① 接收 CS 光照 / 阴影 → ② 更多渲染形态（cross-billboard / ribbon / mesh）→

@@ -308,6 +308,67 @@
 
 ### 5.6 保留边界（尚未验证/未并轨项）
 
-- 特殊静态能力（`PointCloud` / `MeshEmission` / 静态 `SurfaceContact` / 静态 `Ribbon`）仍保留在 `AdvanceParticles()` 窄兼容路径。
+- ~~特殊静态能力（`PointCloud` / `MeshEmission` / 静态 `SurfaceContact` / 静态 `Ribbon` / `Volume` / 原生输入项）仍保留在 `AdvanceParticles()` 窄兼容路径~~：**已于 [§6 U5](#6-u5-规划单控制面--统一帧输入-ir--双模拟后端与-advanceparticles-退役设计2026-12-11-修订)（`1-55-0` ~ `1-57-0`）全面收口并退役 `AdvanceParticles()`**（仅静态 `SourceHistory` `Ribbon` 按设计保持独立流式更新，`Volume` / `ParticleChain` `Ribbon` / `SurfaceContact` / `PointCloud` / `MeshEmission` 均已并入统一控制面与双模拟后端）。
 - `1-47-3`（发射公共数学收口）、`1-48-0`（动态 `Opaque Mesh` 运动矢量）与 `1-49-0` / `1-50-0`（动态 `SurfaceContact` 与 Tier-1 稀缺槽位控制面）**尚未完成游戏内最终实机验收**（含实机帧耗时/FSR3 帧生成对照、`DepthSort` 开关与 `"maxQuota"`/`preempt` 实机对照）。
 - 极端边界（关闭 `TerrainBlending`、玩家恰好站在世界 `(0, 0, 120.5)` 误差 `0.1` 内且先 `Unmap` 后改视口）、大规模动态混排压测、VR 环境及完整 Release 全量包尚未单独实机验收/打包。
+
+---
+
+## 6. U5 规划：单控制面 + 统一帧输入 IR + 双模拟后端与 `AdvanceParticles()` 退役设计（2026-12-11 修订）
+
+### 6.1 核心拓扑定位（Resolved Input IR + BackendPlan + Dual Simulation Backends）
+
+沙漏架构的真正“腰部（Waist）”是**统一的控制面状态机 + 唯一帧输入中间层（`ResolvedInstanceFrame`）+ 同构的粒子与侧车数据契约**，而非把所有重资产逻辑硬塞进单一 `EmitBatchedCS`（否则会引发 VGPR 静态水位污染、D3D11 资源 Hazard 与 FXC 编译膨胀）。退役 `AdvanceParticles()` 后，系统收敛为**三段式事务流（`BuildResolvedInputs → ExecutePlans → CommitExecutedPlans`）+ 双模拟后端 + 统一消费契约**：
+
+1. **统一控制面与唯一帧输入 IR（`ResolvedInstanceFrame`）**：
+   - 静态 `EmitterDefinition` 与动态 `InstanceRecord` 在帧初经由唯一函数 `ResolveInstanceFrame()` 冻结出标准化的 `ResolvedInstanceFrame`（含 `worldOrigin` / `prevWorldOrigin`、`resolvedDirection` / `resolvedGravity`、`inheritedVelocity`、统一粒子数单位的 `scheduledSpawns` / `uncappedRequests` / `nextClock`）。
+   - `LocalLightAtlas3D`、GPU 批处理 `InstanceSimData`、Ribbon `EmitterData + b7`、`dedicatedSlots` 与 CPU Contact 全部只从 `ResolvedInstanceFrame` 投影字段，彻底消除“加一个发射器字段要改 5 个循环”的漏接线漂移。
+2. **显式 `BackendPlan` 三段式事务与双模拟后端（Dual Simulation Backends）**：
+   - 每个桶（`Billboard` / `Cross` / `Mesh` / `Ribbon` / `Dedicated` / `Contact`）封装为独立 `BackendPlan { bool ready; bool executed; ... }`：
+     - **Prepare**：建表、上传 Buffer、校验 Shader/UAV/SRV，仅填 `plan.ready`，绝不修改任何运行态时钟或坐标；
+     - **Execute**：严格 `if (!plan.ready) return;`，杜绝半边执行半边回退的裂脑双步进；
+     - **Commit**：仅对 `plan.executed == true` 的实例统一回写 `nextClock`、`previousWorldPosition` 与清空 `pendingBursts`。
+   - **GPU 4-Phase 后端**：异构 Phase 1（`EmitBatched*CS` 负责解析形状；`dedicatedSlots` 挂载独立特化发射 CS 负责 `PointCloud` / `MeshEmission`；`ribbonRuntime.emit` 负责 `ParticleChain` Ribbon，互不污染 VGPR 水位）→ 统一 Phase 2（`SimulateBatched*CS` + `LocalLightAtlas3D` GPU AABB 归约）→ Phase 3（`FinishRibbonChain`）。
+   - **Tier-1 CPU Native Contact 后端**：动/静态统一走 `CpuNativePick`（共用 `ResolvedInstanceFrame`）→ `NativeContactPublishCS`（`ContactPublishSpan`）。在 `FinishNativeContactFrame` 顺手于 CPU 统计 `state.particles` 紧致包围球写入 `LocalAtlasSlotInput::fallbackCenterRadius`（零着色器改动与零 UAV 争用；若贴地扁平粒子群后续需要更紧的长方体盒，再升级为显式 `min/max` AABB）。
+3. **统一消费契约与外部引擎契约 Fail-Loud**：
+   - 两条后端产出的粒子池与侧车由同一套排序、光照代理、L4/L3b/T5 与渲染管线消费；模拟切片表（`ActiveSlabChunk`）与渲染回退切片表（`DrawDynamicUnsortedFallback`）严格分家。
+   - **外部 ABI Fail-Loud**：`GPUParticlesNativeInputs::Inputs::Install()` 直接在 `DataLoaded` 主线程用 `REX::W32::GetCurrentThreadId()` 锚定主线程（不依赖易错位的 `RE::Main::threadID` 偏移），且当 `BeginUpdate()` 检测到 `OnGameThread() == false` 时必须输出 `logger::error` 告警而非静默吞掉事件与速度。
+
+### 6.2 源码审计发现的 5 项前置实况与隐性缺陷
+
+1. **`PrepareAndRunDynamicBatchedUpdate` 半事务缺陷**（[GPUParticlesControlPlane.h](file:///d:/Documents/SSEMod/NewMod/CommunityShaders/src/Features/GPUParticlesControlPlane.h#L451-L510)）：前半段先推进 `emissionAccumulator` / `burstTimer`、清零 `pendingManualBursts` 并置位 `staticUpdatedByUnifiedBatch[ei] = 1u`，但 `IsUnifiedBatchedStaticEmitter` 未预检 batched CS 非空，且后续缓冲分配/上传失败时未回滚标志，导致同时吞账与跳过 `AdvanceParticles()`。
+2. **`DrawDynamicUnsortedFallback` 渲染串台 Bug**（[GPUParticles.cpp](file:///d:/Documents/SSEMod/NewMod/CommunityShaders/src/Features/GPUParticles.cpp#L10334-L10339)）：在 `!sortReady` 时，静态循环刚画完静态 Billboard，紧接着 `DrawDynamicUnsortedFallback` 又把混装了**静态 Billboard + 动态 Billboard + 动态 `Volume` + 动态 `ParticleChain` Ribbon** 的 `dynamicActiveSlabsBuffer` 整张喂给 `renderVSBatchedSlabs` 当 Billboard Quad 重画。
+3. **未消费的 `dedicatedSlots` 钩子**（[GPUParticlesControlPlane.h](file:///d:/Documents/SSEMod/NewMod/CommunityShaders/src/Features/GPUParticlesControlPlane.h#L789-L801)）：`BuildEmitPrefixTable` 已按桶将非解析形状（`PointCloud` / `MeshEmission`）分离进 `dedicatedSlots`，但调用方连续三次传入同一容器覆写后从未消费，导致当前动态 `PointCloud` / `MeshEmission` 不会发射粒子。
+4. **`SurfaceContact` 契约漂移与重复 `BuildCrossSnapshot()`**（[GPUParticlesContactRuntime.h](file:///d:/Documents/SSEMod/NewMod/CommunityShaders/src/Features/GPUParticlesContactRuntime.h#L413)、[L653](file:///d:/Documents/SSEMod/NewMod/CommunityShaders/src/Features/GPUParticlesContactRuntime.h#L653)；[GPUParticlesControlPlane.h](file:///d:/Documents/SSEMod/NewMod/CommunityShaders/src/Features/GPUParticlesControlPlane.h#L955) vs [GPUParticles.cpp](file:///d:/Documents/SSEMod/NewMod/CommunityShaders/src/Features/GPUParticles.cpp#L8546)）：静态 Contact 仍用旧 `ComputeSpawnCount`（漏 `spawnRateArea`），动态 Contact 硬编码 `.inheritedVelocity = {}`，`NativeContactPublishCS` 未接入 `LocalLightAtlas3D` 紧致包围盒，且 `BuildCrossSnapshot()` 每帧重复执行。
+5. **三项原生输入改造成本拆分**：`attachRotateDirection`（`dynamicSimDataScratch` 旋转 `direction` / `gravity`）与 `triggerEvent`（前置 `nativeInputs.BeginUpdate` 并并入 `manualBurst`）为纯 CPU 改动；`sourceVelocityScale` 直接复用 `InstanceSimData` 既有的 160 B `float4 nativeBirthVelocity` 槽位（`EmitCommon.hlsli` 已消费），零 HLSL/ABI 变更，同时惠及动态实例。
+
+### 6.3 两拍收口路线
+
+#### 第一拍：止血与 `1-54-0` ~ `1-54-2` 实机修复（✅ **已完成并于 2026-12-12 实机验收落档**）
+1. **单点与 Fail-Loud 修复**（`1-54-2`）：`GPUParticlesNativeInputs::Inputs::Install()` 注册监听后通过 `SKSE::GetTaskInterface()->AddTask(...)` 锚定到 Skyrim `Main::Update` 主循环线程（并在 `PostPostLoad()` 预锚定），彻底解决 `kDataLoaded` 跑在 `InitTESThread` 后台线程与 `RE::Main::threadID` 偏移错位导致的 `actor_read_allowed=false`；拆出独立 `installed` 守卫；移除 `Capture()` 中 `OnGameThread()` 拦截以兼容工作线程派发事件，仅在 `LoadedSource()` / `InheritedVelocity()` 保留以保护 Havok 读取；`BeginUpdate()` 检测到线程不匹配时显式 `logger::error`。
+2. **补齐动态原生输入**（`1-54-1`）：`EnsureUpdatedForFrame` 扫描动态实例补全 `nativeEvents`；动态分支接通 `TriggerEvent`；`Bindings/*.json` 与 `RuntimeKernel` 新增 `"rotateDirection"`，在 `ResolveDynamicHostPosition` 同步输出节点世界旋转矩阵并旋转 `direction` / `gravity`。
+3. **修补 `1-54-0` 遗留漏洞**（`1-54-0` / `1-54-1`）：修复 `PrepareAndRunDynamicBatchedUpdate` 半事务提交与 `DrawDynamicUnsortedFallback` 串台；`assignLocalAtlasSlot` 改用当帧 `worldPos`；Billboard / Mesh Dispatch 严格受 `billboardBucketReady` / `meshBucketReady` 门控；动态 `ParticleChain` Ribbon Phase 1 同步传入旋转后的 `direction` / `gravity` 与 `b7` 继承速度。
+   - **实机验收增量包**：`CommunityShaders\build\ALL\GPUParticles-1-54-2-NativeInputs-ThreadAnchor-Delta.zip`（`2` 文件，`5,979,162 B`，SHA-256 `8419EE15F10E6F6BB52110DA6A6595105459ED854ED12388FB3A73519A5B4B75`），用户实机验证 `SourceVelocityScale`、`TriggerEvent` 与 `"rotateDirection"` 均符合预期。
+
+#### 第二拍：U5 Phase B–D（抽取 `ResolvedInstanceFrame` + `BackendPlan` 并退役 `AdvanceParticles()`）
+1. **重构控制面骨架（`ResolvedInstanceFrame` + `BackendPlan`）** —— ✅ **已完成并于 2026-12-13 实机验收落档（`1-55-0`）**：
+   - 抽取唯一 `ResolveInstanceFrame()`，将宿主位置/旋转、原生速度、事件/手动爆发粒子数与 `EmissionClockState` 全部冻结进 `ResolvedInstanceFrame`；
+   - 将各桶的 `Prepare / Execute / Commit` 收敛为显式 `BackendPlan` 事务对象。
+2. **Phase B（`Volume` 与静态 `ParticleChain` Ribbon 收口）** —— ✅ **已完成并于 2026-12-13 实机验收落档（`1-55-0`）**：
+   - 在 `DrawDynamicUnsortedFallback` 已隔离的前提下放行静态 `RenderMode::Volume`；
+   - 将静态 `ParticleChain` Ribbon 接入 `ribbonRuntime.emit` → `SimulateBatchedCS` → `FinishDynamicRibbonChain`，保留 `currentSource` / `previousSource`、`ribbonSourceRebound` 屏蔽与 `EmissionScheduleResult::uncappedRateCount` 对齐动静溢出口径。
+   - **实机验收增量包**：`CommunityShaders\build\ALL\GPUParticles-1-55-0-U5-Beat2-ResolvedIR-PhaseB-Delta.zip`（`2` 文件，`5,988,109 B`，SHA-256 `25A3532E2F72F389F93779B35129A5FFD3BF6FF7143316E9562B51493ADAA376`），用户实机验证符合预期。
+3. **Phase C（抽离 Tier-1 CPU Contact 独立同级后端）** —— ✅ **已完成并于 2026-12-13 实机验收落档（`1-56-0`）**：
+   - 在 `EnsureUpdatedForFrame` 独立 `StepNativeContactBackend`（`PrepareNativeContactFrame` → 动/静态统一 `AdvanceEmissionSchedule` 与 `ResolvedInstanceFrame` / `TriggerEvent` / `SourceVelocityScale` → `FinishNativeContactFrame` → CPU 统计 `state.particles` 紧致包围球写入 `LocalAtlasSlotInput::fallbackCenterRadius`）。
+   - **实机验收增量包**：`CommunityShaders\build\ALL\GPUParticles-1-56-0-U5-PhaseC-ContactBackend-Delta.zip`（`2` 文件，`5,990,152 B`，SHA-256 `C56EA8E807ADE9A38DCD275BE81A76C77936CD68DDA3A4193491A4367B9E9A61`），用户实机验证动/静态 `SurfaceContact` 碰撞反弹、动态 Contact 的 `SourceVelocityScale` / `rotateDirection` / `TriggerEvent` 一致性，以及 `LightCacheMode = LocalAtlas` 在 `Light Proxy Debug View` 下包围范围紧贴粒子群均通过。
+4. **Phase D（激活 `dedicatedSlots` 并退役 `AdvanceParticles()`）** —— ✅ **已完成并于 2026-12-13 实机验收落档（`1-57-0`，U5 全面收口）**：
+   - 将 `meshSceneCapture.FinalizeForEmit(...)` 挂为 Phase 1 前的按需 Compute 步骤（仅存在 `Scene` `MeshEmission` 时触发）；
+   - 按桶收集并消费 `billboardDedicatedSlots` / `crossDedicatedSlots` / `meshDedicatedSlots`（复用现有 `emitCS` / `crossEmitCS` / `meshStates->EmitShader()` / `ribbonRuntime.emit` 并新增 `GPUParticlesMesh::States::BindDynamicEmitter`，保留 `EmitCS.hlsl` 作为特化发射内核；移除任何旧 `SimulateCS.hlsl` 前仍先核对 `tools\cs-check-shaders.bat` 与离线探针引用）；
+   - 保留 `DIAGE` / `DIAGA` 诊断日志并彻底删除 `AdvanceParticles()`、`staticUpdatedByUnifiedBatch` 与 `IsUnifiedBatchedStaticEmitter`。
+   - **实机验收增量包**：`CommunityShaders\build\ALL\GPUParticles-1-57-0-U5-PhaseD-RetireAdvanceParticles-Delta.zip`（`2` 文件，`5,996,411 B`，SHA-256 `08367FF0B7C2005D28CF03EA13047FCF8FA1CFCEF61632219C0038AB9DDD42AC`），用户实机验证符合预期，至此 **U5 两拍收口路线全部完成**。
+
+### 6.4 后续拓展待办：通用第三方 Mod 事件监听
+
+- **背景**：当前 `TriggerEvent` 仅支持编译期枚举（`None | SpellCast | HitDealt | HitReceived`），依赖 Skyrim 原生 `TESSpellCastEvent` / `TESHitEvent`。若要响应其他 Mod 添加的自定义事件（例如 TK Dodge RE / DMCO / TUDM / MCO 等闪避与战斗动作 Mod 触发的 `dodge`），无需针对具体 Mod 写专属补丁，应接入引擎通用广播通道：
+  1. **动画图事件通道（`RE::BSTEventSink<RE::BSAnimationGraphEvent>`）**：按 `event->tag` 字符串匹配（如 `Anim:TKDodgeStart`、`Anim:MCO_DodgeOpen`），覆盖绝大多数闪避、格挡、挥砍等动作 Mod；
+  2. **SKSE 自定义事件通道（`SKSE::ModCallbackEvent`）**：按 `SendModEvent` 事件名字符串匹配（如 `Mod:<EventName>`），覆盖纯脚本/系统类 Mod。

@@ -73,6 +73,7 @@ namespace GPUParticlesBinderRuntime
 			binding.activateDistance = rule.activateDistance;
 			binding.deactivateDistance = rule.deactivateDistance;
 			binding.allowLargeQuota = rule.allowLargeQuota;
+			binding.rotateDirection = rule.rotateDirection;
 			binding.maxQuota = rule.maxQuota;
 			binding.drainOnDeactivate = rule.drainOnDeactivate;
 			binding.hasCollisionOverflowOverride = rule.hasCollisionOverflowOverride;
@@ -189,6 +190,7 @@ void GPUParticles::OnBinderAnimEvent(uint32_t a_rawHandle, std::string_view a_ev
 		}
 		req.durationSeconds = (rule.durationSeconds > 0.0f) ? rule.durationSeconds : 0.35f;
 		req.allowLargeQuota = rule.allowLargeQuota;
+		req.rotateDirection = rule.rotateDirection;
 		req.maxQuotaOverride = rule.maxQuota;
 		req.priority = static_cast<uint8_t>(rule.priority);
 		req.hasCollisionOverflowOverride = rule.hasCollisionOverflowOverride;
@@ -372,6 +374,7 @@ void GPUParticles::UpdateBinderForFrame(float a_simDt, bool a_paused)
 							req.hasInitialWorldPos = true;
 							req.durationSeconds = -1.0f;
 							req.allowLargeQuota = rule.allowLargeQuota;
+							req.rotateDirection = rule.rotateDirection;
 							req.maxQuotaOverride = rule.maxQuota;
 							req.priority = static_cast<uint8_t>(rule.priority);
 							req.hasCollisionOverflowOverride = rule.hasCollisionOverflowOverride;
@@ -422,6 +425,7 @@ void GPUParticles::UpdateBinderForFrame(float a_simDt, bool a_paused)
 				req.hasInitialWorldPos = true;
 				req.durationSeconds = -1.0f;
 				req.allowLargeQuota = rule.allowLargeQuota;
+				req.rotateDirection = rule.rotateDirection;
 				req.maxQuotaOverride = rule.maxQuota;
 				req.priority = static_cast<uint8_t>(rule.priority);
 				req.hasCollisionOverflowOverride = rule.hasCollisionOverflowOverride;
@@ -464,6 +468,7 @@ void GPUParticles::UpdateBinderForFrame(float a_simDt, bool a_paused)
 				req.tagKey = GPUParticlesKernel::TagKey{ playerRaw, GPUParticlesKernel::HashTag(tag) };
 				req.durationSeconds = -1.0f;
 				req.allowLargeQuota = rule.allowLargeQuota;
+				req.rotateDirection = rule.rotateDirection;
 				req.maxQuotaOverride = rule.maxQuota;
 				req.priority = static_cast<uint8_t>(rule.priority);
 				req.hasCollisionOverflowOverride = rule.hasCollisionOverflowOverride;

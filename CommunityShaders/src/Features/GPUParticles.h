@@ -5,7 +5,7 @@
 #include "GPUParticlesDrawGate.h"
 #include "GPUParticlesCross.h"
 #include "GPUParticlesContactPipeline.h"
-#include "GPUParticlesNativeInputsCore.h"
+#include "GPUParticlesNativeInputs.h"
 #include "GPUParticlesRibbon.h"
 #include "GPUParticlesMeshConfig.h"
 #include "GPUParticlesMeshLoader.h"
@@ -2160,7 +2160,6 @@ private:
 	void FinishMeshSunShadowCapture() noexcept;
 	void EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase);
 	bool PrepareParticleUpdate();
-	void AdvanceParticles(float deltaTime);
 	void CreateUpdateShaders();
 	bool updateShaderCompilationAttempted = false;
 	void SynchronizePausedSources();
@@ -2326,6 +2325,7 @@ private:
 	struct EmissionScheduleResult
 	{
 		uint32_t rateCount = 0;
+		uint64_t uncappedRateCount = 0;
 		uint32_t autoBurst = 0;
 		uint64_t manualBurst = 0;
 		uint32_t totalSpawnCount = 0;
@@ -2560,7 +2560,8 @@ private:
 	bool PrepareNativeContactFrame(float dt, bool paused);
 	void FinishNativeContactFrame();
 	bool DispatchNativeContactBatch(uint32_t variant, std::span<const GPUParticlesContact::ContactPublishSpan> spans, bool anyData);
-	void AdvanceDynamicContactInstances(float dt);
+	void AdvanceDynamicContactInstances(float dt, const GPUParticlesNativeInputs::Inputs::Update* a_native = nullptr);
+	void StepNativeContactBackend(float a_deltaTime, const GPUParticlesNativeInputs::Inputs::Update& a_native);
 	void AdvanceNativeContactEmitter(EmitterDefinition&, uint32_t emitterIndex, uint32_t variant, float dt,
 		GPUParticlesNativeInputs::Velocity inheritedVelocity, GPUParticlesNativeInputs::SourceTicket nativeSource);
 	/** @brief Uses the same resolved emitter owner as the live source, never a new target selection. */
@@ -3281,16 +3282,14 @@ private:
 	void ExecuteClearSlab(ID3D11DeviceContext* a_context, uint32_t a_slotBase, uint32_t a_quota, uint32_t a_deadCountIndex, bool a_resetDeadCount, uint32_t a_logicalQuota = 0);
 	uint32_t ComputeStaticTotalSlots() const;
 	uint32_t ComputeDynamicSuperblocks(uint32_t a_staticSlots) const;
-	bool ResolveDynamicHostPosition(const GPUParticlesKernel::InstanceRecord& a_rec, float3& a_outPos) const;
-	bool IsUnifiedBatchedStaticEmitter(uint32_t a_emitterIndex) const noexcept;
-	void PrepareAndRunDynamicBatchedUpdate(ID3D11DeviceContext* a_context, float a_simDt, bool a_paused, const std::vector<GPUParticlesKernel::PendingSlabClear>& a_clears, bool a_fullWipe);
+	bool ResolveDynamicHostPosition(const GPUParticlesKernel::InstanceRecord& a_rec, float3& a_outPos, RE::NiMatrix3* a_outRotation = nullptr) const;
+	void PrepareAndRunDynamicBatchedUpdate(ID3D11DeviceContext* a_context, float a_simDt, bool a_paused, const std::vector<GPUParticlesKernel::PendingSlabClear>& a_clears, bool a_fullWipe, const GPUParticlesNativeInputs::Inputs::Update* a_nativeUpdate = nullptr);
 	void DrawDynamicUnsortedFallback(ID3D11DeviceContext* a_context);
 	void UpdateSlabMetaTable();
 	eastl::unique_ptr<Buffer> slabMetaBuffer;
 	uint32_t slabMetaCapacity = 0;
 	std::vector<GPUParticlesBatch::SlabMetaEntry> slabMetaScratch;
 	std::vector<GPUParticlesBatch::DynamicRenderParticipant> dynamicRenderParticipants;
-	std::vector<uint8_t> staticUpdatedByUnifiedBatch;
 	eastl::unique_ptr<Buffer> sortWorkSpanBuffer;
 	uint32_t sortWorkSpanCapacity = 0;
 	struct alignas(16) SortBatchedCBData

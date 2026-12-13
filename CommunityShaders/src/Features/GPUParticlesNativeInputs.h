@@ -44,18 +44,31 @@ namespace GPUParticlesNativeInputs
 			return inputs;
 		}
 
-		/** @brief Register once at SKSE DataLoaded; native reads use the engine's main thread ID. */
+		/** @brief Anchor the live game thread ID (safe to call from PostPostLoad or SKSE::AddTask). */
+		void AnchorGameThread(uint32_t a_threadId) noexcept
+		{
+			if (a_threadId != 0u)
+				gameThread.store(a_threadId, std::memory_order_release);
+		}
+
+		/** @brief Register event sinks once at SKSE DataLoaded and anchor to the live Main::Update game thread. */
 		[[nodiscard]] bool Install()
 		{
-			if (GameThreadID() != 0) return true;
-			if (REL::Module::IsVR()) return false;
-			const auto* main = RE::Main::GetSingleton();
-			const uint32_t thread = main ? main->threadID : 0;
+			if (installed.load(std::memory_order_acquire))
+				return true;
+			if (REL::Module::IsVR())
+				return false;
 			auto* holder = RE::ScriptEventSourceHolder::GetSingleton();
-			if (!holder || thread == 0) return false;
+			if (!holder)
+				return false;
 			holder->AddEventSink<RE::TESHitEvent>(this);
 			holder->AddEventSink<RE::TESSpellCastEvent>(this);
-			gameThread.store(thread, std::memory_order_release);
+			installed.store(true, std::memory_order_release);
+			if (auto* tasks = SKSE::GetTaskInterface()) {
+				tasks->AddTask([]() {
+					GPUParticlesNativeInputs::Inputs::Get().AnchorGameThread(REX::W32::GetCurrentThreadId());
+				});
+			}
 			return true;
 		}
 
@@ -124,8 +137,17 @@ namespace GPUParticlesNativeInputs
 		[[nodiscard]] Update BeginUpdate(Identity identity, bool active, bool collectEvents = true,
 			WorldVelocityReader certifiedReader = &ReadActorWorldVelocityForLoadedSource) noexcept
 		{
+			if (active && !OnGameThread()) {
+				static bool s_loggedMismatch = false;
+				if (!s_loggedMismatch) {
+					s_loggedMismatch = true;
+					logger::error(
+						"[GPU Particles] Native emitter inputs blocked: OnGameThread() is false (owner_tid={} current_tid={}); TriggerEvent and SourceVelocityScale will be disabled",
+						GameThreadID(), REX::W32::GetCurrentThreadId());
+				}
+			}
 			if (!active || identity.scene != SceneEpoch()) identity = {};
-			return Update(*this, mailbox.BeginUpdate(identity, collectEvents && gameThread.load(std::memory_order_acquire) != 0), certifiedReader);
+			return Update(*this, mailbox.BeginUpdate(identity, collectEvents && installed.load(std::memory_order_acquire)), certifiedReader);
 		}
 
 		/** @brief One direct, unscaled observation from a known Actor handle on the game thread.
@@ -221,7 +243,7 @@ namespace GPUParticlesNativeInputs
 		[[nodiscard]] detail::Stamp Capture() const noexcept
 		{
 			const auto stamp = mailbox.Capture();
-			return stamp.identity && stamp.identity.scene == SceneEpoch() && OnGameThread() && Unpaused() ? stamp : detail::Stamp{};
+			return stamp.identity && stamp.identity.scene == SceneEpoch() && Unpaused() ? stamp : detail::Stamp{};
 		}
 
 		RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* event, RE::BSTEventSource<RE::TESHitEvent>*) noexcept override
@@ -248,6 +270,7 @@ namespace GPUParticlesNativeInputs
 			return RE::BSEventNotifyControl::kContinue;
 		}
 
+		std::atomic<bool> installed{ false };
 		std::atomic<uint32_t> gameThread{ 0 };
 		detail::Mailbox mailbox;
 	};

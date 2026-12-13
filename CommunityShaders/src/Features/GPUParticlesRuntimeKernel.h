@@ -886,6 +886,7 @@ namespace GPUParticlesKernel
 		bool hasInitialWorldPos = false;
 		float durationSeconds = -1.0f;
 		bool allowLargeQuota = false;
+		bool rotateDirection = false;
 		uint32_t maxQuotaOverride = 0u;
 		uint8_t priority = 1u;
 		bool hasCollisionOverflowOverride = false;
@@ -913,6 +914,7 @@ namespace GPUParticlesKernel
 		bool drain = true;
 		ActiveEffectKey ownerKey{};
 		TagKey tagKey{};
+		bool rotateDirection = false;
 	};
 
 	class CommandQueue
@@ -970,6 +972,7 @@ namespace GPUParticlesKernel
 		ActiveEffectKey effectKey{};
 		bool hasTag = false;
 		TagKey tagKey{};
+		bool rotateDirection = false;
 		SlabAllocation slab{};
 		SidecarKind sidecarKind = SidecarKind::None;
 		SlabAllocation sidecarSlab{};
@@ -1585,6 +1588,7 @@ namespace GPUParticlesKernel
 			rec.effectKey = a_cmd.spawn.effectKey;
 			rec.hasTag = a_cmd.spawn.hasTag;
 			rec.tagKey = a_cmd.spawn.tagKey;
+			rec.rotateDirection = a_cmd.spawn.rotateDirection;
 			rec.slab = slab;
 			rec.logicalQuota = logicalQuota;
 			rec.sidecarKind = sidecarKind;

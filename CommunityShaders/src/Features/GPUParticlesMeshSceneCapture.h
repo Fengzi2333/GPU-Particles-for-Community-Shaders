@@ -58,7 +58,7 @@ namespace GPUParticlesMeshSceneCapture
 		TargetState state = TargetState::ColdFallback;
 		std::vector<DrawKey> cachedDrawKeys;
 
-		// Accumulated during Main_RenderWorld / Main_RenderFirstPersonView and finalized in AdvanceParticles.
+		// Accumulated during Main_RenderWorld / Main_RenderFirstPersonView and finalized in PrepareAndRunDynamicBatchedUpdate.
 		uint32_t frameCapturedTris = 0;
 		uint32_t frameSubmeshCount = 0;
 		bool frameHasSkinned = false;

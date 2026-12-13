@@ -46,6 +46,7 @@ namespace GPUParticlesBinder
 		uint32_t burstCount = 0u;
 		bool playerOnly = false;
 		bool allowLargeQuota = false;
+		bool rotateDirection = false;
 		uint32_t maxQuota = 0u;
 		bool drainOnDeactivate = false;
 		bool hasCollisionOverflowOverride = false;
@@ -184,6 +185,7 @@ namespace GPUParticlesBinder
 			rule.burstCount = item.value("burstCount", 0u);
 			rule.playerOnly = item.value("playerOnly", false);
 			rule.allowLargeQuota = item.value("allowLargeQuota", false);
+			rule.rotateDirection = item.value("rotateDirection", false);
 			rule.maxQuota = item.value("maxQuota", 0u);
 			rule.drainOnDeactivate = item.value("drainOnDeactivate", false);
 			if (item.contains("collisionOverflow") && item["collisionOverflow"].is_string()) {
@@ -422,6 +424,7 @@ namespace GPUParticlesBinder
 		float activateDistance = 2400.0f;
 		float deactivateDistance = 3000.0f;
 		bool allowLargeQuota = false;
+		bool rotateDirection = false;
 		uint32_t maxQuota = 0u;
 		bool drainOnDeactivate = false;
 		bool hasCollisionOverflowOverride = false;
@@ -645,6 +648,7 @@ namespace GPUParticlesBinder
 				req.worldPos[2] = cand.worldPos[2];
 				req.hasInitialWorldPos = true;
 				req.allowLargeQuota = cand.allowLargeQuota;
+				req.rotateDirection = cand.rotateDirection;
 				req.maxQuotaOverride = cand.maxQuota;
 				req.priority = static_cast<uint8_t>(cand.priority);
 				req.hasCollisionOverflowOverride = cand.hasCollisionOverflowOverride;

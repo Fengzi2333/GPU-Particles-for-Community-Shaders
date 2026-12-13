@@ -404,14 +404,19 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 	const float travel = (origin - definition.previousWorldPosition).Length();
 	if (!std::isfinite(travel) || !std::isfinite(definition.emissionAccumulator +
 		std::max(definition.spawnRate, 0.0f) * stepDt + std::max(definition.spawnRateDistance, 0.0f) * travel)) return;
-	const float previousAccumulator = definition.emissionAccumulator, previousTimer = definition.burstTimer;
-	const int32_t previousFired = definition.burstsFired;
+	const float emissionArea = definition.spawnRateArea > 0.0f ? ResolveEmissionSurfaceArea(definition, emitterIndex) : 0.0f;
 	const uint32_t manual = definition.pendingManualBursts;
 	const uint32_t nativeBursts = GPUParticlesNativeInputs::Inputs::Get().IsCurrent(nativeSource) ?
 		definition.nativeContactBursts.Count() : 0;
 	const uint64_t manualThisBatch = std::min<uint64_t>(uint64_t(manual) + nativeBursts, UINT32_MAX);
-	const uint64_t spawned = uint64_t(ComputeSpawnCount(definition, stepDt, travel, quota)) +
-		UpdateBurst(definition, stepDt) + manualThisBatch * definition.burstCount;
+	const uint64_t manualParticles = manualThisBatch * static_cast<uint64_t>(definition.burstCount);
+	GPUParticlesKernel::EmissionClockState clock{
+		definition.emissionAccumulator,
+		definition.burstTimer,
+		definition.burstsFired
+	};
+	const auto sched = AdvanceEmissionSchedule(
+		definition, clock, stepDt, travel, emissionArea, 1.0f, quota, manualParticles);
 
 	Work::Input input{};
 	input.instanceToken = 0ull;
@@ -423,15 +428,15 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 	input.variant = variant;
 	input.config = definition.contact;
 	auto& schedule = input.schedule;
-	schedule.accumulator = std::exchange(definition.emissionAccumulator, previousAccumulator);
-	schedule.timer = std::exchange(definition.burstTimer, previousTimer);
-	schedule.fired = std::exchange(definition.burstsFired, previousFired);
+	schedule.accumulator = clock.accumulator;
+	schedule.timer = clock.burstTimer;
+	schedule.fired = clock.burstsFired;
 	schedule.manual = manual;
 	schedule.origin = ToContact(origin);
 	const auto saved = variant == 1u ? crossSnapshot[emitterIndex].baseOrientation :
 		variant >= 2u ? meshRuntime->frameMetadata[emitterIndex].frameOrientation : GPUParticlesCross::Quaternion{};
 	schedule.birthOrientation = { saved.x, saved.y, saved.z, saved.w };
-	const uint32_t requested = static_cast<uint32_t>(std::min<uint64_t>(spawned, quota));
+	const uint32_t requested = sched.totalSpawnCount;
 	schedule.nativeBursts = nativeBursts;
 	if (nativeBursts || (requested && inheritedVelocity != GPUParticlesNativeInputs::Velocity{}))
 		schedule.nativeSource = nativeSource;
@@ -460,7 +465,7 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 		commitSchedule(schedule);
 }
 
-void GPUParticles::AdvanceDynamicContactInstances(float)
+void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativeInputs::Inputs::Update* a_native)
 {
 	using namespace GPUParticlesContact;
 	if (tier1ContactSlots == 0u || !nativeContact || !nativeContact->rows || !nativeContact->publishShaders[0])
@@ -585,10 +590,16 @@ void GPUParticles::AdvanceDynamicContactInstances(float)
 		const uint32_t globalInstanceId = DynamicInstanceBase() + slot;
 		float3 worldPos{};
 		float3 prevPos{};
+		float3 resolvedDirection = def->direction;
+		float3 resolvedGravity = def->gravity;
+		GPUParticlesContact::Vec3 inheritedVelocity{};
 		if (globalInstanceId < dynamicSimDataScratch.size()) {
 			const auto& sim = dynamicSimDataScratch[globalInstanceId];
 			worldPos = float3(sim.positionAndRadius[0], sim.positionAndRadius[1], sim.positionAndRadius[2]);
 			prevPos = float3(sim.prevPositionAndSpread[0], sim.prevPositionAndSpread[1], sim.prevPositionAndSpread[2]);
+			resolvedDirection = float3(sim.directionAndSpeedMin[0], sim.directionAndSpeedMin[1], sim.directionAndSpeedMin[2]);
+			resolvedGravity = float3(sim.gravityAndSpeedMax[0], sim.gravityAndSpeedMax[1], sim.gravityAndSpeedMax[2]);
+			inheritedVelocity = { sim.nativeBirthVelocity[0], sim.nativeBirthVelocity[1], sim.nativeBirthVelocity[2] };
 		} else if (!ResolveDynamicHostPosition(rec, worldPos)) {
 			continue;
 		} else {
@@ -601,8 +612,15 @@ void GPUParticles::AdvanceDynamicContactInstances(float)
 		uint32_t manualBursts = 0u;
 		uint32_t requested = 0u;
 		if (rec.state == GPUParticlesKernel::InstanceState::Active && rec.overrides.active) {
+			RE::ObjectRefHandle dynSource{};
+			if (rec.hostKind != GPUParticlesKernel::HostKind::WorldPosition && !rec.overrides.hasWorldPos && rec.targetHandle != 0u) {
+				std::memcpy(&dynSource, &rec.targetHandle, sizeof(uint32_t));
+			}
+			const uint32_t sceneEventBursts = (a_native && def->burstCount && def->triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None) ?
+				a_native->ManualBursts(def->triggerEvent, dynSource) : 0u;
 			manualBursts = rec.pendingBurstCount;
-			const uint64_t manualCount = static_cast<uint64_t>(manualBursts);
+			const uint64_t manualCount = static_cast<uint64_t>(manualBursts) +
+				static_cast<uint64_t>(sceneEventBursts) * static_cast<uint64_t>(def->burstCount);
 			requested = AdvanceEmissionSchedule(
 				*def, rec.emissionClock, stepDt, travelDistance, surfaceArea,
 				rec.overrides.rateScale, quota, manualCount).totalSpawnCount;
@@ -619,7 +637,7 @@ void GPUParticles::AdvanceDynamicContactInstances(float)
 		input.quota = quota;
 		input.variant = variant;
 		input.config = def->contact;
-		input.gravity = ToContact(def->gravity);
+		input.gravity = ToContact(resolvedGravity);
 		input.schedule.accumulator = nextClock.accumulator;
 		input.schedule.timer = nextClock.burstTimer;
 		input.schedule.fired = nextClock.burstsFired;
@@ -635,7 +653,7 @@ void GPUParticles::AdvanceDynamicContactInstances(float)
 		const BirthInput birth{
 			.previousOrigin = ToContact(prevPos),
 			.origin = ToContact(worldPos),
-			.direction = ToContact(def->direction),
+			.direction = ToContact(resolvedDirection),
 			.halfExtents = ToContact(def->shape.halfExtents),
 			.shape = static_cast<Shape>(def->shape.type),
 			.shapeMode = def->shape.mode,
@@ -650,7 +668,7 @@ void GPUParticles::AdvanceDynamicContactInstances(float)
 			.lifeMin = def->lifeMin,
 			.lifeMax = def->lifeMax,
 			.points = def->shape.contactPoints,
-			.inheritedVelocity = {},
+			.inheritedVelocity = inheritedVelocity,
 			.sizeJitter = def->sizeJitter,
 			.sizeJitterRange = def->sizeJitterRange
 		};
@@ -711,4 +729,187 @@ void GPUParticles::FinishNativeContactFrame()
 		state.pending = request;
 		tasks->AddTask([request = std::move(request)] { RunGameContact(request); });
 	} catch (...) { state.pending.reset(); }
+}
+
+void GPUParticles::StepNativeContactBackend(float a_deltaTime, const GPUParticlesNativeInputs::Inputs::Update& a_native)
+{
+	using namespace GPUParticlesContact;
+	if (TotalContactSlots() == 0 && !nativeContact)
+		return;
+
+	if (!PrepareNativeContactFrame(a_deltaTime, false))
+		throw std::runtime_error("native collision publication revoked before pool recovery");
+
+	auto* context = globals::d3d::context;
+	for (size_t emitterIndex = 0; emitterIndex < emitters.size(); ++emitterIndex) {
+		auto& definition = emitters[emitterIndex];
+		if (definition.contactBase == UINT32_MAX)
+			continue;
+
+		const uint32_t quota = definition.quota;
+		const bool isMesh = definition.renderMode == RenderMode::Mesh;
+		const bool updateMesh = isMesh && MeshReady(static_cast<uint32_t>(emitterIndex));
+		if (isMesh && !updateMesh) {
+			definition.pendingManualBursts = 0;
+			definition.lastSpawnCount = 0;
+			continue;
+		}
+		std::optional<GPUParticlesRibbon::ProducerBindings> meshBindings;
+		if (updateMesh) {
+			meshBindings.emplace(context, std::array<ID3D11Resource*, 5>{
+				particleBuffer->resource.get(),
+				deadListBuffer->resource.get(),
+				deadCountBuffer->resource.get(),
+				meshRuntime->states->WritableResources()[0],
+				nullptr
+			});
+		}
+
+		const bool isCross = definition.renderMode == RenderMode::CrossBillboard;
+		bool updateCross = isCross && quota != 0 && CrossReady();
+		if (updateCross) {
+			try {
+				crossEmitterCB->Update(crossSnapshot[emitterIndex]);
+				ID3D11Buffer* crossConstant = crossEmitterCB->CB();
+				context->CSSetConstantBuffers(2, 1, &crossConstant);
+				ID3D11UnorderedAccessView* crossOutput = crossStateBuffer->uav.get();
+				context->CSSetUnorderedAccessViews(3, 1, &crossOutput, nullptr);
+			} catch (const std::exception& error) {
+				crossAvailable = false;
+				updateCross = false;
+				logger::error("[GPU Particles] Cross emitter upload failed: {}; Cross disabled until matching pool rebuild", error.what());
+			}
+		}
+
+		if (quota == 0)
+			continue;
+
+		const auto source = (definition.sourceVelocityScale != 0.0f ||
+			(definition.burstCount && definition.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None)) ?
+			NativeEmitterSource(definition) : RE::ObjectRefHandle{};
+		const uint32_t sceneEventBursts = definition.burstCount ? a_native.ManualBursts(definition.triggerEvent, source) : 0u;
+		const auto nativeSource = a_native.TicketFor(source);
+		definition.nativeContactBursts.Observe(nativeSource, sceneEventBursts);
+
+		const uint32_t index = static_cast<uint32_t>(emitterIndex);
+		const bool matched = !updateMesh || (meshRuntime && meshRuntime->committed && meshRuntime->states &&
+			meshRuntime->states->Ready(meshMainGeneration, updateTiming.frameIndex));
+		if ((!isCross || updateCross) && matched) {
+			AdvanceNativeContactEmitter(definition, index, updateMesh ? 2u : updateCross ? 1u : 0u, a_deltaTime,
+				a_native.InheritedVelocity(source, definition.sourceVelocityScale), nativeSource);
+		}
+		if (updateCross) {
+			ID3D11UnorderedAccessView* empty = nullptr;
+			ID3D11Buffer* emptyConstant = nullptr;
+			context->CSSetUnorderedAccessViews(3, 1, &empty, nullptr);
+			context->CSSetConstantBuffers(2, 1, &emptyConstant);
+		}
+	}
+
+	if (tier1ContactSlots != 0)
+		AdvanceDynamicContactInstances(a_deltaTime, &a_native);
+
+	if (TotalContactSlots() != 0)
+		FinishNativeContactFrame();
+
+	// Compute tight CPU bounding sphere for Contact emitters targeting LocalLightAtlas3D.
+	// Zero shader/UAV changes: Contact slots keep LocalAtlasBoundsU32 == 0xFFFFFFFF so LightProxyBakeCS
+	// consumes frameLocalAtlasSlots[slot].fallbackCenterRadius directly.
+	if (nativeContact && TotalContactSlots() != 0) {
+		bool addedNewAtlasSlot = false;
+		const uint32_t totalSlots = TotalContactSlots();
+		auto updateContactLocalAtlasBounds = [&](uint32_t globalInstanceId, const EmitterDefinition& def,
+			uint32_t begin, uint32_t quota, const float3& fallbackOrigin) {
+			if (quota == 0u || def.renderMode == RenderMode::Volume || def.renderMode == RenderMode::Mesh ||
+				def.litAmount <= 0.0f || def.sceneLight.lightCacheMode != 3u || !RangeFits(begin, quota, totalSlots))
+				return;
+
+			float3 minP(FLT_MAX, FLT_MAX, FLT_MAX);
+			float3 maxP(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+			bool hasLive = false;
+			for (uint32_t i = begin; i < begin + quota; ++i) {
+				const auto& p = nativeContact->particles[i];
+				if (p.maxLife <= 0.0f)
+					continue;
+				const float pad = std::max(p.size, 0.0f);
+				minP.x = std::min(minP.x, p.position.x - pad);
+				minP.y = std::min(minP.y, p.position.y - pad);
+				minP.z = std::min(minP.z, p.position.z - pad);
+				maxP.x = std::max(maxP.x, p.position.x + pad);
+				maxP.y = std::max(maxP.y, p.position.y + pad);
+				maxP.z = std::max(maxP.z, p.position.z + pad);
+				hasLive = true;
+			}
+
+			float3 center = fallbackOrigin;
+			float radius = 32.0f;
+			if (hasLive) {
+				center = (minP + maxP) * 0.5f;
+				radius = std::max((maxP - minP).Length() * 0.5f, 16.0f);
+			} else {
+				const float maxExt = std::max({ def.shape.halfExtents.x, def.shape.halfExtents.y, def.shape.halfExtents.z, def.radius });
+				radius = std::max(maxExt + std::max(def.speedMax, 0.0f) * std::max(def.lifeMax, 0.0f), 32.0f);
+			}
+
+			if (globalInstanceId < instanceLocalAtlasSlotPlusOne.size() && instanceLocalAtlasSlotPlusOne[globalInstanceId] > 0u) {
+				const uint32_t slotIdx = instanceLocalAtlasSlotPlusOne[globalInstanceId] - 1u;
+				if (slotIdx < frameLocalAtlasSlots.size()) {
+					frameLocalAtlasSlots[slotIdx].fallbackCenterRadius[0] = center.x;
+					frameLocalAtlasSlots[slotIdx].fallbackCenterRadius[1] = center.y;
+					frameLocalAtlasSlots[slotIdx].fallbackCenterRadius[2] = center.z;
+					frameLocalAtlasSlots[slotIdx].fallbackCenterRadius[3] = radius;
+				}
+			} else if (frameLocalAtlasSlots.size() < GPUParticlesLightProxy::kMaxLocalAtlasSlots) {
+				if (instanceLocalAtlasSlotPlusOne.size() <= globalInstanceId)
+					instanceLocalAtlasSlotPlusOne.resize(static_cast<size_t>(globalInstanceId) + 1u, 0u);
+				const uint32_t slotIdx = static_cast<uint32_t>(frameLocalAtlasSlots.size());
+				GPUParticlesLightProxy::LocalAtlasSlotInput slotInput{};
+				slotInput.fallbackCenterRadius[0] = center.x;
+				slotInput.fallbackCenterRadius[1] = center.y;
+				slotInput.fallbackCenterRadius[2] = center.z;
+				slotInput.fallbackCenterRadius[3] = radius;
+				slotInput.config[0] = globalInstanceId;
+				slotInput.config[1] = def.sceneLight.receiveParticleLights;
+				slotInput.config[2] = def.sceneLight.receiveLightMask;
+				slotInput.config[3] = 0u;
+				frameLocalAtlasSlots.push_back(slotInput);
+				instanceLocalAtlasSlotPlusOne[globalInstanceId] = slotIdx + 1u;
+				addedNewAtlasSlot = true;
+			}
+		};
+
+		for (uint32_t ei = 0; ei < static_cast<uint32_t>(emitters.size()); ++ei) {
+			const auto& def = emitters[ei];
+			if (def.contactBase == UINT32_MAX)
+				continue;
+			updateContactLocalAtlasBounds(ei, def, def.contactBase, def.quota, def.previousWorldPosition);
+		}
+
+		const auto& instances = runtimeKernel.Instances();
+		const uint32_t dynamicContactBase = nativeContactSlots;
+		for (uint32_t slot = 0; slot < static_cast<uint32_t>(instances.size()); ++slot) {
+			const auto& rec = instances[slot];
+			if ((rec.state != GPUParticlesKernel::InstanceState::Active && rec.state != GPUParticlesKernel::InstanceState::Draining) ||
+				rec.simBackend != GPUParticlesKernel::SimBackend::CpuNativePick || !rec.contactSlab.valid)
+				continue;
+			const EmitterDefinition* def = nullptr;
+			for (const auto& e : emitters) {
+				if (e.name == rec.presetName) {
+					def = &e;
+					break;
+				}
+			}
+			if (!def)
+				continue;
+			const float3 fallbackOrigin = rec.hasLastWorldPos ?
+				float3(rec.lastWorldPos[0], rec.lastWorldPos[1], rec.lastWorldPos[2]) : def->position;
+			updateContactLocalAtlasBounds(
+				DynamicInstanceBase() + slot, *def, dynamicContactBase + rec.contactSlab.offset, rec.EffectiveQuota(), fallbackOrigin);
+		}
+
+		if (addedNewAtlasSlot && globals::d3d::device && globals::d3d::context) {
+			lightProxy.PrepareLocalAtlasReduction(
+				globals::d3d::device, globals::d3d::context, instanceLocalAtlasSlotPlusOne, true);
+		}
+	}
 }
