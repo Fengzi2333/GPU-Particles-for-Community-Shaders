@@ -8,7 +8,7 @@ namespace GPUParticlesFrame
 	class UpdateBindings
 	{
 		ID3D11DeviceContext* context;
-		Util::D3D11Bindings::SavedComputeBindings<3, 1, 4> compute;
+		Util::D3D11Bindings::SavedComputeBindings<4, 6, 5> compute;
 		Util::D3D11Bindings::SavedShaderResourceSlots views;
 		Microsoft::WRL::ComPtr<ID3D11Buffer> nativeVelocity;
 

@@ -51,7 +51,7 @@ namespace GPUParticlesTransmittance
 		}
 		static bool TouchesSurface(ShaderStage stage, UINT slot) noexcept
 		{
-			return Touches(stage, slot) || (stage == ShaderStage::Vertex && ((slot >= 5 && slot <= 8) || (slot >= 11 && slot <= 15)));
+			return Touches(stage, slot) || (stage == ShaderStage::Vertex && ((slot >= 5 && slot <= 8) || (slot >= 11 && slot <= 15) || slot == 19));
 		}
 		template <class T, size_t N>
 		static std::array<T*, N> Raw(const std::array<Ptr<T>, N>& source)

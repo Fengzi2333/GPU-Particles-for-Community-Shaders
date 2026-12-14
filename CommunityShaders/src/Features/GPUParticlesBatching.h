@@ -11,6 +11,7 @@ namespace GPUParticlesBatch
 	inline constexpr uint32_t kSlabMetaFlagActive = 1u << 0;
 	inline constexpr uint32_t kSlabMetaFlagDraining = 1u << 1;
 	inline constexpr uint32_t kSlabMetaFlagOcclude = 1u << 2;
+	inline constexpr uint32_t kSlabMetaFlagLocalSpace = 1u << 3;
 
 	struct alignas(16) SlabMetaEntry
 	{
@@ -20,6 +21,15 @@ namespace GPUParticlesBatch
 		uint32_t flags = 0;
 	};
 	static_assert(sizeof(SlabMetaEntry) == 16);
+
+	struct alignas(16) InstancePoseEntry
+	{
+		float curPos[4]{};   // xyz = world origin, w = 1.0f if LocalSpace else 0.0f
+		float curRot[4]{};   // unit quaternion (x, y, z, w)
+		float prevPos[4]{};  // xyz = previous world origin, w = 1.0f if prev valid else 0.0f
+		float prevRot[4]{};  // unit quaternion (x, y, z, w)
+	};
+	static_assert(sizeof(InstancePoseEntry) == 64);
 
 	struct alignas(16) SortWorkSpan
 	{
@@ -51,6 +61,7 @@ namespace GPUParticlesBatch
 		bool occlude = true;
 		bool draining = false;
 		bool isOpaque = false;
+		bool localSpace = false;
 		float litAmount = 0.0f;
 		uint32_t receiveParticleLights = 0u;
 		uint32_t receiveLightMask = 0xFFu;
@@ -71,8 +82,11 @@ namespace GPUParticlesBatch
 		uint32_t slotParams[4]{};           // x = slotBase, y = quota, z = instanceSlot, w = deadCountIndex
 		uint32_t shapeParams[4]{};          // x = shapeType, y = shapeMode, z = spawnCount, w = reserved
 		float overrides[4]{};               // x = rateScale, y = emissiveScale, z = activeFlag, w = effectiveSizeJitterRange (0 = off, 0.25 = 0.75..1.25)
+		float forceParams[4]{};             // x = drag, y = axialAccel, z = turbulenceStrength, w = turbulenceFreq
+		float shapeOrientation[4]{};        // unit quaternion (x,y,z,w); w=0 && xyz=0 => legacy Direction-derived frame
+		float collisionParams[4]{};         // x = mode (0=Off,1=Bounce,2=Kill), y = restitution, z = tangentialDamping, w = thickness
 	};
-	static_assert(sizeof(InstanceSimData) == 160);
+	static_assert(sizeof(InstanceSimData) == 208);
 
 	struct alignas(16) EmitPrefixEntry
 	{

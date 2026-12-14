@@ -20,7 +20,7 @@ namespace GPUParticlesScreenSpaceBounce
 		ID3D11ClassInstance* instances[256]{};
 		UINT instanceCount = 256;
 		ID3D11Buffer* constants[3]{};
-		ID3D11ShaderResourceView* views[9]{};
+		ID3D11ShaderResourceView* views[10]{};
 		ID3D11UnorderedAccessView* output{};
 		ID3D11SamplerState* samplers[2]{};
 
@@ -30,24 +30,24 @@ namespace GPUParticlesScreenSpaceBounce
 			context->CSGetConstantBuffers(0, 2, constants);
 			context->CSGetConstantBuffers(12, 1, constants + 2);
 			context->CSGetShaderResources(0, 4, views);
-			context->CSGetShaderResources(8, 5, views + 4);
+			context->CSGetShaderResources(8, 6, views + 4);
 			context->CSGetUnorderedAccessViews(5, 1, &output);
 			context->CSGetSamplers(0, 2, samplers);
 		}
 
 		~ComputeBindings()
 		{
-			ID3D11ShaderResourceView* empty[5]{};
+			ID3D11ShaderResourceView* empty[6]{};
 			ID3D11UnorderedAccessView* noOutput{};
 			context->CSSetShaderResources(0, 4, empty);
-			context->CSSetShaderResources(8, 5, empty);
+			context->CSSetShaderResources(8, 6, empty);
 			context->CSSetUnorderedAccessViews(5, 1, &noOutput, nullptr);
 			context->CSSetShader(shader, instances, instanceCount);
 			context->CSSetConstantBuffers(0, 2, constants);
 			context->CSSetConstantBuffers(12, 1, constants + 2);
 			context->CSSetUnorderedAccessViews(5, 1, &output, nullptr);
 			context->CSSetShaderResources(0, 4, views);
-			context->CSSetShaderResources(8, 5, views + 4);
+			context->CSSetShaderResources(8, 6, views + 4);
 			context->CSSetSamplers(0, 2, samplers);
 			if (shader) shader->Release();
 			if (output) output->Release();
@@ -147,13 +147,13 @@ GPUParticles::ScreenSpaceBounceTransport GPUParticles::EvaluateScreenSpaceBounce
 			ComputeBindings restore(context);
 			ID3D11Buffer* constants[]{ screenSpaceBounce.constants->CB(), inputs->constants };
 			ID3D11ShaderResourceView* scene[]{ inputs->workingDepth, nullptr, inputs->radiance, nullptr };
-			ID3D11ShaderResourceView* particles[]{ inputs->normals, positions, direct, emitterRenderDataBuffer->srv.get(), ribbonEmitters };
+			ID3D11ShaderResourceView* particles[]{ inputs->normals, positions, direct, emitterRenderDataBuffer->srv.get(), ribbonEmitters, InstancePoseSRV() };
 			ID3D11SamplerState* samplers[]{ inputs->pointClamp, inputs->linearClamp };
 			auto* output = result->uav.get();
 			context->CSSetConstantBuffers(0, 2, constants);
 			context->CSSetConstantBuffers(12, 1, &inputs->camera);
 			context->CSSetShaderResources(0, 4, scene);
-			context->CSSetShaderResources(8, 5, particles);
+			context->CSSetShaderResources(8, 6, particles);
 			context->CSSetSamplers(0, 2, samplers);
 			context->CSSetUnorderedAccessViews(5, 1, &output, nullptr);
 			context->CSSetShader(shader.get(), nullptr, 0);

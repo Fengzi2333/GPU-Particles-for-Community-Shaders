@@ -135,7 +135,7 @@ namespace GPUParticlesSunShadow
 		std::array<std::byte, 304> emitter{};
 		DrawControl draw;
 	};
-	using Views = std::array<ID3D11ShaderResourceView*, 6>; // t0, t11..15
+	using Views = std::array<ID3D11ShaderResourceView*, 7>; // t0, t11..15, t19
 	struct Resources
 	{
 		ID3D11VertexShader* vertex{};
@@ -172,6 +172,7 @@ namespace GPUParticlesSunShadow
 			}
 			context->VSGetShaderResources(0, 1, views.data());
 			context->VSGetShaderResources(11, 5, views.data() + 1);
+			context->VSGetShaderResources(19, 1, views.data() + 6);
 			context->IAGetInputLayout(&layout);
 			context->IAGetPrimitiveTopology(&topology);
 		}
@@ -188,6 +189,7 @@ namespace GPUParticlesSunShadow
 			}
 			context->VSSetShaderResources(0, 1, views.data());
 			context->VSSetShaderResources(11, 5, views.data() + 1);
+			context->VSSetShaderResources(19, 1, views.data() + 6);
 			context->IASetInputLayout(layout.Get());
 			context->IASetPrimitiveTopology(topology);
 			context->RSSetState(raster);
@@ -243,7 +245,7 @@ namespace GPUParticlesSunShadow
 	{
 		if (!context || !resources.vertex || !resources.emitter || !resources.projection || !resources.control || !twoSided ||
 			packets.empty() || (!submittedPackets.empty() && submittedPackets.size() != packets.size()) ||
-			std::any_of(views.begin(), views.end(), [](auto* view) { return !view; }) || !DepthPipeline(context) ||
+			std::any_of(views.begin(), views.begin() + 6, [](auto* view) { return !view; }) || !DepthPipeline(context) ||
 			!Upload(context, resources.projection, &projection, sizeof(projection))) return 0;
 		Restore restore(context, original);
 		context->IASetInputLayout(nullptr);
@@ -256,6 +258,7 @@ namespace GPUParticlesSunShadow
 		context->VSSetConstantBuffers(4, 1, &resources.control);
 		context->VSSetShaderResources(0, 1, views.data());
 		context->VSSetShaderResources(11, 5, views.data() + 1);
+		context->VSSetShaderResources(19, 1, views.data() + 6);
 		uint32_t submitted = 0;
 		for (size_t index = 0; index < packets.size(); ++index) {
 			if (!submittedPackets.empty() && submittedPackets[index]) continue;

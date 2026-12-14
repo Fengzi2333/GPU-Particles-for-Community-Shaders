@@ -101,6 +101,12 @@ void GPUParticles_BuildSurface(uint vertexID, uint instanceID, out GPUParticles_
     if (state.valid != 1 || !all(isfinite(state.baseOrientation)) || !isfinite(state.angleRadians))
         return;
     float3 offset = GPUParticles_CrossVertexOffset(geometry, state, plane, size, corner);
+    GPUParticles_InstancePose pose;
+    float3 worldPos = particle.position;
+    if (GPUParticles_LoadLocalPose(surfaceDraw.x, GPUParticles_InstancePoses, pose)) {
+        worldPos = GPUParticles_TransformPointToWorld(particle.position, pose);
+        offset = GPUParticles_TransformVectorToWorld(offset, pose);
+    }
 #else
     // Camera-facing display quads become parallel sun-facing quads. The basis
     // is deterministic in world space and shared by both cascades.
@@ -110,8 +116,12 @@ void GPUParticles_BuildSurface(uint vertexID, uint instanceID, out GPUParticles_
     float3 up = cross(travel, right);
     float2 extent = GPUParticles_QuadExtent(corner, size);
     float3 offset = right * extent.x + up * extent.y;
+    GPUParticles_InstancePose pose;
+    float3 worldPos = particle.position;
+    if (GPUParticles_LoadLocalPose(surfaceDraw.x, GPUParticles_InstancePoses, pose))
+        worldPos = GPUParticles_TransformPointToWorld(particle.position, pose);
 #endif
-    GPUParticles_SetSurfaceVertex(particle.position + offset, corner * .5f + .5f, coverage, result);
+    GPUParticles_SetSurfaceVertex(worldPos + offset, corner * .5f + .5f, coverage, result);
 #endif
 }
 

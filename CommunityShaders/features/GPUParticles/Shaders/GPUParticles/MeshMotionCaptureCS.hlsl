@@ -1,11 +1,13 @@
 #include "GPUParticles/MeshMotion.hlsli"
 #include "GPUParticles/BatchCommon.hlsli"
+#include "GPUParticles/InstancePose.hlsli"
 
 StructuredBuffer<ParticleData> MeshMotionParticles : register(t0);
 StructuredBuffer<MeshState> MeshMotionStates : register(t1);
 StructuredBuffer<MeshEmitterGpu> MeshMotionEmitters : register(t2);
 StructuredBuffer<EmitterRenderData> MeshMotionRenderData : register(t3);
 StructuredBuffer<ActiveSlabChunk> MeshMotionCaptureChunks : register(t4);
+StructuredBuffer<GPUParticles_InstancePose> GPUParticles_InstancePoses : register(t5);
 RWStructuredBuffer<MeshMotionHistory> MeshMotionOutput : register(u0);
 
 // GPUParticlesMesh::Motion::CaptureConstants, exactly 32 bytes at b0.
@@ -61,8 +63,15 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         float size = GPUParticles_SampleCurve4(render.sizeKeys, t).x * particle.size;
         float3 scale = config.axisScale.xyz * size;
         if (isfinite(size) && all(isfinite(scale)) && all(abs(scale) >= 1e-10)) {
-            result.positionAndSize = float4(particle.position, size);
-            result.orientation = orientation;
+            float3 worldPos = particle.position;
+            float4 worldOrientation = orientation;
+            GPUParticles_InstancePose pose;
+            if (GPUParticles_LoadLocalPose(emitterIndex, GPUParticles_InstancePoses, pose)) {
+                worldPos = GPUParticles_TransformPointToWorld(worldPos, pose);
+                worldOrientation = normalize(GPUParticles_PoseQuatMul(pose.curRot, worldOrientation));
+            }
+            result.positionAndSize = float4(worldPos, size);
+            result.orientation = worldOrientation;
             result.axisScale = float4(config.axisScale.xyz, 0);
             result.identity = uint4(MeshMotionCaptureFrame.xy, emitterIndex, state.valid);
         }

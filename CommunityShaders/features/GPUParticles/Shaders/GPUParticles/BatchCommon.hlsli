@@ -13,6 +13,9 @@ struct InstanceSimData
 	uint4 slotParams;             // x = slotBase, y = quota, z = instanceSlot, w = deadCountIndex
 	uint4 shapeParams;            // x = shapeType, y = shapeMode, z = spawnCount, w = reserved
 	float4 overrides;             // x = rateScale, y = emissiveScale, z = activeFlag, w = effectiveSizeJitterRange (0 = off, 0.25 = 0.75..1.25)
+	float4 forceParams;           // x = drag, y = axialAccel, z = turbulenceStrength, w = turbulenceFreq
+	float4 shapeOrientation;      // unit quaternion (x,y,z,w); lengthSq == 0 => legacy Direction-derived frame
+	float4 collisionParams;       // x = mode (0=Off,1=Bounce,2=Kill), y = restitution, z = tangentialDamping, w = thickness
 };
 
 struct EmitPrefixEntry

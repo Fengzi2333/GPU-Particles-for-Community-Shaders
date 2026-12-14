@@ -80,6 +80,8 @@ namespace GPUParticlesContact
 			GPUParticlesNativeInputs::SourceTicket nativeSource;
 			Vec3 origin;
 			std::array<float, 4> birthOrientation{ 0, 0, 0, 1 };
+			Vec3 smoothedNodeVelocity{};
+			const void* nodeIdentity = nullptr;
 		};
 		struct Input
 		{
@@ -91,12 +93,13 @@ namespace GPUParticlesContact
 			uint32_t variant = 0;
 			uint32_t outFreeCount = 0;
 			Config config;
-			Vec3 gravity;
+			Forces forces{};
 			bool active = false;
 			Schedule schedule;
 		};
 		Ticket ticket;
 		float dt = 0;
+		float totalTime = 0.0f;
 		std::vector<Input> inputs; // per admitted emitter/instance, sorted by ascending begin
 		std::vector<Row> rows;
 		Counts counts;
@@ -109,10 +112,11 @@ namespace GPUParticlesContact
 		}
 
 		// Only the render owner calls this on an idle request or after acquiring its receipt.
-		void Begin(const Ticket& next, float deltaTime) noexcept
+		void Begin(const Ticket& next, float deltaTime, float simTotalTime = 0.0f) noexcept
 		{
 			ticket = next;
 			dt = deltaTime;
+			totalTime = simTotalTime;
 			counts = {};
 			usable = false;
 			inputs.clear();
@@ -149,7 +153,7 @@ namespace GPUParticlesContact
 			uint32_t freeCount = 0;
 			for (uint32_t i = input.begin; i < end; ++i) {
 				if (!proceed()) return false;
-				const auto result = Step(work.rows[i], input.config, input.gravity, work.dt, [&](Vec3 from, Vec3 to) -> Query {
+				const auto result = Step(work.rows[i], input.config, input.forces, work.dt, work.totalTime, [&](Vec3 from, Vec3 to) -> Query {
 					++work.counts.segments;
 					return pick(from, to, work.counts.rays);
 				});

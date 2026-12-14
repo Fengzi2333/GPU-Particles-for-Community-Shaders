@@ -1,5 +1,6 @@
 #include "GPUParticles/GPUParticles.hlsli"
 #include "GPUParticles/SortCommon.hlsli"
+#include "GPUParticles/InstancePose.hlsli"
 
 // Depth sort, pass 1 of 4: build the list of slots and the distance key of each.
 //
@@ -18,6 +19,7 @@ StructuredBuffer<ParticleData> particles : register(t0);
 #ifdef GPUPARTICLES_BATCHED_SORT
 StructuredBuffer<GPUParticles_SortWorkSpan> sortWorkSpans : register(t1);
 #endif
+StructuredBuffer<GPUParticles_InstancePose> GPUParticles_InstancePoses : register(t2);
 
 // The pool slot of each entry, in the emitter's local numbering. The scatter pass
 // copies these into the sorted list.
@@ -133,8 +135,12 @@ cbuffer PerFrameCB : register(b1)
 			return;
 		}
 		sortSlots[output] = GPUParticles_PackCrossPrimitive(slotIndex, plane);
+		float3 sortPos = particle.position;
+		GPUParticles_InstancePose pose;
+		if (GPUParticles_LoadLocalPose(particle.emitterIndex, GPUParticles_InstancePoses, pose))
+			sortPos = GPUParticles_TransformPointToWorld(sortPos, pose);
 		const uint maxBaseBin = (GPUPARTICLES_SORT_BIN_COUNT - 1u) - min(crossPlanes - 1u, GPUPARTICLES_SORT_BIN_COUNT - 1u);
-		const uint baseBin = min(GPUParticles_SortBin(particle.position, GPUParticles_CameraPosAdjust.xyz), maxBaseBin);
+		const uint baseBin = min(GPUParticles_SortBin(sortPos, GPUParticles_CameraPosAdjust.xyz), maxBaseBin);
 		sortKeys[output] = baseBin + plane;
 		return;
 	}
@@ -147,5 +153,13 @@ cbuffer PerFrameCB : register(b1)
 	}
 	const ParticleData particle = particles[slotIndex];
 	sortSlots[output] = slotIndex;
-	sortKeys[output] = all(isfinite(particle.position)) ? GPUParticles_SortBin(particle.position, GPUParticles_CameraPosAdjust.xyz) : (GPUPARTICLES_SORT_BIN_COUNT - 1u);
+	float3 sortPos = particle.position;
+	if (all(isfinite(sortPos))) {
+		GPUParticles_InstancePose pose;
+		if (GPUParticles_LoadLocalPose(particle.emitterIndex, GPUParticles_InstancePoses, pose))
+			sortPos = GPUParticles_TransformPointToWorld(sortPos, pose);
+		sortKeys[output] = GPUParticles_SortBin(sortPos, GPUParticles_CameraPosAdjust.xyz);
+	} else {
+		sortKeys[output] = GPUPARTICLES_SORT_BIN_COUNT - 1u;
+	}
 }

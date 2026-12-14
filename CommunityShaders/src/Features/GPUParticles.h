@@ -21,6 +21,7 @@ namespace GPUParticlesSunShadow { struct Runtime; }
 #include "GPUParticlesBinderCore.h"
 #include "GPUParticlesDynamicAtlas.h"
 #include "GPUParticlesBatching.h"
+#include "GPUParticlesDepthCollision.h"
 #include "GPUParticlesBufferHelpers.h"
 #include "GPUParticlesMaterial.h"
 #include "GPUParticlesVolumeRenderer.h"
@@ -334,7 +335,8 @@ public:
 	{
 		float deltaTime = 0.0f;
 		uint32_t activeChunkCount = 0;
-		uint32_t padding[2]{};
+		uint32_t localAtlasActiveSlots = 0;
+		float totalTime = 0.0f;
 	};
 	static_assert(sizeof(SimulateBatchedCBData) == 16);
 
@@ -744,7 +746,7 @@ public:
 		std::vector<uint32_t> path;
 		/** @brief Human readable label, e.g. "console: StoneWall (NiNode)", display only. */
 		std::string label;
-		/** @brief Rotate the emission direction and gravity by the node's world rotation. */
+		/** @brief Rotate the emission direction by the node's world rotation. */
 		bool rotateDirection = false;
 		/** @brief AttachAnchor as an int: which point of the node the emitter spawns from. */
 		int anchor = static_cast<int>(AttachAnchor::NodeOrigin);
@@ -836,6 +838,15 @@ public:
 		float meshNormalSmooth = 1.0f;
 		float meshNormalSmoothRadius = 8.0f;
 		uint32_t meshMaxTriangles = GPUParticlesMeshEmission::kMaxTriangles;
+		enum class HostRotationMode : uint8_t
+		{
+			Auto = 0,
+			On = 1,
+			Off = 2
+		};
+		float3 rotationDegrees = float3(0.0f, 0.0f, 0.0f);
+		bool hasRotation = false;
+		HostRotationMode inheritHostRotation = HostRotationMode::Auto;
 	};
 
 	/** @brief CPU side view of one INI emitter. */
@@ -1001,6 +1012,10 @@ public:
 		/** @brief Data driven emission volume; see ShapeDefinition. */
 		ShapeDefinition shape;
 		float3 gravity = float3(0.0f, 0.0f, 0.0f);
+		float drag = 0.0f;
+		float axialAccel = 0.0f;
+		float turbulenceStrength = 0.0f;
+		float turbulenceFreq = 0.02f;
 		float speedMin = 0.0f;
 		float speedMax = 0.0f;
 		/**
@@ -1037,8 +1052,35 @@ public:
 	float3 previousWorldPosition = float3(0.0f, 0.0f, 0.0f);
 	/** @brief Burst mode: particles per burst, 0 disables bursts. */
 	uint32_t burstCount = 0;
-	GPUParticlesNativeInputs::TriggerEvent triggerEvent = GPUParticlesNativeInputs::TriggerEvent::None;
+	enum class VelocitySourceMode : uint8_t
+	{
+		Auto = 0,
+		Actor = 1,
+		NodeDelta = 2
+	};
+
+	enum class VelocityLaunchMode : uint8_t
+	{
+		Direction = 0,
+		Radial = 1,
+		ShapeNormal = 2
+	};
+
+	enum class SimulationSpace : uint32_t
+	{
+		World = 0,
+		Local = 1
+	};
+
+	GPUParticlesNativeInputs::TriggerSpec triggerEvent{};
 	float sourceVelocityScale = 0.0f;
+	VelocitySourceMode velocitySource = VelocitySourceMode::Auto;
+	VelocityLaunchMode velocityMode = VelocityLaunchMode::Direction;
+	SimulationSpace simulationSpace = SimulationSpace::World;
+	float4 previousHostRotation = float4(0.0f, 0.0f, 0.0f, 1.0f);
+	bool hasPreviousHostRotation = false;
+	float3 smoothedNodeVelocity = float3(0.0f, 0.0f, 0.0f);
+	const void* lastNodeIdentity = nullptr;
 	/** @brief Burst mode: seconds between two bursts. */
 	float burstInterval = 1.0f;
 	/** @brief Burst mode: how many bursts may fire, -1 fires forever. */
@@ -1126,7 +1168,7 @@ public:
 		std::string attachLabel;
 		/** @brief NodeSource the attachment was resolved from, for the panel readout. */
 		int attachSource = static_cast<int>(NodeSource::ConsoleSelected);
-		/** @brief Rotate the emission direction and gravity by the node's world rotation. */
+		/** @brief Rotate the emission direction by the node's world rotation. */
 		bool attachRotateDirection = false;
 		/** @brief Which point of attachNode the origin follows; see AttachAnchor. */
 		int attachAnchor = static_cast<int>(AttachAnchor::NodeOrigin);
@@ -3276,19 +3318,133 @@ private:
 	std::atomic<bool> binderRehydrateRequested{ false };
 	float binderPollAccumulator = 0.0f;
 	bool binderAnimSinkAttached = false;
+	std::unordered_set<uint32_t> attachedAnimActorHandles;
+	void EnsureActorAnimEventSink(const RE::ObjectRefHandle& a_source);
 	uint32_t dynamicSlotBase = 0;
 	uint32_t dynamicSuperblocks = 0;
 	uint32_t dynamicDeadCountBase = 0;
 	void ExecuteClearSlab(ID3D11DeviceContext* a_context, uint32_t a_slotBase, uint32_t a_quota, uint32_t a_deadCountIndex, bool a_resetDeadCount, uint32_t a_logicalQuota = 0);
 	uint32_t ComputeStaticTotalSlots() const;
 	uint32_t ComputeDynamicSuperblocks(uint32_t a_staticSlots) const;
-	bool ResolveDynamicHostPosition(const GPUParticlesKernel::InstanceRecord& a_rec, float3& a_outPos, RE::NiMatrix3* a_outRotation = nullptr) const;
+	bool ResolveDynamicHostPosition(const GPUParticlesKernel::InstanceRecord& a_rec, float3& a_outPos, RE::NiMatrix3* a_outRotation = nullptr, const void** a_outNodeIdentity = nullptr) const;
+	static float4 MatrixToUnitQuat(const RE::NiMatrix3& a_matrix) noexcept
+	{
+		const RE::NiPoint3 xCol = a_matrix * RE::NiPoint3(1.0f, 0.0f, 0.0f);
+		const RE::NiPoint3 zCol = a_matrix * RE::NiPoint3(0.0f, 0.0f, 1.0f);
+		GPUParticlesCross::Quaternion hostQ{};
+		if (GPUParticlesCross::NodeOrientation({ xCol.x, xCol.y, xCol.z }, { zCol.x, zCol.y, zCol.z }, hostQ)) {
+			const float lenSq = hostQ.x * hostQ.x + hostQ.y * hostQ.y + hostQ.z * hostQ.z + hostQ.w * hostQ.w;
+			if (std::isfinite(lenSq) && lenSq > 1e-12f) {
+				const float invLen = 1.0f / std::sqrt(lenSq);
+				return float4(hostQ.x * invLen, hostQ.y * invLen, hostQ.z * invLen, hostQ.w * invLen);
+			}
+		}
+		return float4(0.0f, 0.0f, 0.0f, 1.0f);
+	}
+	static float3 RotateByQuatInverse(const float4& q, const float3& v) noexcept
+	{
+		// Conjugate of unit quaternion (qx, qy, qz, qw) is (-qx, -qy, -qz, qw).
+		const float3 qv(-q.x, -q.y, -q.z);
+		const float3 t(
+			2.0f * (qv.y * v.z - qv.z * v.y),
+			2.0f * (qv.z * v.x - qv.x * v.z),
+			2.0f * (qv.x * v.y - qv.y * v.x));
+		const float3 c(
+			qv.y * t.z - qv.z * t.y,
+			qv.z * t.x - qv.x * t.z,
+			qv.x * t.y - qv.y * t.x);
+		return v + t * q.w + c;
+	}
+	static float4 ResolveShapeOrientationQuat(
+		const ShapeDefinition& a_shape,
+		bool a_rotateDirection,
+		const RE::NiMatrix3* a_hostRotation,
+		bool& a_outHasQuat) noexcept
+	{
+		const bool inheritHost =
+			(a_shape.inheritHostRotation == ShapeDefinition::HostRotationMode::On) ||
+			(a_shape.inheritHostRotation == ShapeDefinition::HostRotationMode::Auto && a_rotateDirection);
+		if (!a_shape.hasRotation && !(inheritHost && a_hostRotation)) {
+			a_outHasQuat = false;
+			return float4(0.0f, 0.0f, 0.0f, 0.0f);
+		}
+
+		// Local Euler (pitch=X, yaw=Y, roll=Z in degrees, intrinsic XYZ = qZ * qY * qX)
+		constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+		const float hx = a_shape.rotationDegrees.x * kDegToRad * 0.5f;
+		const float hy = a_shape.rotationDegrees.y * kDegToRad * 0.5f;
+		const float hz = a_shape.rotationDegrees.z * kDegToRad * 0.5f;
+		const float cx = std::cos(hx), sx = std::sin(hx);
+		const float cy = std::cos(hy), sy = std::sin(hy);
+		const float cz = std::cos(hz), sz = std::sin(hz);
+		// q = (qx, qy, qz, qw)
+		float4 qLocal(
+			sx * cy * cz - cx * sy * sz,
+			cx * sy * cz + sx * cy * sz,
+			cx * cy * sz - sx * sy * cz,
+			cx * cy * cz + sx * sy * sz);
+		if (!a_shape.hasRotation)
+			qLocal = float4(0.0f, 0.0f, 0.0f, 1.0f);
+
+		float4 qHost(0.0f, 0.0f, 0.0f, 1.0f);
+		if (inheritHost && a_hostRotation)
+			qHost = MatrixToUnitQuat(*a_hostRotation);
+
+		// q = qHost * qLocal
+		float4 q(
+			qHost.w * qLocal.x + qHost.x * qLocal.w + qHost.y * qLocal.z - qHost.z * qLocal.y,
+			qHost.w * qLocal.y - qHost.x * qLocal.z + qHost.y * qLocal.w + qHost.z * qLocal.x,
+			qHost.w * qLocal.z + qHost.x * qLocal.y - qHost.y * qLocal.x + qHost.z * qLocal.w,
+			qHost.w * qLocal.w - qHost.x * qLocal.x - qHost.y * qLocal.y - qHost.z * qLocal.z);
+		const float lenSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+		if (!std::isfinite(lenSq) || lenSq <= 1e-12f) {
+			a_outHasQuat = false;
+			return float4(0.0f, 0.0f, 0.0f, 0.0f);
+		}
+		const float invLen = 1.0f / std::sqrt(lenSq);
+		a_outHasQuat = true;
+		return float4(q.x * invLen, q.y * invLen, q.z * invLen, q.w * invLen);
+	}
+
+	static float3 ComputeFilteredNodeDeltaVelocity(
+		const float3& a_worldPos,
+		const float3& a_prevPos,
+		bool a_hadPrevPos,
+		float a_dt,
+		const void* a_nodeIdentity,
+		const void* a_prevNodeIdentity,
+		const float3& a_prevSmoothed) noexcept
+	{
+		if (!a_hadPrevPos || !std::isfinite(a_dt) || a_dt <= 1e-4f || a_nodeIdentity != a_prevNodeIdentity)
+			return float3(0.0f, 0.0f, 0.0f);
+		const float3 delta = a_worldPos - a_prevPos;
+		const float dist = delta.Length();
+		if (!std::isfinite(dist) || dist > 512.0f)
+			return float3(0.0f, 0.0f, 0.0f);
+		float3 rawVel = delta / a_dt;
+		const float rawSpeed = rawVel.Length();
+		if (!std::isfinite(rawSpeed))
+			return float3(0.0f, 0.0f, 0.0f);
+		if (rawSpeed > 2000.0f)
+			rawVel *= (2000.0f / rawSpeed);
+		const float alpha = 1.0f - std::exp(-a_dt * 20.0f);
+		const float3 next = a_prevSmoothed + (rawVel - a_prevSmoothed) * alpha;
+		if (!std::isfinite(next.x) || !std::isfinite(next.y) || !std::isfinite(next.z))
+			return float3(0.0f, 0.0f, 0.0f);
+		return next;
+	}
 	void PrepareAndRunDynamicBatchedUpdate(ID3D11DeviceContext* a_context, float a_simDt, bool a_paused, const std::vector<GPUParticlesKernel::PendingSlabClear>& a_clears, bool a_fullWipe, const GPUParticlesNativeInputs::Inputs::Update* a_nativeUpdate = nullptr);
 	void DrawDynamicUnsortedFallback(ID3D11DeviceContext* a_context);
 	void UpdateSlabMetaTable();
+	ID3D11ShaderResourceView* InstancePoseSRV() const noexcept { return instancePoseBuffer ? instancePoseBuffer->srv.get() : nullptr; }
 	eastl::unique_ptr<Buffer> slabMetaBuffer;
 	uint32_t slabMetaCapacity = 0;
 	std::vector<GPUParticlesBatch::SlabMetaEntry> slabMetaScratch;
+	eastl::unique_ptr<Buffer> instancePoseBuffer;
+	uint32_t instancePoseCapacity = 0;
+	std::vector<GPUParticlesBatch::InstancePoseEntry> instancePoseScratch;
+	GPUParticlesDepthCollision::State depthCollision;
+	bool depthCollisionDemand = false;
 	std::vector<GPUParticlesBatch::DynamicRenderParticipant> dynamicRenderParticipants;
 	eastl::unique_ptr<Buffer> sortWorkSpanBuffer;
 	uint32_t sortWorkSpanCapacity = 0;
@@ -3358,6 +3514,7 @@ private:
 	/** @brief Result line of the last scan or attach press, shown next to the buttons. */
 	std::string scanStatus;
 	uint32_t frameIndex = 0;
+	double simTimeSeconds = 0.0;
 	/**
 	 * @brief Camera position Draw() uploaded this frame (PerFrameData::cameraPosAdjust).
 	 * @details Kept so the settings panel can show the exact value the draw used instead of

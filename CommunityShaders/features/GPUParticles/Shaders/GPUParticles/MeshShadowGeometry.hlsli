@@ -2,6 +2,7 @@
 #define GPUPARTICLES_MESH_SHADOW_GEOMETRY_INCLUDED
 #include "GPUParticles/MeshState.hlsli"
 #include "GPUParticles/MeshRenderGeometry.hlsli"
+#include "GPUParticles/InstancePose.hlsli"
 
 // Shared, unsorted geometry for the native solid and L4 translucent submissions.
 StructuredBuffer<ParticleData> MeshShadowParticles : register(t0);
@@ -10,6 +11,7 @@ StructuredBuffer<uint4> MeshShadowTriangles : register(t12);
 StructuredBuffer<MeshEmitterGpu> MeshShadowEmitters : register(t13);
 StructuredBuffer<MeshState> MeshShadowStates : register(t14);
 StructuredBuffer<uint4> MeshShadowDraws : register(t15);
+StructuredBuffer<GPUParticles_InstancePose> GPUParticles_InstancePoses : register(t19);
 
 bool MeshShadowVertex(EmitterData source, uint4 publication, uint instances, uint vertexID, uint instanceID,
     out float3 center, out float3 extent, out float2 uv, out float age)
@@ -53,6 +55,12 @@ bool MeshShadowVertex(EmitterData source, uint4 publication, uint instances, uin
     float4 orientation;
     if ((state.valid & 1u) == 0u || !MeshUnitQuaternion(MeshFinalOrientation(state, config), orientation))
         return false;
+    float3 worldCenter = particle.position;
+    GPUParticles_InstancePose pose;
+    if (GPUParticles_LoadLocalPose(source.emitterIndex, GPUParticles_InstancePoses, pose)) {
+        worldCenter = GPUParticles_TransformPointToWorld(particle.position, pose);
+        orientation = normalize(GPUParticles_PoseQuatMul(pose.curRot, orientation));
+    }
 
     uint4 face = MeshShadowTriangles[draw.x + instanceID % draw.y];
     MeshShadowVertices.GetDimensions(count, stride);
@@ -73,7 +81,7 @@ bool MeshShadowVertex(EmitterData source, uint4 publication, uint instances, uin
             uv = MeshRenderVertexUV(vertex, config.axisScale.w);
         }
     }
-    center = particle.position;
+    center = worldCenter;
     return valid;
 }
 #endif

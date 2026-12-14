@@ -825,7 +825,7 @@ void GPUParticles::LoadEmitters(bool a_reloadAssets)
 		const uint32_t available = nextSlot < capacity ? capacity - nextSlot : 0u;
 		emitter.slotBase = nextSlot;
 		emitter.contactBase = emitter.contactInput = UINT32_MAX;
-		const bool contact = emitter.contact.mode != GPUParticlesContact::Mode::Off;
+		const bool contact = emitter.contact.IsNativePick();
 		if (contact && (requested == 0 || requested > available)) {
 			emitter.quota = 0;
 			logger::warn("[GPUParticles Contact] '{}' rejected: requested={} pool_available={}", emitter.fileName, requested, available);
@@ -887,7 +887,7 @@ void GPUParticles::LoadEmitters(bool a_reloadAssets)
 			} else {
 				summary.desc = { GPUParticlesKernel::SidecarKind::None, 0u, 1u, false, true };
 			}
-			if ((emitter.contact.mode != GPUParticlesContact::Mode::Off) &&
+			if (emitter.contact.IsNativePick() &&
 				(emitter.renderMode == RenderMode::Billboard ||
 				 emitter.renderMode == RenderMode::CrossBillboard ||
 				 emitter.renderMode == RenderMode::Mesh)) {
@@ -1473,7 +1473,7 @@ void GPUParticles::LoadPointClouds()
 	uint32_t contactPointsAvailable = 1'000'000u;
 	if (nativeContactSlots != 0 || settings.DynamicSurfaceBounceSlots > 0u) {
 		for (const auto& emitter : emitters)
-			if (emitter.contact.mode != GPUParticlesContact::Mode::Off && emitter.shape.type == ShapeType::PointCloud)
+			if (emitter.contact.IsNativePick() && emitter.shape.type == ShapeType::PointCloud)
 				contactClouds.insert(NormalizeAssetPath(emitter.shape.cloudPath));
 		for (const auto& [key, asset] : pointClouds)
 			contactPointsAvailable -= std::min(contactPointsAvailable, static_cast<uint32_t>(asset.contactPoints.size()));
@@ -1514,7 +1514,7 @@ void GPUParticles::LoadPointClouds()
 
 		emitter.shape.pointCloud = existing->second.buffer.get();
 		emitter.shape.pointCount = existing->second.count;
-		if (emitter.contact.mode != GPUParticlesContact::Mode::Off && emitter.shape.type == ShapeType::PointCloud) {
+		if (emitter.contact.IsNativePick() && emitter.shape.type == ShapeType::PointCloud) {
 			emitter.shape.contactPoints = existing->second.contactPoints;
 			if (emitter.shape.contactPoints.empty())
 				logger::warn("[GPUParticles Contact] '{}' unavailable: PointCloud CPU mirror not admitted", emitter.fileName);
@@ -1863,15 +1863,44 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	// section 10, step 3). The clamp to ParticleCapacity happens there, where every
 	// emitter is known, instead of per file.
 	parsed.maxParticles = GetIniUInt(ini, "Emitter", "MaxParticles", parsed.maxParticles);
-	const auto contact = GPUParticlesContact::Parse(ini.GetValue("Collision", "Mode"),
-		ini.GetValue("Collision", "Restitution"), ini.GetValue("Collision", "TangentialDamping"));
+	if (const char* simSpaceRaw = ini.GetValue("Emitter", "SimulationSpace")) {
+		std::string simSpace = simSpaceRaw;
+		if (const auto semi = simSpace.find(';'); semi != std::string::npos)
+			simSpace.resize(semi);
+		if (const auto hash = simSpace.find('#'); hash != std::string::npos)
+			simSpace.resize(hash);
+		while (!simSpace.empty() && std::isspace(static_cast<unsigned char>(simSpace.back())))
+			simSpace.pop_back();
+		size_t lead = 0;
+		while (lead < simSpace.size() && std::isspace(static_cast<unsigned char>(simSpace[lead])))
+			++lead;
+		simSpace.erase(0, lead);
+		if (!simSpace.empty()) {
+			if (EqualsIgnoreCase(simSpace.c_str(), "World")) {
+				parsed.simulationSpace = EmitterDefinition::SimulationSpace::World;
+			} else if (EqualsIgnoreCase(simSpace.c_str(), "Local")) {
+				parsed.simulationSpace = EmitterDefinition::SimulationSpace::Local;
+			} else {
+				logger::warn("[GPU Particles] Emitter '{}': invalid [Emitter] SimulationSpace='{}' (expected World|Local); using World",
+					parsed.name, simSpaceRaw);
+				parsed.simulationSpace = EmitterDefinition::SimulationSpace::World;
+			}
+		}
+	}
+	const auto contact = GPUParticlesContact::Parse(
+		ini.GetValue("Collision", "Mode"),
+		ini.GetValue("Collision", "Restitution"),
+		ini.GetValue("Collision", "TangentialDamping"),
+		ini.GetValue("Collision", "Backend"),
+		ini.GetValue("Collision", "Thickness"));
 	if (!contact) {
 		logger::warn("[GPUParticles Contact] '{}' rejected: invalid [Collision] value", parsed.fileName);
 		return false;
 	}
 	parsed.contact = *contact;
 	if (parsed.contact.mode != GPUParticlesContact::Mode::Off &&
-		(parsed.volume || parsed.renderMode == RenderMode::Ribbon || !GPUParticlesContact::NativeContactSupported())) {
+		(parsed.volume || parsed.renderMode == RenderMode::Ribbon ||
+		 (parsed.contact.IsNativePick() && !GPUParticlesContact::NativeContactSupported()))) {
 		logger::warn("[GPUParticles Contact] '{}' rejected: unsupported render mode or runtime", parsed.fileName);
 		return false;
 	}
@@ -1928,6 +1957,15 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	parsed.shape.angle = std::clamp(GetIniFloat(ini, "Shape", "Angle", parsed.shape.angle), 0.0f, 85.0f);
 	if (const char* value = ini.GetValue("Shape", "HalfExtents"))
 		ParseFloat3(value, parsed.shape.halfExtents);
+	if (const char* rotVal = ini.GetValue("Shape", "Rotation")) {
+		float3 rot{};
+		if (ParseFloat3(rotVal, rot) && std::isfinite(rot.x) && std::isfinite(rot.y) && std::isfinite(rot.z)) {
+			parsed.shape.rotationDegrees = rot;
+			parsed.shape.hasRotation = true;
+		} else {
+			logger::warn("[GPU Particles] Emitter '{}': invalid [Shape] Rotation='{}'; ignoring", parsed.name, rotVal);
+		}
+	}
 	parsed.shape.halfExtents.x = std::max(parsed.shape.halfExtents.x, 0.0f);
 	parsed.shape.halfExtents.y = std::max(parsed.shape.halfExtents.y, 0.0f);
 	parsed.shape.halfExtents.z = std::max(parsed.shape.halfExtents.z, 0.0f);
@@ -2177,8 +2215,47 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 		ParseFloat3(value, parsed.position);
 	if (const char* value = ini.GetValue("Velocity", "Direction"))
 		ParseFloat3(value, parsed.direction);
-	if (const char* value = ini.GetValue("Forces", "Gravity"))
-		ParseFloat3(value, parsed.gravity);
+	if (const char* value = ini.GetValue("Forces", "Gravity")) {
+		float3 parsedGravity = parsed.gravity;
+		if (ParseFloat3(value, parsedGravity) &&
+			std::isfinite(parsedGravity.x) && std::isfinite(parsedGravity.y) && std::isfinite(parsedGravity.z)) {
+			parsed.gravity = parsedGravity;
+		} else {
+			logger::warn("[GPU Particles] Emitter '{}': invalid [Forces] Gravity='{}'; keeping default", parsed.fileName, value);
+		}
+	}
+	if (const char* value = ini.GetValue("Forces", "Drag")) {
+		const float v = GetIniFloat(ini, "Forces", "Drag", parsed.drag);
+		if (std::isfinite(v) && v >= 0.0f) {
+			parsed.drag = v;
+		} else {
+			logger::warn("[GPU Particles] Emitter '{}': invalid [Forces] Drag='{}' (expected finite >= 0); keeping {}", parsed.fileName, value, parsed.drag);
+		}
+	}
+	if (const char* value = ini.GetValue("Forces", "AxialAccel")) {
+		const float v = GetIniFloat(ini, "Forces", "AxialAccel", parsed.axialAccel);
+		if (std::isfinite(v)) {
+			parsed.axialAccel = v;
+		} else {
+			logger::warn("[GPU Particles] Emitter '{}': invalid [Forces] AxialAccel='{}' (expected finite); keeping {}", parsed.fileName, value, parsed.axialAccel);
+		}
+	}
+	if (const char* value = ini.GetValue("Forces", "TurbulenceStrength")) {
+		const float v = GetIniFloat(ini, "Forces", "TurbulenceStrength", parsed.turbulenceStrength);
+		if (std::isfinite(v) && v >= 0.0f) {
+			parsed.turbulenceStrength = v;
+		} else {
+			logger::warn("[GPU Particles] Emitter '{}': invalid [Forces] TurbulenceStrength='{}' (expected finite >= 0); keeping {}", parsed.fileName, value, parsed.turbulenceStrength);
+		}
+	}
+	if (const char* value = ini.GetValue("Forces", "TurbulenceFreq")) {
+		const float v = GetIniFloat(ini, "Forces", "TurbulenceFreq", parsed.turbulenceFreq);
+		if (std::isfinite(v) && v >= 0.0f) {
+			parsed.turbulenceFreq = v;
+		} else {
+			logger::warn("[GPU Particles] Emitter '{}': invalid [Forces] TurbulenceFreq='{}' (expected finite >= 0); keeping {}", parsed.fileName, value, parsed.turbulenceFreq);
+		}
+	}
 	GPUParticlesMaterial::ColorCurve colorCurve{};
 	for (size_t index = 0; index < colorCurve.size(); ++index) {
 		const auto& color = parsed.colorKeys[index];
@@ -2211,16 +2288,80 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	parsed.burstCount = GetIniUInt(ini, "Burst", "Count", parsed.burstCount);
 	parsed.burstInterval = std::max(GetIniFloat(ini, "Burst", "Interval", parsed.burstInterval), 0.01f);
 	parsed.burstCycles = GetIniInt(ini, "Burst", "Cycles", parsed.burstCycles);
-	if (const auto trigger = GPUParticlesNativeInputs::ParseTriggerEvent(ini.GetValue("Burst", "TriggerEvent")))
+	if (const auto trigger = GPUParticlesNativeInputs::ParseTriggerSpec(ini.GetValue("Burst", "TriggerEvent")))
 		parsed.triggerEvent = *trigger;
 	else
-		logger::warn("[GPU Particles] Emitter '{}': invalid [Burst] TriggerEvent, using None", parsed.name);
+		logger::warn("[GPU Particles] Emitter '{}': invalid [Burst] TriggerEvent (expected None|SpellCast|HitDealt|HitReceived|Anim:<Tag>|Mod:<EventName>); using None", parsed.name);
 	if (const auto* value = ini.GetValue("Velocity", "SourceVelocityScale")) {
 		double scale = 0.0;
 		if (GPUParticlesCross::Number(value, scale) && scale >= 0.0 && scale <= 4.0)
 			parsed.sourceVelocityScale = static_cast<float>(scale);
 		else
 			logger::warn("[GPU Particles] Emitter '{}': [Velocity] SourceVelocityScale must be in [0, 4]; using 0", parsed.name);
+	}
+	if (const char* vsRaw = ini.GetValue("Velocity", "VelocitySource")) {
+		const std::string vs = stripInlineCommentAndTrim(vsRaw);
+		if (!vs.empty()) {
+			if (EqualsIgnoreCase(vs.c_str(), "Auto")) {
+				parsed.velocitySource = EmitterDefinition::VelocitySourceMode::Auto;
+			} else if (EqualsIgnoreCase(vs.c_str(), "Actor")) {
+				parsed.velocitySource = EmitterDefinition::VelocitySourceMode::Actor;
+			} else if (EqualsIgnoreCase(vs.c_str(), "NodeDelta")) {
+				parsed.velocitySource = EmitterDefinition::VelocitySourceMode::NodeDelta;
+			} else {
+				logger::warn("[GPU Particles] Emitter '{}': invalid [Velocity] VelocitySource='{}' (expected Auto|Actor|NodeDelta); using Auto", parsed.name, vsRaw);
+				parsed.velocitySource = EmitterDefinition::VelocitySourceMode::Auto;
+			}
+		}
+	}
+	if (const char* ihrRaw = ini.GetValue("Shape", "InheritHostRotation")) {
+		const std::string ihr = stripInlineCommentAndTrim(ihrRaw);
+		if (!ihr.empty()) {
+			if (EqualsIgnoreCase(ihr.c_str(), "Auto")) {
+				parsed.shape.inheritHostRotation = ShapeDefinition::HostRotationMode::Auto;
+			} else if (EqualsIgnoreCase(ihr.c_str(), "On") || EqualsIgnoreCase(ihr.c_str(), "True") || EqualsIgnoreCase(ihr.c_str(), "1")) {
+				parsed.shape.inheritHostRotation = ShapeDefinition::HostRotationMode::On;
+			} else if (EqualsIgnoreCase(ihr.c_str(), "Off") || EqualsIgnoreCase(ihr.c_str(), "False") || EqualsIgnoreCase(ihr.c_str(), "0")) {
+				parsed.shape.inheritHostRotation = ShapeDefinition::HostRotationMode::Off;
+			} else {
+				logger::warn("[GPU Particles] Emitter '{}': invalid [Shape] InheritHostRotation='{}' (expected Auto|On|Off); using Auto", parsed.name, ihrRaw);
+				parsed.shape.inheritHostRotation = ShapeDefinition::HostRotationMode::Auto;
+			}
+		}
+	}
+	if (const char* vmRaw = ini.GetValue("Velocity", "VelocityMode")) {
+		const std::string vm = stripInlineCommentAndTrim(vmRaw);
+		if (!vm.empty()) {
+			if (EqualsIgnoreCase(vm.c_str(), "Direction")) {
+				parsed.velocityMode = EmitterDefinition::VelocityLaunchMode::Direction;
+			} else if (EqualsIgnoreCase(vm.c_str(), "Radial")) {
+				parsed.velocityMode = EmitterDefinition::VelocityLaunchMode::Radial;
+			} else if (EqualsIgnoreCase(vm.c_str(), "ShapeNormal")) {
+				parsed.velocityMode = EmitterDefinition::VelocityLaunchMode::ShapeNormal;
+			} else {
+				logger::warn("[GPU Particles] Emitter '{}': invalid [Velocity] VelocityMode='{}' (expected Direction|Radial|ShapeNormal); using Direction", parsed.name, vmRaw);
+				parsed.velocityMode = EmitterDefinition::VelocityLaunchMode::Direction;
+			}
+		}
+	}
+	if ((parsed.shape.type == ShapeType::PointCloud || parsed.renderMode == RenderMode::Ribbon) &&
+		(parsed.shape.hasRotation || parsed.velocityMode != EmitterDefinition::VelocityLaunchMode::Direction)) {
+		logger::warn("[GPU Particles] Emitter '{}': [Shape] Rotation and [Velocity] VelocityMode are currently unsupported on PointCloud/Ribbon (EmitCS uses Direction frame); using Direction.", parsed.name);
+	}
+	if (parsed.simulationSpace == EmitterDefinition::SimulationSpace::Local) {
+		if (parsed.contact.mode != GPUParticlesContact::Mode::Off) {
+			logger::warn("[GPU Particles] Emitter '{}': [Emitter] SimulationSpace = Local is unsupported with [Collision]; falling back to World.", parsed.name);
+			parsed.simulationSpace = EmitterDefinition::SimulationSpace::World;
+		} else if (parsed.renderMode == RenderMode::Ribbon) {
+			logger::warn("[GPU Particles] Emitter '{}': [Emitter] SimulationSpace = Local is unsupported on Ribbon; falling back to World.", parsed.name);
+			parsed.simulationSpace = EmitterDefinition::SimulationSpace::World;
+		} else if (parsed.renderMode == RenderMode::Volume) {
+			logger::warn("[GPU Particles] Emitter '{}': [Emitter] SimulationSpace = Local is unsupported on Volume; falling back to World.", parsed.name);
+			parsed.simulationSpace = EmitterDefinition::SimulationSpace::World;
+		} else if (parsed.shape.type == ShapeType::Mesh && parsed.shape.meshSource == MeshShapeSource::Scene) {
+			logger::warn("[GPU Particles] Emitter '{}': [Emitter] SimulationSpace = Local is unsupported with Scene MeshEmission; falling back to World.", parsed.name);
+			parsed.simulationSpace = EmitterDefinition::SimulationSpace::World;
+		}
 	}
 
 	logger::info("[GPU Particles] Emitter '{}' ({} particles) loaded from '{}'", parsed.name, parsed.maxParticles, a_path.filename().string());
@@ -2904,12 +3045,10 @@ GPUParticles::EmitterData GPUParticles::BuildEmitterData(const EmitterDefinition
 	data.spread = a_definition.spread;
 	data.gravity = a_definition.gravity;
 
-	// Attached emitters can inherit the node's orientation, which is what the engine's own
-	// particle systems do by construction: the system is a child node, so its "forward" is the
-	// parent's. Only the rotation is applied - the node's scale is not part of an orientation,
-	// and applying it to gravity would turn a stretched parent into an acceleration change.
-	// The direction is re-normalised because a node with a non-uniform or mirrored basis would
-	// otherwise change the emission cone; gravity keeps its magnitude and only turns.
+	// Attached emitters can inherit the node's orientation for emission direction:
+	// only the rotation is applied (never scale), and direction is re-normalised so
+	// a non-uniform or mirrored basis never distorts the emission cone. Gravity is a
+	// world-space force field and never rotates with the host node.
 	if (a_definition.attachNode && a_definition.attachRotateDirection) {
 		const RE::NiMatrix3& rotation = a_definition.attachNode->world.rotate;
 		const auto rotate = [&rotation](const float3& a_vector) {
@@ -2920,7 +3059,6 @@ GPUParticles::EmitterData GPUParticles::BuildEmitterData(const EmitterDefinition
 		const float3 rotatedDirection = rotate(a_definition.direction);
 		const float directionLength = rotatedDirection.Length();
 		data.direction = directionLength > 1e-6f ? rotatedDirection / directionLength : a_definition.direction;
-		data.gravity = rotate(a_definition.gravity);
 	}
 	data.spawnRate = a_definition.spawnRate;
 	data.lifeMin = a_definition.lifeMin;
@@ -3357,7 +3495,8 @@ void GPUParticles::UpdateSlabMetaTable()
 	for (uint32_t i = 0; i < static_cast<uint32_t>(emitters.size()); ++i) {
 		const auto& e = emitters[i];
 		const uint32_t flags = GPUParticlesBatch::kSlabMetaFlagActive |
-			(EmitterOccluded(e) ? GPUParticlesBatch::kSlabMetaFlagOcclude : 0u);
+			(EmitterOccluded(e) ? GPUParticlesBatch::kSlabMetaFlagOcclude : 0u) |
+			(e.simulationSpace == EmitterDefinition::SimulationSpace::Local ? GPUParticlesBatch::kSlabMetaFlagLocalSpace : 0u);
 		uint32_t sidecarBase = GPUParticlesBatch::kSlabMetaNoSidecar;
 		if (e.renderMode == RenderMode::CrossBillboard) {
 			sidecarBase = e.crossAuxiliaryBase;
@@ -3374,7 +3513,8 @@ void GPUParticles::UpdateSlabMetaTable()
 
 	for (const auto& p : dynamicRenderParticipants) {
 		const uint32_t flags = (p.draining ? GPUParticlesBatch::kSlabMetaFlagDraining : GPUParticlesBatch::kSlabMetaFlagActive) |
-			(p.occlude ? GPUParticlesBatch::kSlabMetaFlagOcclude : 0u);
+			(p.occlude ? GPUParticlesBatch::kSlabMetaFlagOcclude : 0u) |
+			(p.localSpace ? GPUParticlesBatch::kSlabMetaFlagLocalSpace : 0u);
 		stampPages(p.slotBase, p.quota, p.globalInstanceId, p.renderMode, p.sidecarSlabBase, flags);
 	}
 
@@ -3989,7 +4129,7 @@ void GPUParticles::DrawSettings()
 
 		ImGui::Checkbox("Rotate direction with node", &attachRotateDirection);
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Apply the node's world rotation to the emitter's Direction and Gravity.");
+			ImGui::SetTooltip("Apply the node's world rotation to the emitter's Direction.");
 
 		ImGui::BeginDisabled(scanSelection < 0 || scanSelection >= static_cast<int>(scannedNodes.size()));
 		if (ImGui::Button("Attach selected emitter to selected node")) {
@@ -4381,6 +4521,46 @@ void GPUParticles::DrawSettings()
 		ImGui::Checkbox("Debug: tint particles magenta", &settings.DebugTintMagenta);
 		ImGui::Checkbox("Clip Probe (GPU position readout)", &clipProbeRequested);
 		ImGui::Checkbox("Measure On Screen (1 frame in 30)", &screenMeasureRequested);
+
+		ImGui::SeparatorText("Event Monitor (Anim / Mod)");
+		{
+			auto& nativeInputs = GPUParticlesNativeInputs::Inputs::Get();
+			bool captureEvents = nativeInputs.EventMonitorEnabled();
+			if (ImGui::Checkbox("Capture Anim / Mod Events", &captureEvents))
+				nativeInputs.SetEventMonitorEnabled(captureEvents);
+			ImGui::SameLine();
+			bool logToFile = nativeInputs.EventMonitorLogToFile();
+			if (ImGui::Checkbox("Log to file", &logToFile))
+				nativeInputs.SetEventMonitorLogToFile(logToFile);
+			ImGui::SameLine();
+			if (ImGui::Button("Clear##EventMonitor"))
+				nativeInputs.ClearObservedEvents();
+
+			static char eventFilterBuf[128]{};
+			ImGui::InputTextWithHint("Filter##EventMonitor", "e.g. dodge, swing, Mod:", eventFilterBuf, sizeof(eventFilterBuf));
+			const std::string filterLower = GPUParticlesBinder::ToLowerAscii(eventFilterBuf);
+
+			const auto events = nativeInputs.SnapshotObservedEvents();
+			if (ImGui::BeginChild("EventMonitorList", ImVec2(0.0f, 150.0f), true)) {
+				if (events.empty()) {
+					ImGui::TextDisabled(captureEvents ? "Waiting for Anim / Mod events..." : "Enable 'Capture Anim / Mod Events' to inspect live event names.");
+				} else {
+					for (size_t i = 0; i < events.size(); ++i) {
+						const auto& ev = events[i];
+						if (!filterLower.empty() &&
+							GPUParticlesBinder::ToLowerAscii(ev.triggerText).find(filterLower) == std::string::npos)
+							continue;
+						ImGui::PushID(static_cast<int>(i));
+						if (ImGui::SmallButton("Copy"))
+							ImGui::SetClipboardText(ev.triggerText.c_str());
+						ImGui::SameLine();
+						ImGui::Text("%s  (x%u, %s)", ev.triggerText.c_str(), ev.count, ev.fromPlayer ? "Player" : "Actor/Global");
+						ImGui::PopID();
+					}
+				}
+			}
+			ImGui::EndChild();
+		}
 
 	if (ImGui::CollapsingHeader(T(TKEY("volume_visibility_tests"), "Volume visibility tests"))) {
 		bool changed = ImGui::Checkbox(T(TKEY("volume_test_sprite_depth"), "Bypass sprite depth compatibility gate"), &volumeVisibilityTests.bypassSpriteDepth);
@@ -5995,6 +6175,11 @@ void GPUParticles::SetupResources()
 	slabMetaBuffer = nullptr;
 	slabMetaCapacity = 0;
 	slabMetaScratch.clear();
+	instancePoseBuffer = nullptr;
+	instancePoseCapacity = 0;
+	instancePoseScratch.clear();
+	depthCollision.Reset();
+	depthCollisionDemand = false;
 	sortWorkSpanBuffer = nullptr;
 	sortWorkSpanCapacity = 0;
 	// Frustum culling is disabled again (2026-10-18, docs/design/culling-indirect.md
@@ -6162,6 +6347,7 @@ void GPUParticles::ClearShaderCache()
 void GPUParticles::ApplyShaderCacheClear()
 {
 	meshSunShadow.reset();
+	depthCollision.Reset();
 	if (nativeContact) {
 		InvalidateNativeContact(true);
 		nativeContact->attempted = false;
@@ -6209,10 +6395,16 @@ void GPUParticles::ApplyShaderCacheClear()
 	renderVS = nullptr;
 	renderVSCulled = nullptr;
 	renderVSSorted = nullptr;
+	renderVSBatchedSlabs = nullptr;
 	renderPS = nullptr;
 	renderPSProbe = nullptr;
 	simulateCS = nullptr;
 	emitCS = nullptr;
+	clearSlabCS = nullptr;
+	emitBatchedCS = nullptr;
+	simulateBatchedCS = nullptr;
+	emitBatchedMeshCS = nullptr;
+	simulateBatchedMeshCS = nullptr;
 	cullCS = nullptr;
 	sortBuildCS = nullptr;
 	sortBuildBatchedCS = nullptr;
@@ -6779,8 +6971,8 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 			clearComputeState();
 			ID3D11UnorderedAccessView* views[] = { sortSlotBuffer->uav.get(), sortKeyBuffer->uav.get() };
 			context->CSSetUnorderedAccessViews(0, 2, views, nullptr);
-			ID3D11ShaderResourceView* inputs[] = { particleBuffer->srv.get(), sortWorkSpanBuffer->srv.get() };
-			context->CSSetShaderResources(0, 2, inputs);
+			ID3D11ShaderResourceView* inputs[] = { particleBuffer->srv.get(), sortWorkSpanBuffer->srv.get(), InstancePoseSRV() };
+			context->CSSetShaderResources(0, 3, inputs);
 			ID3D11Buffer* perFrameBuf = perFrameCB->CB();
 			ID3D11Buffer* batchedBuf = sortBatchedCB->CB();
 			context->CSSetConstantBuffers(1, 1, &perFrameBuf);
@@ -6900,7 +7092,8 @@ void GPUParticles::SortRenderGroup(const RenderGroup& a_group)
 				ID3D11Buffer* ribbonConstants[]{ribbonConsumer.configurations[definition.ribbonDense]->CB(),a_group.hasMesh?MeshSortRibbonOutputCB(emitterIndex):ribbonConsumer.outputs[definition.ribbonDense]->CB()};context->CSSetConstantBuffers(3,2,ribbonConstants);
 				context->CSSetShader(ribbonConsumer.sort.get(),nullptr,0);context->Dispatch(std::min(groups,1024u),(groups+1023u)/1024u,1);
 			}else{
-				ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get() };context->CSSetShaderResources(0, 1, particleViews);
+				ID3D11ShaderResourceView* particleViews[] = { particleBuffer->srv.get(), nullptr, InstancePoseSRV() };
+				context->CSSetShaderResources(0, 3, particleViews);
 				context->CSSetShader(sortBuildCS.get(), nullptr, 0);context->Dispatch(std::min(groups,1024u),(groups+1023u)/1024u,1);
 			}
 		}
@@ -7145,6 +7338,7 @@ void GPUParticles::CreateShaders()
 		renderVS = nullptr;
 		renderVSCulled = nullptr;
 		renderVSSorted = nullptr;
+		renderVSBatchedSlabs = nullptr;
 		renderPS = nullptr;
 		renderPSProbe = nullptr;
 		cullCS = nullptr;
@@ -7442,10 +7636,10 @@ bool GPUParticles::PrepareParticleUpdate()
 		return ribbonRuntime.available;
 	if (!particleBuffer || !deadListBuffer || !deadCountBuffer)
 		return false;
-	if (!simulateCS || !emitCS)
+	if (!simulateBatchedCS || !emitBatchedCS || !emitCS || !clearSlabCS)
 		CreateUpdateShaders();
 	CreateCrossShaders();
-	return simulateCS && emitCS;
+	return simulateBatchedCS && emitBatchedCS && emitCS && clearSlabCS;
 }
 
 void GPUParticles::SynchronizePausedSources()
@@ -7453,6 +7647,35 @@ void GPUParticles::SynchronizePausedSources()
 	for (auto& definition : emitters) {
 		definition.previousWorldPosition = ResolveWorldOrigin(definition);
 		definition.emitterInitialized = true;
+		definition.previousHostRotation = definition.attachNode ?
+			MatrixToUnitQuat(definition.attachNode->world.rotate) :
+			float4(0.0f, 0.0f, 0.0f, 1.0f);
+		definition.hasPreviousHostRotation = true;
+		definition.smoothedNodeVelocity = float3(0.0f, 0.0f, 0.0f);
+		definition.lastNodeIdentity = nullptr;
+	}
+	for (auto& rec : runtimeKernel.MutableInstances()) {
+		if (rec.state != GPUParticlesKernel::InstanceState::Active &&
+			rec.state != GPUParticlesKernel::InstanceState::Draining)
+			continue;
+		rec.smoothedNodeVelocity[0] = 0.0f;
+		rec.smoothedNodeVelocity[1] = 0.0f;
+		rec.smoothedNodeVelocity[2] = 0.0f;
+		rec.lastNodeIdentity = nullptr;
+		float3 pos{};
+		RE::NiMatrix3 rot{};
+		if (ResolveDynamicHostPosition(rec, pos, &rot)) {
+			rec.lastWorldPos[0] = pos.x;
+			rec.lastWorldPos[1] = pos.y;
+			rec.lastWorldPos[2] = pos.z;
+			rec.hasLastWorldPos = true;
+			const float4 q = MatrixToUnitQuat(rot);
+			rec.prevHostRotation[0] = q.x;
+			rec.prevHostRotation[1] = q.y;
+			rec.prevHostRotation[2] = q.z;
+			rec.prevHostRotation[3] = q.w;
+			rec.hasPrevHostRotation = true;
+		}
 	}
 }
 
@@ -7622,6 +7845,7 @@ void GPUParticles::BuildTransmittanceSurfaceDraws(GPUParticlesTransmittance::Inp
 		data.maxParticles = quota;
 		std::memcpy(draw.emitter.data(), &data, sizeof(data));
 		draw.constants.control = { emitterId, flags, static_cast<uint32_t>(instances), 0 };
+		draw.instancePoses = InstancePoseSRV();
 		input.surfaces.push_back(std::move(draw));
 	};
 	for (uint32_t index = 0; index < emitters.size(); ++index) {
@@ -8040,12 +8264,12 @@ void GPUParticles::InjectClusteredLights(
 		sceneLightInject.constants->Update(cb);
 
 		ID3D11Buffer* cbs[] = { sceneLightInject.constants->CB() };
-		ID3D11ShaderResourceView* srvs[] = { frameState.particles.get(), sceneLightInject.entries->srv.get() };
+		ID3D11ShaderResourceView* srvs[] = { frameState.particles.get(), sceneLightInject.entries->srv.get(), InstancePoseSRV() };
 		ID3D11UnorderedAccessView* uavs[] = { a_lightsUAV, a_totalCountUAV, sceneLightInject.owners->uav.get() };
 
 		context->CSSetShader(sceneLightInject.shader.get(), nullptr, 0);
 		context->CSSetConstantBuffers(0, 1, cbs);
-		context->CSSetShaderResources(0, 2, srvs);
+		context->CSSetShaderResources(0, 3, srvs);
 		context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
 
 		const uint32_t groups = (totalWorkItems + 63u) / 64u;
@@ -8058,8 +8282,8 @@ void GPUParticles::InjectClusteredLights(
 		context->CSSetShader(nullptr, nullptr, 0);
 		ID3D11Buffer* nullCB = nullptr;
 		context->CSSetConstantBuffers(0, 1, &nullCB);
-		ID3D11ShaderResourceView* nullSRVs[2]{};
-		context->CSSetShaderResources(0, 2, nullSRVs);
+		ID3D11ShaderResourceView* nullSRVs[3]{};
+		context->CSSetShaderResources(0, 3, nullSRVs);
 		ID3D11UnorderedAccessView* nullUAVs[3]{};
 		context->CSSetUnorderedAccessViews(0, 3, nullUAVs, nullptr);
 
@@ -8122,7 +8346,8 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 		const bool paused = globals::game::ui && globals::game::ui->GameIsPaused();
 		if (paused) GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 		if (nativeContact) ObserveNativeContactPause(paused);
-		const float simDt = paused ? 0.0f : (globals::game::deltaTime ? *globals::game::deltaTime : 0.0f);
+		const float simDt = (paused || !globals::game::deltaTime || !std::isfinite(*globals::game::deltaTime) || *globals::game::deltaTime <= 0.0f) ?
+			0.0f : std::min(*globals::game::deltaTime, 0.1f);
 		UpdateBinderForFrame(simDt, paused);
 		float focusPosArr[3]{};
 		const float* focusPosPtr = nullptr;
@@ -8156,8 +8381,11 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 				}
 			}
 		}
+		if (!paused && simDt > 0.0f) {
+			simTimeSeconds = std::fmod(simTimeSeconds + static_cast<double>(simDt), 4096.0);
+		}
 		updateTiming = {};
-		updateTiming.deltaTimeAndTime = float2(simDt, 0.0f);
+		updateTiming.deltaTimeAndTime = float2(simDt, static_cast<float>(simTimeSeconds));
 		updateTiming.frameIndex = frameIndex++;
 		perFrameCB->Update(updateTiming);
 		PrepareMeshFrame();
@@ -8191,14 +8419,15 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 				bool nativeVelocity = false;
 				if (!paused) {
 					nativeEvents = std::any_of(emitters.begin(), emitters.end(), [](const auto& emitter) {
-						return emitter.quota && emitter.burstCount && emitter.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None;
+						return emitter.quota && emitter.burstCount && static_cast<bool>(emitter.triggerEvent);
 					});
 					if (!nativeEvents && dynamicSuperblocks > 0) {
 						for (const auto& rec : runtimeKernel.Instances()) {
-							if (rec.state != GPUParticlesKernel::InstanceState::Active || rec.targetHandle == 0u)
+							if (rec.state != GPUParticlesKernel::InstanceState::Active)
 								continue;
 							for (const auto& emitter : emitters) {
-								if (emitter.name == rec.presetName && emitter.burstCount && emitter.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None) {
+								if (emitter.name == rec.presetName && emitter.burstCount && static_cast<bool>(emitter.triggerEvent) &&
+									(rec.targetHandle != 0u || emitter.triggerEvent.kind == GPUParticlesNativeInputs::TriggerEvent::ModEvent)) {
 									nativeEvents = true;
 									break;
 								}
@@ -8239,6 +8468,7 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 				GPUParticlesFrame::UpdateBindings bindings(globals::d3d::context,
 					{ particleBuffer->resource.get(), deadListBuffer->resource.get(), deadCountBuffer->resource.get(), crossStateBuffer ? crossStateBuffer->resource.get() : nullptr });
 				PrepareAndRunDynamicBatchedUpdate(globals::d3d::context, simDt, paused, pendingKernelClears, needKernelFullWipe, paused ? nullptr : &nativeUpdate);
+				UpdateSlabMetaTable();
 				if (paused) {
 					if (revokePausedContact && !PrepareNativeContactFrame(0.0f, true)) throw std::runtime_error("paused native collision range cannot be revoked");
 				} else {
@@ -8264,12 +8494,14 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 
 void GPUParticles::OnSceneReset()
 {
+	depthCollision.Invalidate();
 	OnBinderClear();
 	runtimeKernel.OnSceneReset();
 }
 
 void GPUParticles::OnMainMenuOpened()
 {
+	depthCollision.Invalidate();
 	OnBinderClear();
 	runtimeKernel.OnMainMenuOpened();
 }
@@ -9637,12 +9869,13 @@ void GPUParticles::Draw()
 		ID3D11Buffer* proxyCB = lightProxy.SampleConstantsCB();
 		context->VSSetConstantBuffers(9, 1, &proxyCB);
 		context->PSSetConstantBuffers(9, 1, &proxyCB);
-		ID3D11ShaderResourceView* vsSegCViews[3]{
+		ID3D11ShaderResourceView* vsSegCViews[4]{
 			frozenOk ? pointLighting.frozen.srvs[0] : nullptr,
 			frozenOk ? pointLighting.frozen.srvs[8] : nullptr,
-			frozenOk ? pointLighting.frozen.srvs[7] : nullptr
+			frozenOk ? pointLighting.frozen.srvs[7] : nullptr,
+			InstancePoseSRV()
 		};
-		context->VSSetShaderResources(16, 3, vsSegCViews);
+		context->VSSetShaderResources(16, 4, vsSegCViews);
 		const auto proxySrvs = lightProxy.ProxySRVs();
 		const auto localAtlasSrvs = lightProxy.LocalAtlasSRVs();
 		ID3D11ShaderResourceView* psProxyViews[4]{
@@ -10277,6 +10510,29 @@ void GPUParticles::Draw()
 					profiler->EndPass();
 				}
 			}
+		}
+
+		const bool drawPaused = globals::game::ui && globals::game::ui->GameIsPaused();
+		if (depthCollisionDemand && cameraResolvedThisFrame && haveViewport && !drawPaused) {
+			auto* playerCamera = RE::PlayerCamera::GetSingleton();
+			const bool isThirdPerson = playerCamera && !playerCamera->IsInFirstPerson();
+			const auto scene = GPUParticlesContact::CurrentScene();
+			depthCollision.CaptureEndOfDraw(
+				globals::d3d::device,
+				context,
+				Util::GetCurrentSceneDepthSRV(true),
+				viewport,
+				perFrame.cameraView,
+				perFrame.cameraProj,
+				perFrame.cameraViewProj,
+				(perFrame.padding0 & kPerFrameFlagTerrainViewProj) != 0,
+				float3(perFrame.cameraPosAdjust.x, perFrame.cameraPosAdjust.y, perFrame.cameraPosAdjust.z),
+				Util::GetCameraData(),
+				scene.epoch,
+				isThirdPerson,
+				drawPaused);
+		} else {
+			depthCollision.Invalidate();
 		}
 
 		// What the vertex shader computed, straight out of the pixel stage (see kClipProbeWords). The

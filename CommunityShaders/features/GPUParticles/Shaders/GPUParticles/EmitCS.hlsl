@@ -309,6 +309,7 @@ float3 GPUParticles_SampleShape(uint seed, uint spawnIndex)
 		shape.halfExtents = emitter.halfExtents;
 		shape.surfaceBias = emitter.surfaceBias;
 		shape.direction = emitter.direction;
+		shape.shapeOrientation = float4(0.0, 0.0, 0.0, 0.0);
 		offset = GPUParticles_SampleAnalyticShape(shape, seed);
 	}
 	return offset;

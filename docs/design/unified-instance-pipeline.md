@@ -367,8 +367,12 @@
    - 保留 `DIAGE` / `DIAGA` 诊断日志并彻底删除 `AdvanceParticles()`、`staticUpdatedByUnifiedBatch` 与 `IsUnifiedBatchedStaticEmitter`。
    - **实机验收增量包**：`CommunityShaders\build\ALL\GPUParticles-1-57-0-U5-PhaseD-RetireAdvanceParticles-Delta.zip`（`2` 文件，`5,996,411 B`，SHA-256 `08367FF0B7C2005D28CF03EA13047FCF8FA1CFCEF61632219C0038AB9DDD42AC`），用户实机验证符合预期，至此 **U5 两拍收口路线全部完成**。
 
-### 6.4 后续拓展待办：通用第三方 Mod 事件监听
+### 6.4 后续拓展：通用第三方 Mod 事件监听（✅ 已完成并于 2026-12-14 实机验收落档 `1-63-0 ~ 1-63-2`）
 
-- **背景**：当前 `TriggerEvent` 仅支持编译期枚举（`None | SpellCast | HitDealt | HitReceived`），依赖 Skyrim 原生 `TESSpellCastEvent` / `TESHitEvent`。若要响应其他 Mod 添加的自定义事件（例如 TK Dodge RE / DMCO / TUDM / MCO 等闪避与战斗动作 Mod 触发的 `dodge`），无需针对具体 Mod 写专属补丁，应接入引擎通用广播通道：
-  1. **动画图事件通道（`RE::BSTEventSink<RE::BSAnimationGraphEvent>`）**：按 `event->tag` 字符串匹配（如 `Anim:TKDodgeStart`、`Anim:MCO_DodgeOpen`），覆盖绝大多数闪避、格挡、挥砍等动作 Mod；
-  2. **SKSE 自定义事件通道（`SKSE::ModCallbackEvent`）**：按 `SendModEvent` 事件名字符串匹配（如 `Mod:<EventName>`），覆盖纯脚本/系统类 Mod。
+- **背景与实现**：早期 `TriggerEvent` 仅支持编译期枚举（`None | SpellCast | HitDealt | HitReceived`），依赖 Skyrim 原生 `TESSpellCastEvent` / `TESHitEvent`。为响应其他 Mod 添加的自定义事件（例如 TK Dodge RE / DMCO / TUDM / MCO 等闪避与战斗动作 Mod 触发的 `dodge`），无需针对具体 Mod 写专属补丁，已于 `1-63-0` 接入引擎通用广播通道：
+  1. **动画图事件通道（`RE::BSTEventSink<RE::BSAnimationGraphEvent>`）**：按 `event->tag` 字符串大小写无关 FNV-1a 哈希匹配（`TriggerEvent = Anim:<Tag>`，如 `Anim:TKDodgeStart`、`Anim:MCO_DodgeOpen`），支持玩家及动态/静态附着 NPC（`EnsureActorAnimEventSink` 按需挂载）；
+  2. **SKSE 自定义事件通道（`SKSE::ModCallbackEvent`）**：按 `SendModEvent` 事件名匹配（`TriggerEvent = Mod:<EventName>`），同时支持全局广播（`sender == nullptr`）与针对特定发送方宿主过滤。
+- **实机验收增量包**：`CommunityShaders\build\ALL\GPUParticles-1-63-0-GenericModEvents-Delta.zip`（`2` 文件，`5,997,000 B`，SHA-256 `043450335A04B6DC9E4580519AB65DF796C6E79019290D484410B56772852AE1`），用户实机确认 `Anim:WeaponSwing` 与 `SpellCast` 均符合预期。
+- **实机事件调试面板与启动崩溃修复（`1-63-1 ~ 1-63-2`）**：
+  - `1-63-1`：在 `Debug & Diagnostics` 折叠栏新增 `Event Monitor (Anim / Mod)` 实时事件捕获面板（`Capture Anim / Mod Events`、`Log to file`、`Clear`、`Filter`、`Copy`），方便作者直接查看第三方 Mod 实际派发的 `Anim:` / `Mod:` 事件名（增量包 `CommunityShaders\build\ALL\GPUParticles-1-63-1-EventMonitor-Delta.zip`，`2` 文件，`6,027,194 B`，SHA-256 `B927E6E8CC57D0FFA006388FD0253A593BA35840019E66B61FF06BD0FE6B576F`）。
+  - `1-63-2`：修复主菜单加载前启动 CTD（`dmenu.dll` 派发 `"dmenu_updateSettings"` `SKSE::ModCallbackEvent` 时传入无效 `event->sender = 0x8` 导致解引用崩溃）：`ProcessEvent(const SKSE::ModCallbackEvent*, ...)` 移除对 `event->sender` 的解引用（统一传入 `fromPlayer = false`、`senderKey = 0u`）。增量包 `CommunityShaders\build\ALL\GPUParticles-1-63-2-ModEventCrashFix-Delta.zip`（`2` 文件，`6,027,155 B`，SHA-256 `9CCA452862B20ADB32B3EF8F029195A2E4A742D708D9DABF1894539091E069A1`），用户实机确认第三方 Mod 事件亦可正常触发。

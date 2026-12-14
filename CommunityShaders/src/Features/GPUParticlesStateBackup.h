@@ -30,12 +30,12 @@ namespace GPUParticlesUtil
 	public:
 		// Vertex stage: b0 is the emitter block, b1 the per frame block; t0 is the
 		// particle buffer, t1 the sorted list, t2 the emitter render data, t3 T5 bounce centers.
-		// b9 / t16..t18 hold the shared LightProxy / VertexDirect Seg C exception slots.
+		// b9 / t16..t19 hold the shared LightProxy / VertexDirect Seg C / InstancePoses slots.
 		static constexpr UINT kVertexConstantBufferCount = 2;
 		static constexpr UINT kVertexShaderResourceCount = 4;
 		static constexpr UINT kVertexProxyConstantBufferIndex = 9;
 		static constexpr UINT kVertexProxyShaderResourceFirst = 16;
-		static constexpr UINT kVertexProxyShaderResourceCount = 3;
+		static constexpr UINT kVertexProxyShaderResourceCount = 4;
 
 		// Pixel stage: b12 is the engine's per frame block, whose DynamicResolution
 		// parameters the temporal AA shader reads for its UVs; t16 and t17 sit past

@@ -76,16 +76,31 @@ cbuffer EmitBatchedCB : register(b0)
 
 	GPUParticles_AnalyticShapeParams shape;
 	shape.shapeType = inst.shapeParams.x;
-	shape.shapeMode = inst.shapeParams.y;
+	shape.shapeMode = inst.shapeParams.y & 0xFFFFu;
 	shape.radius = inst.positionAndRadius.w;
 	shape.shapeHeight = inst.lifeAndShapeBias.w;
 	shape.halfExtents = inst.halfExtentsAndJitter.xyz;
 	shape.surfaceBias = inst.lifeAndShapeBias.z;
 	shape.direction = inst.directionAndSpeedMin.xyz;
+	shape.shapeOrientation = inst.shapeOrientation;
+
+	float3 shapeNormalWS = float3(0.0f, 0.0f, 1.0f);
+	float3 worldOffset = GPUParticles_SampleAnalyticShapeWithNormal(shape, seed, shapeNormalWS);
+	uint velMode = (inst.shapeParams.y >> GPUPARTICLES_VELOCITY_MODE_SHIFT) & GPUPARTICLES_VELOCITY_MODE_MASK;
+	float3 launchAxis = inst.directionAndSpeedMin.xyz;
+	if (velMode == GPUPARTICLES_VELOCITY_RADIAL) {
+		float lenSq = dot(worldOffset, worldOffset);
+		if (lenSq > 1e-12f)
+			launchAxis = worldOffset * rsqrt(lenSq);
+	} else if (velMode == GPUPARTICLES_VELOCITY_SHAPE_NORMAL) {
+		float lenSq = dot(shapeNormalWS, shapeNormalWS);
+		if (lenSq > 1e-12f)
+			launchAxis = shapeNormalWS * rsqrt(lenSq);
+	}
 
 	GPUParticles_BirthParams birth;
-	birth.position = origin + GPUParticles_SampleAnalyticShape(shape, seed);
-	birth.spawnAxis = inst.directionAndSpeedMin.xyz;
+	birth.position = origin + worldOffset;
+	birth.spawnAxis = launchAxis;
 	birth.spread = inst.prevPositionAndSpread.w;
 	birth.speedMin = inst.directionAndSpeedMin.w;
 	birth.speedMax = inst.gravityAndSpeedMax.w;

@@ -14,26 +14,78 @@
 
 namespace GPUParticlesNativeInputs
 {
-	enum class TriggerEvent : uint8_t { None, SpellCast, HitDealt, HitReceived };
+	enum class TriggerEvent : uint8_t { None, SpellCast, HitDealt, HitReceived, AnimEvent, ModEvent };
+
+	[[nodiscard]] constexpr uint64_t HashTagLower(std::string_view text) noexcept
+	{
+		uint64_t hash = 14695981039346656037ull;
+		for (char c : text) {
+			const uint8_t lc = static_cast<uint8_t>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+			hash ^= lc;
+			hash *= 1099511628211ull;
+		}
+		return hash;
+	}
+
+	struct TriggerSpec
+	{
+		TriggerEvent kind = TriggerEvent::None;
+		uint64_t tagHash = 0u;
+
+		explicit operator bool() const noexcept { return kind != TriggerEvent::None; }
+		bool operator==(const TriggerSpec&) const = default;
+	};
 
 	/** @brief Missing text is None; invalid explicit text is distinguishable from None. */
-	[[nodiscard]] inline std::optional<TriggerEvent> ParseTriggerEvent(const char* text) noexcept
+	[[nodiscard]] inline std::optional<TriggerSpec> ParseTriggerSpec(const char* text) noexcept
 	{
-		if (!text) return TriggerEvent::None;
+		if (!text) return TriggerSpec{};
 		std::string_view value(text);
+		if (const auto semi = value.find(';'); semi != std::string_view::npos)
+			value = value.substr(0, semi);
+		if (const auto hash = value.find('#'); hash != std::string_view::npos)
+			value = value.substr(0, hash);
 		constexpr std::string_view whitespace = " \t\r\n\f\v";
 		const auto first = value.find_first_not_of(whitespace);
 		if (first == std::string_view::npos) return std::nullopt;
 		value = value.substr(first, value.find_last_not_of(whitespace) - first + 1);
 		const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
 		const auto equal = [&](std::string_view expected) {
-			return std::equal(value.begin(), value.end(), expected.begin(), expected.end(),
-				[&](char actual, char wanted) { return lower(actual) == wanted; });
+			return value.size() == expected.size() &&
+			       std::equal(value.begin(), value.end(), expected.begin(), expected.end(),
+			           [&](char actual, char wanted) { return lower(actual) == wanted; });
 		};
-		if (equal("none")) return TriggerEvent::None;
-		if (equal("spellcast")) return TriggerEvent::SpellCast;
-		if (equal("hitdealt")) return TriggerEvent::HitDealt;
-		if (equal("hitreceived")) return TriggerEvent::HitReceived;
+		const auto startsWithIgnoreCase = [&](std::string_view prefix) {
+			return value.size() > prefix.size() &&
+			       std::equal(prefix.begin(), prefix.end(), value.begin(),
+			           [&](char wanted, char actual) { return lower(actual) == wanted; });
+		};
+		if (equal("none")) return TriggerSpec{ TriggerEvent::None, 0u };
+		if (equal("spellcast")) return TriggerSpec{ TriggerEvent::SpellCast, 0u };
+		if (equal("hitdealt")) return TriggerSpec{ TriggerEvent::HitDealt, 0u };
+		if (equal("hitreceived")) return TriggerSpec{ TriggerEvent::HitReceived, 0u };
+		if (startsWithIgnoreCase("anim:")) {
+			auto tag = value.substr(5);
+			const auto tFirst = tag.find_first_not_of(whitespace);
+			if (tFirst == std::string_view::npos) return std::nullopt;
+			tag = tag.substr(tFirst, tag.find_last_not_of(whitespace) - tFirst + 1);
+			return TriggerSpec{ TriggerEvent::AnimEvent, HashTagLower(tag) };
+		}
+		if (startsWithIgnoreCase("mod:")) {
+			auto tag = value.substr(4);
+			const auto tFirst = tag.find_first_not_of(whitespace);
+			if (tFirst == std::string_view::npos) return std::nullopt;
+			tag = tag.substr(tFirst, tag.find_last_not_of(whitespace) - tFirst + 1);
+			return TriggerSpec{ TriggerEvent::ModEvent, HashTagLower(tag) };
+		}
+		return std::nullopt;
+	}
+
+	/** @brief Backward-compatible wrapper for legacy TriggerEvent callers. */
+	[[nodiscard]] inline std::optional<TriggerEvent> ParseTriggerEvent(const char* text) noexcept
+	{
+		if (const auto spec = ParseTriggerSpec(text))
+			return spec->kind;
 		return std::nullopt;
 	}
 
@@ -75,9 +127,10 @@ namespace GPUParticlesNativeInputs
 
 		struct Notice
 		{
-			enum class Kind : uint8_t { SpellCast, Hit };
+			enum class Kind : uint8_t { SpellCast, Hit, AnimEvent, ModEvent };
 			Kind kind{};
 			SourceKey cause{}, target{};
+			uint64_t tagHash{};
 
 			[[nodiscard]] SourceKey Key(TriggerEvent trigger) const noexcept
 			{
@@ -85,7 +138,21 @@ namespace GPUParticlesNativeInputs
 				case TriggerEvent::SpellCast: return kind == Kind::SpellCast ? cause : 0;
 				case TriggerEvent::HitDealt: return kind == Kind::Hit ? cause : 0;
 				case TriggerEvent::HitReceived: return kind == Kind::Hit ? target : 0;
+				case TriggerEvent::AnimEvent: return kind == Kind::AnimEvent ? cause : 0;
+				case TriggerEvent::ModEvent: return kind == Kind::ModEvent ? cause : 0;
 				default: return 0;
+				}
+			}
+
+			[[nodiscard]] bool Matches(TriggerSpec spec, SourceKey source) const noexcept
+			{
+				switch (spec.kind) {
+				case TriggerEvent::SpellCast: return kind == Kind::SpellCast && source != 0 && cause == source;
+				case TriggerEvent::HitDealt: return kind == Kind::Hit && source != 0 && cause == source;
+				case TriggerEvent::HitReceived: return kind == Kind::Hit && source != 0 && target == source;
+				case TriggerEvent::AnimEvent: return kind == Kind::AnimEvent && source != 0 && cause == source && tagHash == spec.tagHash;
+				case TriggerEvent::ModEvent: return kind == Kind::ModEvent && tagHash == spec.tagHash && (cause == 0 || (source != 0 && cause == source));
+				default: return false;
 				}
 			}
 		};
@@ -101,12 +168,18 @@ namespace GPUParticlesNativeInputs
 				std::array<Notice, Capacity> notices{};
 				size_t size{};
 
+				[[nodiscard]] uint32_t Count(TriggerSpec spec, SourceKey source) const noexcept
+				{
+					if (!spec) return 0;
+					if (spec.kind != TriggerEvent::ModEvent && source == 0) return 0;
+					uint32_t count = 0;
+					for (size_t index = 0; index < size; ++index) count += notices[index].Matches(spec, source);
+					return count;
+				}
+
 				[[nodiscard]] uint32_t Count(TriggerEvent trigger, SourceKey source) const noexcept
 				{
-					if (trigger == TriggerEvent::None || source == 0) return 0;
-					uint32_t count = 0;
-					for (size_t index = 0; index < size; ++index) count += notices[index].Key(trigger) == source;
-					return count;
+					return Count(TriggerSpec{ trigger, 0u }, source);
 				}
 			};
 

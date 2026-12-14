@@ -72,6 +72,7 @@ namespace GPUParticlesTransmittance
 		SurfaceKind kind = SurfaceKind::Billboard;
 		std::array<std::byte, 304> emitter{};
 		std::array<ID3D11ShaderResourceView*, 16> views{};  // Borrowed VS slots for this render-thread submission.
+		ID3D11ShaderResourceView* instancePoses = nullptr;  // Borrowed VS t19 for Local SimulationSpace.
 		DirectX::XMUINT4 geometry{}, ribbonPublication{};
 		SurfaceConstants constants;
 		ID3D11ShaderResourceView* opticalDepthOverride = nullptr;  // Borrowed PS t22; null uses Identity::views[7].

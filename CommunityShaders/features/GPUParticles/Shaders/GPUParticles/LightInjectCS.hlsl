@@ -1,5 +1,6 @@
 #include "GPUParticles/GPUParticles.hlsli"
 #include "GPUParticles/ParticleSceneLightContract.hlsli"
+#include "GPUParticles/InstancePose.hlsli"
 #include "LightLimitFix/Common.hlsli"
 
 // GPU-only per-particle clustered light injection (F3 Phase 2).
@@ -27,6 +28,7 @@ cbuffer SceneLightInjectCB : register(b0)
 
 StructuredBuffer<ParticleData> Particles : register(t0);
 StructuredBuffer<SceneLightEmitterEntry> Entries : register(t1);
+StructuredBuffer<GPUParticles_InstancePose> GPUParticles_InstancePoses : register(t2);
 
 RWStructuredBuffer<Light> OutLights : register(u0);
 RWStructuredBuffer<uint> OutTotalLightCount : register(u1);
@@ -72,7 +74,12 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 	if (p.maxLife <= 0.0f || p.life >= p.maxLife || p.size <= 0.0f)
 		return;
 
-	const float3 relPos = p.position - EyePositionAndFadeStartSq.xyz;
+	float3 worldPos = p.position;
+	GPUParticles_InstancePose pose;
+	if (GPUParticles_LoadLocalPose(p.emitterIndex, GPUParticles_InstancePoses, pose))
+		worldPos = GPUParticles_TransformPointToWorld(worldPos, pose);
+
+	const float3 relPos = worldPos - EyePositionAndFadeStartSq.xyz;
 	if (!all(isfinite(relPos)))
 		return;
 

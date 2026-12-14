@@ -56,8 +56,12 @@
 - **`InstanceSimData` 扩展与着色器实现**：
   - `[Forces]` 新增 `Drag`（指数阻尼 `vel *= exp(-drag * dt)`）、`AxialAccel`（`length(vel) > 1e-4` 时 `vel += normalize(vel) * axialAccel * dt`）、`TurbulenceStrength` / `TurbulenceFreq`（3D 解析梯度 Curl Noise，仅 `TurbulenceStrength > 0` 时进入，零采样/零显存），以及可选 `WindScale`（配合全局 `worldWind`）。
   - 扩展 `InstanceSimData` 尾部 `float4 forceParams`（并同步更新 `tools/gpuparticles-regression/` 中镜像该结构的 WARP 探针）。
-- **双后端契约防漂移**：
-  - `GPUParticlesContactRuntime.h` 的 CPU 步进同步支持 `Drag` 与 `AxialAccel`（各 3 行，保证碰撞粒子行为一致）；`Turbulence` 若首期仅在 GPU 侧实现，必须在配置加载期/文档中明确标出对 `SurfaceContact` 的边界。
+- **双后端契约防漂移（`1-58-1` 消除 `[Collision]` 与 `Turbulence` 互斥）**：
+  - `SimulateBatchedCS.hlsl` 与 `GPUParticlesContactCore.h` 统一升级为**解析导数五次（$C^1$）3D Value Noise Curl Noise**，配合**整数晶格 PCG Hash**（`int3 cell = (int3)floor(p)`）：
+    - 单粒子从 6 点有限差分 144 次浮点哈希降至 `3 × 8 = 24` 次整数哈希（-83% 计算量），消除大世界坐标浮点尾数条纹与负坐标 `frac` 差异，使 CPU / GPU 逐 bit 可比；
+    - 采用五次平滑曲线 $u(f)=f^3(f(6f-15)+10)$、导数 $u'(f)=30f^2(f-1)^2$，梯度乘以值域缩放系数 `2.0`，且在噪波空间 $q = p \cdot \text{freq} + (0,0,0.5t)$ 直接求旋度，保证 `TurbulenceStrength` 与 `TurbulenceFreq` 正交。
+  - **统一力场积分顺序**：GPU 与 CPU Contact 统一先汇总外力再施加阻尼：`gravity → axialAccel → turbulence → exp(-drag * dt) → pos += vel * dt`，避免高阻尼或累积 `dt` 下湍流单帧过冲。
+  - **POD 打包与零跨线程读**：`GPUParticlesContactCore.h::Step()` 将力场参数收拢为 `struct Forces`，`Work::Begin(..., totalTime)` 在提交时快照 `simTimeSeconds`；同步删掉 `LoadEmitterIni` 中的 `TurbulenceStrength is GPU-simulation-only` 警告，并在 `tools/gpuparticles-regression/` 补 CPU vs GPU 解析 Curl Noise 对齐断言。
 
 ### P1：`NodeDelta` 运动学速度源（纯 CPU，零 HLSL 改动）
 
@@ -91,14 +95,36 @@
   - **消费端统一升维**：为 `SortBuildCS`、`RenderVS`、`CrossRenderVS`、`MeshRenderVS`、`LightInjectCS`、`L4` 等消费者统一规划 2 个新 SRV 槽（同步补齐 `GPUParticlesStateBackup.h`）与 `GPUParticles_ToWorldPos` helper，并同步变换 `CrossBillboard` / `Mesh` / `VelocityAligned` 的速度与姿态四元数。
   - **Fail-Loud 边界**：`CpuNativePick`（世界碰撞）、`ParticleChain` Ribbon（世界轨迹）与初期 `Volume` 在加载期检测到 `SimulationSpace = Local` 时显式告警并回退 `World`。
 
+### 3.6 中期专题备忘：分层碰撞与显式 opt-in GPU `Depth` 碰撞
+
+遵循 [`AGENTS.md §4.1`](../../AGENTS.md#L114)（不把屏幕深度反推当默认方案），`[Collision] Backend` 默认保持 `NativePick`（高精度 Havok 射线碰撞），并保留如下显式 opt-in GPU 海量碰撞专题约束（不与当前 P0 混做）：
+
+- **显式分层入口**：`[Collision] Backend = NativePick | Depth`（默认 `NativePick`），并可将 `CollisionOverflowPolicy::DowngradeToGpu` 升级为在 Tier-1 1024 槽满载时无缝降级至 GPU `Depth` 碰撞，而非退回无碰撞粒子。
+- **按需半分辨率预线性化 CS**：避免在 `SimulateBatchedCS` 内直接 `CopyResource`（Terrain Blending 开启时 `t17` 为 `R16_UNORM`，关闭时为 `R24G8_TYPELESS` 且与 `mainDSV` 绑定冲突）；改为在 `Draw()` 末尾已解绑 `mainDSV` 且**本帧存在至少 1 个 `Depth` 碰撞或溢出降级实例时**，按当前 DRS 视口派发半分辨率 CS 线性化写入私有 `R16_FLOAT` / `R32_FLOAT` `prevLinearDepth`（无需求时零开销）。
+- **命中分支 5-tap 边保持法线重建**：仅在判定穿透命中的 `<1%` 粒子分支内，对左右、上下各采一点取最小深度差一侧重建世界法线，避免 3-tap 前向差分在前景柱子/角色剪影边缘朝玩家脸上乱弹。
+- **配额隔离与历史失效闸门**：配置 `Backend = Depth` 的发射器在 `LoadEmitters()` 中绝不分配 `nativeContactSlots` 或标为 `CpuNativePick`；投影使用相机相对坐标 `(pos - prevCameraPosAdjust)` 乘 `prevViewProj`，并在切场景、1P/3P 切视角、暂停恢复、相机瞬移 Cut 与分辨率变化时置 `prevDepthValid = false`（首帧跳过深度碰撞）。
+
 ---
 
 ## 4. 阶段总览与状态
 
 | 阶段 | 核心内容 | 改动范围 | 显存增量 | 当前状态 |
 |---|---|---|---|---|
-| **P0a** | 砍掉 `Gravity` 旋转耦合，对齐 Tooltip/注释 | 仅 CPU（`ControlPlane` / `GPUParticles.cpp/.h`） | 0 B | 📋 待实施 |
-| **P0b** | `simTimeSeconds` + `Drag` / `AxialAccel` / `Turbulence`（+ Contact 同步 `Drag`/`AxialAccel`） | `InstanceSimData` + `SimulateBatched*CS` + `ContactRuntime` + WARP 探针 | ~8 KB | 📋 待实施 |
-| **P1** | `NodeDelta` 运动学速度源（指针身份重置 + 暂停清零 + 双后端提交） | 仅 CPU（`ControlPlane` / `ContactRuntime` / `SynchronizePausedSources`） | 0 B | 📋 待实施 |
-| **P2** | `[Shape] Rotation` + `VelocityMode`（同步透传或 Fail-Loud） | `InstanceSimData` + `EmitCommon.hlsli` + `dispatchDedicatedEmit` / `BirthInput` | ~4 KB | 📋 待实施 |
-| **P3** | `SimulationSpace = World \| Local`（前置 `SlabMetaTable` 上传 + `InstancePoseBuffer` + 全消费者升维） | 帧更新前移 + `GPUParticlesStateBackup` + 模拟/排序/渲染/光照着色器 | ~16–32 KB | 📋 待实施 |
+| **P0a** | 砍掉 `Gravity` 旋转耦合，对齐 Tooltip/注释 | 仅 CPU（`ControlPlane` / `GPUParticles.cpp/.h`） | 0 B | ✅ 已完成并于 2026-12-13 实机验收落档（`1-58-0`） |
+| **P0b** | `simTimeSeconds` + `Drag` / `AxialAccel` / 解析五次 Curl Noise `Turbulence`（GPU & CPU Contact 100% 对等） | `InstanceSimData` + `SimulateBatched*CS` + `ContactCore/Pipeline/Runtime` + WARP 探针 | ~8 KB | ✅ 已完成并于 2026-12-13 实机验收落档（`1-58-0` ~ `1-58-1`） |
+| **P1** | `NodeDelta` 运动学速度源（指针身份重置 + 暂停清零 + 双后端提交） | 仅 CPU（`ControlPlane` / `ContactRuntime` / `SynchronizePausedSources`） | 0 B | ✅ 已完成并于 2026-12-13 实机验收落档（`1-59-0`） |
+| **P2** | `[Shape] Rotation` + `VelocityMode`（同步透传或 Fail-Loud） | `InstanceSimData` + `EmitCommon.hlsli` + `dispatchDedicatedEmit` / `BirthInput` | ~4 KB | ✅ 已完成并于 2026-12-13 实机验收落档（`1-60-0`） |
+| **P3** | `SimulationSpace = World \| Local`（前置 `SlabMetaTable` 上传 + `InstancePoseBuffer` + 全消费者升维） | 帧更新前移 + `GPUParticlesStateBackup` + 模拟/排序/渲染/光照着色器 | ~16–32 KB | ✅ 已完成并于 2026-12-14 实机验收落档（`1-61-0`） |
+| **分层碰撞** | 显式 opt-in GPU `Depth` 碰撞（半分辨率 `prevLinearDepth` + 5-tap 法线 + `DowngradeToGpu`） | `SimulateBatched*CS` + `Draw()` 末尾拷贝 + `LoadEmitters` 隔离 | ~1–2 MB（按需） | ✅ 已完成并于 2026-12-14 实机验收落档（`1-62-0`） |
+
+- **P0a + P0b 实机验收落档（2026-12-13）**：
+  - `1-58-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-58-0-P0-Dynamics-Delta.zip`（`4` 文件，`5,985,992 B`，SHA-256 `A7F12AEBED2F7AAC88B63B78511B90C4F33390F5180C35FB4E4EF97C5A98740A`）；
+  - `1-58-1` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-58-1-P0b-CurlParity-Fixes-Delta.zip`（`3` 文件，`6,010,045 B`，SHA-256 `B29397BCDF24518874706665FCBE6AA70C44BD733422CB1B8E9683ACE7A97DF`），合入整数晶格 PCG Hash 解析五次 Curl Noise（CPU/GPU 对等）、负 `AxialAccel` 钳零刹停、`[Forces]` `isfinite` 校验、`simDt` `0.1f` 尖峰上限、`ApplyShaderCacheClear` 6 个 Batched 着色器补清及动态 Contact `TriggerEvent` 飞行期暂存；四套 WARP 探针与用户实机验证均符合预期。
+- **P1 实机验收落档（2026-12-13）**：
+  - `1-59-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-59-0-P1-NodeDeltaVelocity-Delta.zip`（`2` 文件，`6,009,491 B`，SHA-256 `2C5A2DCBA11FE6DC58032AAB6FB1078FC869DCF88EA7907C50865734303AC5B7`）；三套 WARP 探针与用户实机验证均符合预期。
+- **P2 实机验收落档（2026-12-13）**：
+  - `1-60-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-60-0-P2-ShapeRotation-VelocityMode-Delta.zip`（`6` 文件，`6,026,096 B`，SHA-256 `B170A0E6484FB9CD9D494CFB7AEF5519E7F05802C6851527CC790A92C7DDCE6C`）；四套 WARP 探针通过，用户实机确认竖直圆柱 `VelocityMode = ShapeNormal` 与独立旋转长方体（`Rotation = 0, 45, 0` + `Direction = 0, 0, 1`）均符合预期（`Cylinder`/`Cone` 下 `VelocityMode = Radial` 沿发射器锚点 `(0,0,0)` 辐射，底面粒子水平外射，暂维持锚点语义，后续如有需要再单列几何中心选项）。
+- **P3 实机验收落档（2026-12-14）**：
+  - `1-61-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-61-0-P3-LocalSimulationSpace-Delta.zip`（`13` 文件，`6,050,749 B`，SHA-256 `E01D0635BA9354F8F0071BFF827737830528D8012D3476193D5D47CE345FF03F`）；四套 WARP 探针（含 `LocalSimulationSpace` 世界空间 AABB 归约与排序分桶断言）通过，用户实机确认 `SimulationSpace = Local` 下存活粒子刚体跟随右手平移旋转且世界重力保持竖直向下、`[Collision]`/`Ribbon`/`Volume` 显式告警回退 `World` 且不崩溃、以及 `EmitLight`/`LocalAtlas` 点光与代理区实时跟随均符合预期。
+- **分层碰撞与显式 opt-in GPU `Depth` 碰撞实机验收落档（2026-12-14）**：
+  - `1-62-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-62-0-TieredDepthCollision-Delta.zip`（`5` 文件，`6,003,800 B`，SHA-256 `5CEC07DDBD54E13255A5719AA12F1D0326309EC375E86C450251F1ECC72F0518`）；四套 WARP 探针（含 `DepthCollisionPrepareCS` 半分辨率线性化、`Bounce` 5-tap 法线、`Kill` 死亡回收与 `Thickness` 穿透防误弹断言）通过，用户实机验证符合预期。

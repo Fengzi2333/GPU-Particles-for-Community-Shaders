@@ -163,7 +163,7 @@ namespace GPUParticlesMesh::Motion
 
         /** @brief After ALL successful Opaque surface draws, captures static + dynamic chunks in 1 Dispatch. */
         bool CaptureBatched(ID3D11DeviceContext* context, std::span<const CaptureChunk> chunks, Identity identity,
-            ID3D11ShaderResourceView* currentRenderData = nullptr) noexcept
+            ID3D11ShaderResourceView* currentRenderData = nullptr, ID3D11ShaderResourceView* instancePoses = nullptr) noexcept
         {
             try {
                 RequireReady(context, identity);
@@ -187,11 +187,11 @@ namespace GPUParticlesMesh::Motion
                     captureConstants_->Update(value);
                     Point("bind.capture", static_cast<uint32_t>(chunks.size()));
                     GPUParticlesRibbon::ProducerBindings bindings(context, WritableResources());
-                    const std::array<ID3D11ShaderResourceView*, 5> inputs{
-                        readViews_[0].get(), readViews_[1].get(), readViews_[2].get(), readViews_[3].get(), captureChunks_->srv.get() };
+                    const std::array<ID3D11ShaderResourceView*, 6> inputs{
+                        readViews_[0].get(), readViews_[1].get(), readViews_[2].get(), readViews_[3].get(), captureChunks_->srv.get(), instancePoses };
                     ID3D11Buffer* constants = captureConstants_->CB();
                     ID3D11UnorderedAccessView* output = history_->uav.get();
-                    context->CSSetShaderResources(0, 5, inputs.data());
+                    context->CSSetShaderResources(0, 6, inputs.data());
                     context->CSSetConstantBuffers(0, 1, &constants);
                     context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
                     context->CSSetShader(capture_.get(), nullptr, 0);

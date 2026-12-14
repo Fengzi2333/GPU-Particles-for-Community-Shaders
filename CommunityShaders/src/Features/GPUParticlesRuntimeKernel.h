@@ -992,6 +992,10 @@ namespace GPUParticlesKernel
 		EmissionClockState emissionClock{};
 		float lastWorldPos[3] = { 0.0f, 0.0f, 0.0f };
 		bool hasLastWorldPos = false;
+		float prevHostRotation[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		bool hasPrevHostRotation = false;
+		float smoothedNodeVelocity[3] = { 0.0f, 0.0f, 0.0f };
+		const void* lastNodeIdentity = nullptr;
 
 		[[nodiscard]] uint32_t EffectiveQuota() const noexcept
 		{

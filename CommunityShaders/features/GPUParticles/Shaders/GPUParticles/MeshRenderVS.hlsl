@@ -93,6 +93,14 @@ MeshRenderOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_Instance
     if (!MeshStateIndex(slot,count,config,stateIndex)) return empty;
     MeshState state=MeshStates[stateIndex]; float4 orientation;
     if ((state.valid&1u)==0u || !MeshUnitQuaternion(MeshFinalOrientation(state,config),orientation)) return empty;
+    float3 particleCenterWS = particle.position;
+    float3 motionVelocityWS = particle.velocity;
+    GPUParticles_InstancePose meshPose;
+    if (GPUParticles_LoadLocalPose(particle.emitterIndex, GPUParticles_InstancePoses, meshPose)) {
+        particleCenterWS = GPUParticles_TransformPointToWorld(particle.position, meshPose);
+        orientation = normalize(GPUParticles_PoseQuatMul(meshPose.curRot, orientation));
+        motionVelocityWS = GPUParticles_LocalMotionVelocityWS(particle.position, particle.velocity, meshPose, GPUParticles_DeltaTimeAndTime.x);
+    }
     MeshTriangles.GetDimensions(count,stride);
     uint meshFaceIndex=draw.x+reference.y;
     if (meshFaceIndex>=count) return empty;
@@ -115,7 +123,7 @@ MeshRenderOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_Instance
     tangent=normalize(tangent);
     float determinant=sign(scale.x)*sign(scale.y)*sign(scale.z);
     MeshRenderOutput result=(MeshRenderOutput)0;
-    result.positionWS=particle.position+MeshRenderVertexExtent(vertex,scale,orientation);
+    result.positionWS=particleCenterWS+MeshRenderVertexExtent(vertex,scale,orientation);
     result.cameraWS=GPUParticles_CameraPosAdjust.xyz;
     result.viewPos=mul(GPUParticles_CameraView,float4(result.positionWS-result.cameraWS,1)).xyz;
     result.positionCS=mul(GPUParticles_CameraProj,float4(result.viewPos,1));
@@ -127,8 +135,8 @@ MeshRenderOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_Instance
     // V flipping reverses the tangent-space bitangent, as does mirrored geometry.
     result.tangentWS=float4(tangent,vertex.tangent.w*determinant*(config.axisScale.w!=0 ? -1 : 1));
     result.materialIndex=draw.z+meshFace.w; result.emitterIndex=particle.emitterIndex;
-    result.particleCenterWS=particle.position; result.meshFlags=uint3(1,determinant<0 ? 1 : 0,slot);
-    result.motionVelocityWS=particle.velocity;
+    result.particleCenterWS=particleCenterWS; result.meshFlags=uint3(1,determinant<0 ? 1 : 0,slot);
+    result.motionVelocityWS=motionVelocityWS;
 #ifndef GPUPARTICLES_MESH_OPAQUE
     uint pointCount, pointStride;
     GPUParticles_PointResults.GetDimensions(pointCount, pointStride);

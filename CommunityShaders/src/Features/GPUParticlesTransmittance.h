@@ -410,6 +410,7 @@ namespace GPUParticlesTransmittance
 				context->PSSetShaderResources(22, 1, &packet.opticalDepth);
 				const auto& v = draw.views;
 				context->VSSetShaderResources(0, 1, &v[0]);
+				context->VSSetShaderResources(19, 1, &draw.instancePoses);
 				if (draw.kind == SurfaceKind::Cross) {
 					cb = crossGeometryBuffer.Get();
 					context->VSSetConstantBuffers(2, 1, &cb);

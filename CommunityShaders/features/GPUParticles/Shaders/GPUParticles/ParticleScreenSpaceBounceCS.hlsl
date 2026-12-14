@@ -6,6 +6,7 @@
 #include "Common/Math.hlsli"
 #include "ScreenSpaceGI/common.hlsli"
 #include "GPUParticles/GPUParticles.hlsli"
+#include "GPUParticles/InstancePose.hlsli"
 
 Texture2D<float> srcWorkingDepth : register(t0);
 Texture2D<float3> srcRadiance : register(t2);
@@ -21,6 +22,7 @@ StructuredBuffer<RibbonEndpoint> GPUParticles_BouncePositions : register(t9);
 StructuredBuffer<RibbonEmitterData> GPUParticles_BounceRibbonEmitters : register(t12);
 #else
 StructuredBuffer<ParticleData> GPUParticles_BouncePositions : register(t9);
+StructuredBuffer<GPUParticles_InstancePose> GPUParticles_InstancePoses : register(t13);
 #endif
 
 // Matches both the legacy center RGB/unused word and the Ribbon RGB/epoch transport.
@@ -211,8 +213,13 @@ void GatherParticleScreenSpaceBounce(uint3 id : SV_DispatchThreadID)
 #else
 		const ParticleData particle = GPUParticles_BouncePositions[slot];
 		if (particle.maxLife > 0 && particle.life < particle.maxLife && particle.size > 0 &&
-			GPUParticles_BounceEmitterLit(particle.emitterIndex, slot, false))
-			bounce = GPUParticles_SampleScreenSpaceBounce(particle.position);
+			GPUParticles_BounceEmitterLit(particle.emitterIndex, slot, false)) {
+			float3 bounceWorldPos = particle.position;
+			GPUParticles_InstancePose pose;
+			if (GPUParticles_LoadLocalPose(particle.emitterIndex, GPUParticles_InstancePoses, pose))
+				bounceWorldPos = GPUParticles_TransformPointToWorld(bounceWorldPos, pose);
+			bounce = GPUParticles_SampleScreenSpaceBounce(bounceWorldPos);
+		}
 #endif
 		const float3 sum = (GPUParticles_BouncePadding != 0u) ? bounce : (result.irradiance + bounce);
 		if (all(isfinite(sum)))

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -19,16 +20,31 @@ namespace GPUParticlesContact
 	inline constexpr float kSurfaceOffset = 0.03125f;  // World units, not a fraction of the segment.
 
 	enum class Mode : uint32_t { Off, Bounce, Kill };
+	enum class Backend : uint32_t { NativePick = 0, Depth = 1 };
 	struct Config
 	{
 		Mode mode = Mode::Off;
 		float restitution = 0.5f;
 		float tangentialDamping = 0.0f;
+		Backend backend = Backend::NativePick;
+		float thickness = 48.0f;
+
+		[[nodiscard]] constexpr bool IsNativePick() const noexcept { return mode != Mode::Off && backend == Backend::NativePick; }
+		[[nodiscard]] constexpr bool IsDepth() const noexcept { return mode != Mode::Off && backend == Backend::Depth; }
 	};
 
 	struct Vec3
 	{
 		float x{}, y{}, z{};
+	};
+
+	struct Forces
+	{
+		Vec3 gravity{};
+		float drag = 0.0f;
+		float axialAccel = 0.0f;
+		float turbulenceStrength = 0.0f;
+		float turbulenceFreq = 0.02f;
 	};
 
 	struct Particle
@@ -76,6 +92,8 @@ namespace GPUParticlesContact
 		Vec3 inheritedVelocity{}; // Already scaled; world units per simulation second, birth only.
 		bool sizeJitter = true;
 		float sizeJitterRange = 0.25f;
+		std::array<float, 4> shapeOrientation{ 0.0f, 0.0f, 0.0f, 0.0f };
+		uint32_t velocityMode = 0u;
 	};
 
 	enum class QueryKind { Unknown, Miss, Hit };
@@ -134,6 +152,23 @@ namespace GPUParticlesContact
 			const auto end = text.data() + text.size();
 			const auto [ptr, error] = std::from_chars(text.data(), end, value);
 			if (error != std::errc{} || ptr != end || !UnitInterval(value)) return false;
+			field = static_cast<float>(value);
+			return true;
+		}
+
+		[[nodiscard]] inline bool ReadPositiveBounded(const char* raw, float& field, float maxVal) noexcept
+		{
+			if (!raw) return true;
+			auto text = Trim(raw);
+			if (!text.empty() && text.front() == '+') {
+				text.remove_prefix(1);
+				if (!text.empty() && text.front() == '-') return false;
+			}
+			if (text.empty()) return false;
+			double value = 0;
+			const auto end = text.data() + text.size();
+			const auto [ptr, error] = std::from_chars(text.data(), end, value);
+			if (error != std::errc{} || ptr != end || !std::isfinite(value) || value <= 0.0 || value > static_cast<double>(maxVal)) return false;
 			field = static_cast<float>(value);
 			return true;
 		}
@@ -201,6 +236,21 @@ namespace GPUParticlesContact
 			return Add(Add(Scale(tangent, local.x), Scale(bitangent, local.y)), Scale(axis, local.z));
 		}
 
+		[[nodiscard]] inline Vec3 QuatRotate(const std::array<float, 4>& q, Vec3 v) noexcept
+		{
+			const Vec3 qv{ q[0], q[1], q[2] };
+			const Vec3 t = Scale(Cross(qv, v), 2.0f);
+			return Add(v, Add(Scale(t, q[3]), Cross(qv, t)));
+		}
+
+		[[nodiscard]] inline Vec3 ToShapeWorld(Vec3 local, Vec3 direction, const std::array<float, 4>& q) noexcept
+		{
+			const float lenSq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+			if (lenSq > 0.5f)
+				return QuatRotate(q, local);
+			return ToWorldOffset(local, direction);
+		}
+
 		[[nodiscard]] inline Vec3 SampleBox(const BirthInput& input, uint32_t seed, bool surface) noexcept
 		{
 			Vec3 extents = input.halfExtents;
@@ -255,38 +305,114 @@ namespace GPUParticlesContact
 			return Polar(capRadius, Rand(seed) * kTwoPi, pick < lateralArea + capArea ? 0.0f : height);
 		}
 
-		[[nodiscard]] inline Vec3 SampleShape(const BirthInput& input, uint32_t seed, uint32_t spawnIndex) noexcept
+		[[nodiscard]] inline Vec3 SampleShapeWithNormal(const BirthInput& input, uint32_t seed, uint32_t spawnIndex, Vec3& outNormalWS) noexcept
 		{
 			constexpr uint32_t volume = 1u, surface = 2u, sequential = 4u;
 			uint32_t selector = seed ^ 0x9E3779B9u;
 			const bool onSurface = (input.shapeMode & surface) != 0 &&
 			                       ((input.shapeMode & volume) == 0 || Rand(selector) < input.surfaceBias);
-			Vec3 local;
+			Vec3 local{};
+			Vec3 localNormal{ 0.0f, 0.0f, 1.0f };
 			switch (input.shape) {
 			case Shape::Sphere: {
 				const Vec3 point = RandomPointInSphere(seed);
-				return Scale(onSurface ? Normalize(point, 1e-12) : point, input.radius);
+				const Vec3 unitDir = Normalize(point, 1e-12);
+				outNormalWS = ToShapeWorld(unitDir, input.direction, input.shapeOrientation);
+				return Scale(onSurface ? unitDir : point, input.radius);
 			}
-			case Shape::Box:
-				local = SampleBox(input, seed, onSurface);
+			case Shape::Box: {
+				Vec3 extents = input.halfExtents;
+				if (onSurface)
+					extents = { (std::max)(extents.x, 1e-5f), (std::max)(extents.y, 1e-5f), (std::max)(extents.z, 1e-5f) };
+				local = Multiply({ Rand(seed) * 2.0f - 1.0f, Rand(seed) * 2.0f - 1.0f, Rand(seed) * 2.0f - 1.0f }, extents);
+				if (onSurface) {
+					const double areaX = static_cast<double>(extents.y) * extents.z;
+					const double areaY = static_cast<double>(extents.x) * extents.z;
+					const double areaZ = static_cast<double>(extents.x) * extents.y;
+					const double pick = Rand(seed) * (2.0 * (areaX + areaY + areaZ));
+					if (pick < 2.0 * areaX) {
+						const bool neg = pick < areaX;
+						local.x = neg ? -extents.x : extents.x;
+						localNormal = { neg ? -1.0f : 1.0f, 0.0f, 0.0f };
+					} else if (pick < 2.0 * (areaX + areaY)) {
+						const bool neg = pick < 2.0 * areaX + areaY;
+						local.y = neg ? -extents.y : extents.y;
+						localNormal = { 0.0f, neg ? -1.0f : 1.0f, 0.0f };
+					} else {
+						const bool neg = pick < 2.0 * (areaX + areaY) + areaZ;
+						local.z = neg ? -extents.z : extents.z;
+						localNormal = { 0.0f, 0.0f, neg ? -1.0f : 1.0f };
+					}
+				} else {
+					const float nx = extents.x > 1e-5f ? local.x / extents.x : 0.0f;
+					const float ny = extents.y > 1e-5f ? local.y / extents.y : 0.0f;
+					const float nz = extents.z > 1e-5f ? local.z / extents.z : 0.0f;
+					const float ax = std::abs(nx), ay = std::abs(ny), az = std::abs(nz);
+					if (ax >= ay && ax >= az) localNormal = { nx >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f };
+					else if (ay >= az) localNormal = { 0.0f, ny >= 0.0f ? 1.0f : -1.0f, 0.0f };
+					else localNormal = { 0.0f, 0.0f, nz >= 0.0f ? 1.0f : -1.0f };
+				}
 				break;
-			case Shape::Cone:
-				local = SampleCone(input, seed, onSurface);
+			}
+			case Shape::Cone: {
+				const float height = (std::max)(input.height, 1e-5f);
+				const float sample = Rand(seed);
+				const float level = height * (onSurface ? std::sqrt(sample) : std::pow(sample, 1.0f / 3.0f));
+				const float radiusAtLevel = input.radius * (level / height);
+				const float radius = onSurface ? radiusAtLevel : radiusAtLevel * std::sqrt(Rand(seed));
+				const float angle = Rand(seed) * kTwoPi;
+				const float c = std::cos(angle), s = std::sin(angle);
+				local = { radius * c, radius * s, level };
+				localNormal = Normalize({ height * c, height * s, -input.radius }, 1e-12);
 				break;
-			case Shape::Cylinder:
-				local = SampleCylinder(input, seed, onSurface);
+			}
+			case Shape::Cylinder: {
+				if (!onSurface) {
+					const float level = input.height * Rand(seed);
+					const float radius = input.radius * std::sqrt(Rand(seed));
+					const float angle = Rand(seed) * kTwoPi;
+					const float c = std::cos(angle), s = std::sin(angle);
+					local = { radius * c, radius * s, level };
+					localNormal = { c, s, 0.0f };
+				} else {
+					const float radius = (std::max)(input.radius, 1e-5f);
+					const float height = (std::max)(input.height, 1e-5f);
+					const double lateralArea = static_cast<double>(kTwoPi) * radius * height;
+					const double capArea = static_cast<double>(kPi) * radius * radius;
+					const double pick = Rand(seed) * (lateralArea + 2.0 * capArea);
+					if (pick < lateralArea) {
+						const float level = height * Rand(seed);
+						const float angle = Rand(seed) * kTwoPi;
+						const float c = std::cos(angle), s = std::sin(angle);
+						local = { radius * c, radius * s, level };
+						localNormal = { c, s, 0.0f };
+					} else {
+						const float capRadius = radius * std::sqrt(Rand(seed));
+						const float angle = Rand(seed) * kTwoPi;
+						const bool topCap = pick >= lateralArea + capArea;
+						local = { capRadius * std::cos(angle), capRadius * std::sin(angle), topCap ? height : 0.0f };
+						localNormal = { 0.0f, 0.0f, topCap ? 1.0f : -1.0f };
+					}
+				}
 				break;
+			}
 			case Shape::PointCloud: {
-				if (input.points.empty()) return Scale(RandomPointInSphere(seed), input.radius);
+				if (input.points.empty()) {
+					const Vec3 p = RandomPointInSphere(seed);
+					outNormalWS = Normalize(p, 1e-12);
+					return Scale(p, input.radius);
+				}
 				const auto count = static_cast<uint32_t>(input.points.size());
 				const auto index = (input.shapeMode & sequential) != 0 ? spawnIndex % count :
 				                   (std::min)(static_cast<uint32_t>(Rand(seed) * static_cast<float>(count)), count - 1u);
 				local = Multiply(input.points[index], input.scale);
 				if (!onSurface) local = Add(local, Scale(RandomPointInSphere(seed), input.jitter));
-				break;
+				outNormalWS = Normalize(input.direction, 1e-12);
+				return ToWorldOffset(local, input.direction);
 			}
 			}
-			return ToWorldOffset(local, input.direction);
+			outNormalWS = ToShapeWorld(localNormal, input.direction, input.shapeOrientation);
+			return ToShapeWorld(local, input.direction, input.shapeOrientation);
 		}
 
 		[[nodiscard]] inline bool ValidBirthInput(const BirthInput& input) noexcept
@@ -336,7 +462,8 @@ namespace GPUParticlesContact
 	}
 
 	/** @brief Parses [Collision] fields. Null means absent; an invalid explicit field rejects the entire config. */
-	[[nodiscard]] inline std::optional<Config> Parse(const char* mode, const char* restitution, const char* damping) noexcept
+	[[nodiscard]] inline std::optional<Config> Parse(const char* mode, const char* restitution, const char* damping,
+		const char* backend = nullptr, const char* thickness = nullptr) noexcept
 	{
 		Config result;
 		if (mode) {
@@ -345,7 +472,14 @@ namespace GPUParticlesContact
 			else if (detail::EqualAscii(text, "kill")) result.mode = Mode::Kill;
 			else if (!detail::EqualAscii(text, "off")) return std::nullopt;
 		}
-		if (!detail::ReadFactor(restitution, result.restitution) || !detail::ReadFactor(damping, result.tangentialDamping)) return std::nullopt;
+		if (backend) {
+			const auto text = detail::Trim(backend);
+			if (detail::EqualAscii(text, "nativepick") || detail::EqualAscii(text, "native")) result.backend = Backend::NativePick;
+			else if (detail::EqualAscii(text, "depth")) result.backend = Backend::Depth;
+			else return std::nullopt;
+		}
+		if (!detail::ReadFactor(restitution, result.restitution) || !detail::ReadFactor(damping, result.tangentialDamping) ||
+			!detail::ReadPositiveBounded(thickness, result.thickness, 10000.0f)) return std::nullopt;
 		return result;
 	}
 
@@ -362,8 +496,18 @@ namespace GPUParticlesContact
 		Particle particle;
 		// The shape sampler takes a copy of the seed, separate from the motion/appearance stream.
 		const Vec3 worldOrigin = detail::Lerp(input.previousOrigin, input.origin, fraction);
-		particle.position = detail::Add(worldOrigin, detail::SampleShape(input, seed, spawnIndex));
-		const Vec3 direction = detail::RandomConeDirection(seed, input.direction, input.spread);
+		Vec3 shapeNormalWS{ 0.0f, 0.0f, 1.0f };
+		const Vec3 worldOffset = detail::SampleShapeWithNormal(input, seed, spawnIndex, shapeNormalWS);
+		particle.position = detail::Add(worldOrigin, worldOffset);
+		Vec3 launchAxis = input.direction;
+		if (input.velocityMode == 1u) {
+			if (detail::Dot(worldOffset, worldOffset) > 1e-12)
+				launchAxis = detail::Normalize(worldOffset, 1e-12);
+		} else if (input.velocityMode == 2u) {
+			if (detail::Dot(shapeNormalWS, shapeNormalWS) > 1e-12)
+				launchAxis = detail::Normalize(shapeNormalWS, 1e-12);
+		}
+		const Vec3 direction = detail::RandomConeDirection(seed, launchAxis, input.spread);
 		particle.velocity = detail::Scale(direction, std::lerp(input.speedMin, input.speedMax, detail::Rand(seed)));
 		const Vec3 inherited = input.inheritedVelocity;
 		if (inherited.x != 0.0f || inherited.y != 0.0f || inherited.z != 0.0f) {
@@ -390,8 +534,78 @@ namespace GPUParticlesContact
 	 * Emit before Step: a row cleared here has maxLife == 0 and is available to the next update, not this one.
 	 * As in SimulateCS, natural expiry is checked at step entry; live rows retain their birth receipt for publication.
 	 */
+	namespace detail
+	{
+		inline float HashLattice3D(int32_t cx, int32_t cy, int32_t cz, uint32_t seed) noexcept
+		{
+			const uint32_t x = static_cast<uint32_t>(cx & 2047);
+			const uint32_t y = static_cast<uint32_t>(cy & 2047);
+			const uint32_t z = static_cast<uint32_t>(cz & 2047);
+			uint32_t h = (x * 73856093u) ^ (y * 19349663u) ^ (z * 83492791u) ^ (seed * 2654435761u);
+			h ^= h >> 16u;
+			h *= 0x7feb352du;
+			h ^= h >> 15u;
+			h *= 0x846ca68bu;
+			h ^= h >> 16u;
+			return static_cast<float>(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+		}
+
+		inline Vec3 ValueNoise3DGrad(Vec3 p, uint32_t seed) noexcept
+		{
+			const float fxFloor = std::floor(p.x);
+			const float fyFloor = std::floor(p.y);
+			const float fzFloor = std::floor(p.z);
+			const int32_t ix = static_cast<int32_t>(fxFloor);
+			const int32_t iy = static_cast<int32_t>(fyFloor);
+			const int32_t iz = static_cast<int32_t>(fzFloor);
+			const float fx = p.x - fxFloor;
+			const float fy = p.y - fyFloor;
+			const float fz = p.z - fzFloor;
+
+			const auto quintic = [](float f) noexcept { return f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f); };
+			const auto dQuintic = [](float f) noexcept {
+				const float fm1 = f - 1.0f;
+				return 30.0f * f * f * fm1 * fm1;
+			};
+			const float ux = quintic(fx), uy = quintic(fy), uz = quintic(fz);
+			const float dux = dQuintic(fx), duy = dQuintic(fy), duz = dQuintic(fz);
+
+			const float n000 = HashLattice3D(ix,     iy,     iz,     seed);
+			const float n100 = HashLattice3D(ix + 1, iy,     iz,     seed);
+			const float n010 = HashLattice3D(ix,     iy + 1, iz,     seed);
+			const float n110 = HashLattice3D(ix + 1, iy + 1, iz,     seed);
+			const float n001 = HashLattice3D(ix,     iy,     iz + 1, seed);
+			const float n101 = HashLattice3D(ix + 1, iy,     iz + 1, seed);
+			const float n011 = HashLattice3D(ix,     iy + 1, iz + 1, seed);
+			const float n111 = HashLattice3D(ix + 1, iy + 1, iz + 1, seed);
+
+			const float k1 = n100 - n000;
+			const float k2 = n010 - n000;
+			const float k3 = n001 - n000;
+			const float k4 = n000 - n100 - n010 + n110;
+			const float k5 = n000 - n010 - n001 + n011;
+			const float k6 = n000 - n100 - n001 + n101;
+			const float k7 = -n000 + n100 + n010 - n110 + n001 - n101 - n011 + n111;
+
+			return {
+				dux * (k1 + k4 * uy + k6 * uz + k7 * uy * uz) * 2.0f,
+				duy * (k2 + k4 * ux + k5 * uz + k7 * ux * uz) * 2.0f,
+				duz * (k3 + k5 * uy + k6 * ux + k7 * ux * uy) * 2.0f
+			};
+		}
+
+		inline Vec3 CurlNoise3D(Vec3 q, float simTime) noexcept
+		{
+			const float s = simTime * 0.5f;
+			const Vec3 gX = ValueNoise3DGrad({ q.x + s, q.y, q.z }, 0u);
+			const Vec3 gY = ValueNoise3DGrad({ q.x, q.y + s, q.z }, 1u);
+			const Vec3 gZ = ValueNoise3DGrad({ q.x, q.y, q.z - s }, 2u);
+			return { gZ.y - gY.z, gX.z - gZ.x, gY.x - gX.y };
+		}
+	}
+
 	template <class Picker>
-	StepResult Step(Row& row, const Config& config, Vec3 gravity, float dt, Picker&& picker) noexcept
+	StepResult Step(Row& row, const Config& config, const Forces& forces, float dt, float totalTime, Picker&& picker) noexcept
 	{
 		const auto dead = [&](StepResult reason) noexcept {
 			row = {};
@@ -400,14 +614,32 @@ namespace GPUParticlesContact
 		const Particle& particle = row.particle;
 		if (particle.maxLife <= 0.0f || particle.life >= particle.maxLife || !detail::Finite(particle) ||
 			(row.birth != 0 && (!detail::Finite(row.birthVelocity) || !std::isfinite(row.birthAgeOffset))) ||
-			!std::isfinite(dt) || dt < 0.0f || !detail::Finite(gravity) ||
+			!std::isfinite(dt) || dt < 0.0f || !std::isfinite(totalTime) || !detail::Finite(forces.gravity) ||
+			!std::isfinite(forces.drag) || !std::isfinite(forces.axialAccel) ||
+			!std::isfinite(forces.turbulenceStrength) || !std::isfinite(forces.turbulenceFreq) ||
 			(config.mode != Mode::Off && config.mode != Mode::Bounce && config.mode != Mode::Kill) ||
 			!detail::UnitInterval(config.restitution) || !detail::UnitInterval(config.tangentialDamping))
 			return dead(StepResult::Dead);
 		if (dt == 0.0f) return StepResult::NoMotion;
 
 		Particle next = particle;
-		next.velocity = detail::Add(particle.velocity, detail::Scale(gravity, dt));
+		next.velocity = detail::Add(particle.velocity, detail::Scale(forces.gravity, dt));
+		if (forces.axialAccel != 0.0f) {
+			const float speedSq = next.velocity.x * next.velocity.x + next.velocity.y * next.velocity.y + next.velocity.z * next.velocity.z;
+			if (speedSq > 1e-8f) {
+				const float speed = std::sqrt(speedSq);
+				const float newSpeed = std::max(0.0f, speed + forces.axialAccel * dt);
+				next.velocity = detail::Scale(next.velocity, newSpeed / speed);
+			}
+		}
+		if (forces.turbulenceStrength > 0.0f && forces.turbulenceFreq > 0.0f) {
+			const Vec3 q = detail::Scale(particle.position, forces.turbulenceFreq);
+			const Vec3 curl = detail::CurlNoise3D(q, totalTime);
+			next.velocity = detail::Add(next.velocity, detail::Scale(curl, forces.turbulenceStrength * dt));
+		}
+		if (forces.drag > 0.0f) {
+			next.velocity = detail::Scale(next.velocity, std::exp(-forces.drag * dt));
+		}
 		next.position = detail::Add(particle.position, detail::Scale(next.velocity, dt));
 		next.life = particle.life + dt;
 		if (!detail::Finite(next.velocity) || !detail::Finite(next.position) || !std::isfinite(next.life)) return dead(StepResult::Dead);

@@ -344,7 +344,7 @@ std::shared_ptr<GPUParticlesSunShadow::Runtime> GPUParticles::PrepareMeshSunShad
 		}
 		if (result.packets.empty() || !result.PrepareDevice(globals::d3d::device)) return {};
 		for (auto& submitted : result.submittedPackets) submitted.resize(result.packets.size());
-		result.views = { core.particles.get(), mesh.vertices->srv.get(), mesh.triangles->srv.get(), mesh.states->MetaSRV(), mesh.states->StateSRV(), mesh.draws->srv.get() };
+		result.views = { core.particles.get(), mesh.vertices->srv.get(), mesh.triangles->srv.get(), mesh.states->MetaSRV(), mesh.states->StateSRV(), mesh.draws->srv.get(), InstancePoseSRV() };
 		result.particleGeneration = core.generation; result.meshGeneration = mesh.generation; result.mainGeneration = meshMainGeneration;
 		result.tick = updateTiming.frameIndex; result.ready = true;
 		return meshSunShadow;

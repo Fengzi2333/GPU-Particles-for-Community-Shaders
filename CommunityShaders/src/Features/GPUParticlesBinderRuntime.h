@@ -123,6 +123,7 @@ namespace GPUParticlesBinderRuntime
 			const uint32_t rawHandle = GPUParticlesControlPlane::RefToRawHandle(ref);
 			if (rawHandle != 0u) {
 				const bool isPlayer = (ref == RE::PlayerCharacter::GetSingleton());
+				GPUParticlesNativeInputs::Inputs::Get().SubmitAnimEvent(rawHandle, a_event->tag.c_str(), isPlayer);
 				globals::features::gpuParticles.OnBinderAnimEvent(rawHandle, a_event->tag.c_str(), isPlayer);
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -133,6 +134,7 @@ namespace GPUParticlesBinderRuntime
 void GPUParticles::GameLoaded()
 {
 	binderAnimSinkAttached = false;
+	attachedAnimActorHandles.clear();
 	binderRehydrateRequested.store(true, std::memory_order_release);
 }
 
@@ -147,8 +149,31 @@ void GPUParticles::OnBinderClear()
 	binderTrackedEffects.clear();
 	binderActiveEnvTags.clear();
 	binderActiveQuestTags.clear();
+	attachedAnimActorHandles.clear();
 	binderPollAccumulator = 0.0f;
 	binderRehydrateRequested.store(true, std::memory_order_release);
+}
+
+void GPUParticles::EnsureActorAnimEventSink(const RE::ObjectRefHandle& a_source)
+{
+	if (!a_source)
+		return;
+	const uint32_t rawHandle = a_source.native_handle();
+	if (rawHandle == 0u || attachedAnimActorHandles.contains(rawHandle))
+		return;
+	auto ref = a_source.get();
+	auto* actor = ref ? ref->As<RE::Actor>() : nullptr;
+	if (!actor)
+		return;
+	if (actor == RE::PlayerCharacter::GetSingleton() && binderAnimSinkAttached) {
+		attachedAnimActorHandles.insert(rawHandle);
+		return;
+	}
+	if (actor->AddAnimationGraphEventSink(GPUParticlesBinderRuntime::GPUParticlesAnimEventSink::GetSingleton())) {
+		attachedAnimActorHandles.insert(rawHandle);
+		if (actor == RE::PlayerCharacter::GetSingleton())
+			binderAnimSinkAttached = true;
+	}
 }
 
 void GPUParticles::EnqueueBinderObjectLoaded(RE::FormID a_formID, bool a_loaded)

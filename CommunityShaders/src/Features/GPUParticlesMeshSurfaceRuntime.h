@@ -163,7 +163,8 @@ namespace GPUParticlesMesh::NativeSurface
         return terms;
     }
     inline void BindGeometry(GPUParticlesMeshMainRuntime& runtime, State& state, const Packet& packet,
-        ID3D11ShaderResourceView* particles, ID3D11ShaderResourceView* renderData, ID3D11Buffer* sourcePublication) noexcept
+        ID3D11ShaderResourceView* particles, ID3D11ShaderResourceView* renderData, ID3D11Buffer* sourcePublication,
+        ID3D11ShaderResourceView* instancePoses = nullptr) noexcept
     {
         auto* context = globals::d3d::context;
         ID3D11Buffer* vertexConstants[14]{};
@@ -177,6 +178,7 @@ namespace GPUParticlesMesh::NativeSurface
         ID3D11ShaderResourceView* geometry[]{runtime.vertices->srv.get(), runtime.triangles->srv.get(), runtime.states->MetaSRV(),
             runtime.states->StateSRV(), runtime.draws->srv.get(), previousMotion};
         context->VSSetShaderResources(11, 6, geometry);
+        context->VSSetShaderResources(19, 1, &instancePoses);
         auto* surfaces = runtime.surfaces->srv.get(); context->VSSetShaderResources(110, 1, &surfaces);
         ID3D11Buffer* pixelConstants[14]{};
         pixelConstants[0] = state.nativeShadowAuthorized ? state.nativeTechniqueSnapshot.get() : state.technique->CB();
@@ -516,7 +518,7 @@ void GPUParticles::OnSceneDepthPrepassEnded()
         context->OMSetBlendState(nullptr, nullptr, UINT(-1));
         for (const auto& packet : surface.packets) {
             if (!packet.sceneDepth) continue;
-            NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->srv.get(), surface.neutralSource->CB());
+            NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->srv.get(), surface.neutralSource->CB(), InstancePoseSRV());
             context->PSSetShader(surface.depthPixel.get(), nullptr, 0);
             context->DrawInstanced(3, packet.instances, 0, 0);
             surface.submittedDepth = true;
@@ -524,7 +526,7 @@ void GPUParticles::OnSceneDepthPrepassEnded()
         for (uint32_t i = 0; i < surface.activeDynamicPackets; ++i) {
             const auto& packet = surface.dynamicPackets[i];
             if (!packet.sceneDepth) continue;
-            NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->srv.get(), surface.neutralSource->CB());
+            NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->srv.get(), surface.neutralSource->CB(), InstancePoseSRV());
             context->PSSetShader(surface.depthPixel.get(), nullptr, 0);
             context->DrawInstanced(3, packet.instances, 0, 0);
             surface.submittedDepth = true;
@@ -540,14 +542,14 @@ void GPUParticles::OnSceneDepthPrepassEnded()
                 context->OMSetBlendState(nullptr, nullptr, UINT(-1));
                 for (const auto& packet : surface.packets) {
                     if (packet.sceneDepth) continue;
-                    NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->srv.get(), surface.neutralSource->CB());
+                    NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->srv.get(), surface.neutralSource->CB(), InstancePoseSRV());
                     context->PSSetShader(surface.coveragePixel.get(), nullptr, 0);
                     context->DrawInstanced(3, packet.instances, 0, 0);
                 }
                 for (uint32_t i = 0; i < surface.activeDynamicPackets; ++i) {
                     const auto& packet = surface.dynamicPackets[i];
                     if (packet.sceneDepth) continue;
-                    NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->srv.get(), surface.neutralSource->CB());
+                    NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->srv.get(), surface.neutralSource->CB(), InstancePoseSRV());
                     context->PSSetShader(surface.coveragePixel.get(), nullptr, 0);
                     context->DrawInstanced(3, packet.instances, 0, 0);
                 }
@@ -856,7 +858,7 @@ void GPUParticles::DrawDeferredMeshSurfaces()
         for (const auto& packet : surface.packets) {
             if (packet.sceneDepth != sceneDepth) continue;
             NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->srv.get(),
-                screenAvailable ? completePublication : withoutScreenPublication);
+                screenAvailable ? completePublication : withoutScreenPublication, InstancePoseSRV());
             context->PSSetShader(surface.pixel.get(), nullptr, 0);
             context->DrawInstanced(3, packet.instances, 0, 0);
         }
@@ -864,7 +866,7 @@ void GPUParticles::DrawDeferredMeshSurfaces()
             const auto& packet = surface.dynamicPackets[i];
             if (packet.sceneDepth != sceneDepth) continue;
             NativeSurface::BindGeometry(runtime, surface, packet, particleBuffer->srv.get(), emitterRenderDataBuffer->srv.get(),
-                screenAvailable ? completePublication : withoutScreenPublication);
+                screenAvailable ? completePublication : withoutScreenPublication, InstancePoseSRV());
             context->PSSetShader(surface.pixel.get(), nullptr, 0);
             context->DrawInstanced(3, packet.instances, 0, 0);
         }
@@ -883,7 +885,7 @@ void GPUParticles::DrawDeferredMeshSurfaces()
         };
         for (const auto& packet : surface.packets) appendPacketChunks(packet);
         for (uint32_t i = 0; i < surface.activeDynamicPackets; ++i) appendPacketChunks(surface.dynamicPackets[i]);
-        if (!runtime.motion->CaptureBatched(context, chunks, identity, emitterRenderDataBuffer ? emitterRenderDataBuffer->srv.get() : nullptr))
+        if (!runtime.motion->CaptureBatched(context, chunks, identity, emitterRenderDataBuffer ? emitterRenderDataBuffer->srv.get() : nullptr, InstancePoseSRV()))
             report(runtime.motion->LastError().c_str());
     }
 }

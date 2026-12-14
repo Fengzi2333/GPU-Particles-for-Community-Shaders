@@ -332,8 +332,10 @@ bool GPUParticles::RegisterPapyrusFunctions(RE::BSScript::IVirtualMachine* a_vm)
 	return true;
 }
 
-bool GPUParticles::ResolveDynamicHostPosition(const GPUParticlesKernel::InstanceRecord& a_rec, float3& a_outPos, RE::NiMatrix3* a_outRotation) const
+bool GPUParticles::ResolveDynamicHostPosition(const GPUParticlesKernel::InstanceRecord& a_rec, float3& a_outPos, RE::NiMatrix3* a_outRotation, const void** a_outNodeIdentity) const
 {
+	if (a_outNodeIdentity)
+		*a_outNodeIdentity = nullptr;
 	if (a_rec.hostKind == GPUParticlesKernel::HostKind::WorldPosition || a_rec.overrides.hasWorldPos) {
 		a_outPos = float3(a_rec.overrides.worldPos[0], a_rec.overrides.worldPos[1], a_rec.overrides.worldPos[2]);
 		return true;
@@ -359,16 +361,20 @@ bool GPUParticles::ResolveDynamicHostPosition(const GPUParticlesKernel::Instance
 				a_outPos = float3(p.x, p.y, p.z);
 				if (a_outRotation)
 					*a_outRotation = node->world.rotate;
+				if (a_outNodeIdentity)
+					*a_outNodeIdentity = node;
 				return true;
 			}
 		}
 	}
 
-	if (a_outRotation) {
+	if (a_outRotation || a_outNodeIdentity) {
 		if (!root)
 			root = ref->Get3D();
-		if (root)
+		if (a_outRotation && root)
 			*a_outRotation = root->world.rotate;
+		if (a_outNodeIdentity)
+			*a_outNodeIdentity = root;
 	}
 	const auto p = ref->GetPosition();
 	a_outPos = float3(p.x, p.y, p.z);
@@ -410,7 +416,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		const auto& def = emitters[a_emitterIndex];
 		if (def.quota == 0u ||
 			def.contactBase != UINT32_MAX ||
-			def.contact.mode != GPUParticlesContact::Mode::Off ||
+			def.contact.IsNativePick() ||
 			!emitBatchedCB || !simulateBatchedCB) {
 			return false;
 		}
@@ -453,6 +459,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		}
 	}
 	const bool hasDynamicLive = (dynamicSuperblocks > 0 && runtimeKernel.ActiveOrDrainingCount() > 0);
+	depthCollisionDemand = false;
 	if (!hasPinnedStatic && !hasDynamicLive)
 		return;
 
@@ -462,6 +469,12 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 	const uint32_t instanceCapacity = (dynamicSuperblocks > 0) ? static_cast<uint32_t>(instances.size()) : 0u;
 	const uint32_t simTableCapacity = staticCount + instanceCapacity;
 	dynamicSimDataScratch.resize(simTableCapacity);
+	{
+		GPUParticlesBatch::InstancePoseEntry defaultPose{};
+		defaultPose.curRot[3] = 1.0f;
+		defaultPose.prevRot[3] = 1.0f;
+		instancePoseScratch.assign(simTableCapacity, defaultPose);
+	}
 	if (hasDynamicLive)
 		dynamicRenderDataScratch.resize(instanceCapacity);
 
@@ -483,6 +496,19 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		float3 resolvedGravity{};
 		float3 inheritedVelocity{};
 		bool nativeVelocityValid = false;
+		float3 prevSmoothedNodeVelocity{};
+		float3 nextSmoothedNodeVelocity{};
+		const void* prevNodeIdentity = nullptr;
+		const void* currentNodeIdentity = nullptr;
+		bool hadPrevPos = false;
+		bool isNamedBoneHost = false;
+		bool useHostRotateDirection = false;
+		bool isLocalSpace = false;
+		float4 curHostRot{ 0.0f, 0.0f, 0.0f, 1.0f };
+		float4 prevHostRot{ 0.0f, 0.0f, 0.0f, 1.0f };
+		bool hasPrevHostRot = false;
+		float4 shapeOrientation{ 0.0f, 0.0f, 0.0f, 0.0f };
+		bool useShapeOrientation = false;
 		GPUParticlesKernel::EmissionClockState nextClock{};
 		uint32_t spawnCount = 0;
 		uint64_t uncappedRequested = 0;
@@ -509,8 +535,11 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 									const RE::NiMatrix3* rotationMatrix, uint32_t simEmitterId) {
 		const auto& def = *frame.def;
 		if (canEmit) {
-			const uint32_t sceneEventBursts = (!blockSceneEventBursts && a_nativeUpdate && def.burstCount &&
-				def.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None && nativeSource) ?
+			if (def.triggerEvent.kind == GPUParticlesNativeInputs::TriggerEvent::AnimEvent && nativeSource)
+				EnsureActorAnimEventSink(nativeSource);
+			const bool canCheckEvent = static_cast<bool>(def.triggerEvent) &&
+				(nativeSource || def.triggerEvent.kind == GPUParticlesNativeInputs::TriggerEvent::ModEvent);
+			const uint32_t sceneEventBursts = (!blockSceneEventBursts && a_nativeUpdate && def.burstCount && canCheckEvent) ?
 				a_nativeUpdate->ManualBursts(def.triggerEvent, nativeSource) : 0u;
 			const uint64_t manualBurst = existingParticleBursts +
 				static_cast<uint64_t>(sceneEventBursts) * static_cast<uint64_t>(def.burstCount);
@@ -520,33 +549,76 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			frame.spawnCount = sched.totalSpawnCount;
 			frame.uncappedRequested = sched.uncappedRateCount + sched.autoBurst + sched.manualBurst;
 		}
-		frame.resolvedDirection = def.direction;
-		frame.resolvedGravity = def.gravity;
-		if (rotationMatrix) {
-			const auto rotate = [rotationMatrix](const float3& a_vector) {
-				const RE::NiPoint3 rotated = (*rotationMatrix) * RE::NiPoint3(a_vector.x, a_vector.y, a_vector.z);
-				return float3(rotated.x, rotated.y, rotated.z);
-			};
-			const float3 rotatedDirection = rotate(def.direction);
-			const float directionLength = rotatedDirection.Length();
-			frame.resolvedDirection = directionLength > 1e-6f ? rotatedDirection / directionLength : def.direction;
-			frame.resolvedGravity = rotate(def.gravity);
+		frame.isLocalSpace = (def.simulationSpace == EmitterDefinition::SimulationSpace::Local);
+		frame.curHostRot = rotationMatrix ? MatrixToUnitQuat(*rotationMatrix) : float4(0.0f, 0.0f, 0.0f, 1.0f);
+		{
+			auto& pose = instancePoseScratch[frame.globalInstanceId];
+			pose.curPos[0] = frame.worldPos.x;
+			pose.curPos[1] = frame.worldPos.y;
+			pose.curPos[2] = frame.worldPos.z;
+			pose.curPos[3] = frame.isLocalSpace ? 1.0f : 0.0f;
+			pose.curRot[0] = frame.curHostRot.x;
+			pose.curRot[1] = frame.curHostRot.y;
+			pose.curRot[2] = frame.curHostRot.z;
+			pose.curRot[3] = frame.curHostRot.w;
+			pose.prevPos[0] = frame.prevWorldPos.x;
+			pose.prevPos[1] = frame.prevWorldPos.y;
+			pose.prevPos[2] = frame.prevWorldPos.z;
+			pose.prevPos[3] = (frame.hadPrevPos && !a_paused) ? 1.0f : 0.0f;
+			const float4 pRot = frame.hasPrevHostRot ? frame.prevHostRot : frame.curHostRot;
+			pose.prevRot[0] = pRot.x;
+			pose.prevRot[1] = pRot.y;
+			pose.prevRot[2] = pRot.z;
+			pose.prevRot[3] = pRot.w;
 		}
-		if (a_nativeUpdate && def.sourceVelocityScale != 0.0f && nativeSource) {
-			const auto velocity = a_nativeUpdate->InheritedVelocity(nativeSource, def.sourceVelocityScale);
-			if (velocity != GPUParticlesNativeInputs::Velocity{}) {
-				frame.inheritedVelocity = float3(velocity.x, velocity.y, velocity.z);
-				frame.nativeVelocityValid = true;
+		if (frame.isLocalSpace) {
+			frame.resolvedDirection = def.direction;
+			frame.resolvedGravity = RotateByQuatInverse(frame.curHostRot, def.gravity);
+			frame.inheritedVelocity = float3(0.0f, 0.0f, 0.0f);
+			frame.nativeVelocityValid = false;
+			frame.nextSmoothedNodeVelocity = float3(0.0f, 0.0f, 0.0f);
+		} else {
+			frame.resolvedDirection = def.direction;
+			frame.resolvedGravity = def.gravity;
+			if (rotationMatrix) {
+				const auto rotate = [rotationMatrix](const float3& a_vector) {
+					const RE::NiPoint3 rotated = (*rotationMatrix) * RE::NiPoint3(a_vector.x, a_vector.y, a_vector.z);
+					return float3(rotated.x, rotated.y, rotated.z);
+				};
+				const float3 rotatedDirection = rotate(def.direction);
+				const float directionLength = rotatedDirection.Length();
+				frame.resolvedDirection = directionLength > 1e-6f ? rotatedDirection / directionLength : def.direction;
+			}
+			frame.nextSmoothedNodeVelocity = (!a_paused && a_simDt > 0.0f) ?
+				ComputeFilteredNodeDeltaVelocity(frame.worldPos, frame.prevWorldPos, frame.hadPrevPos, a_simDt,
+					frame.currentNodeIdentity, frame.prevNodeIdentity, frame.prevSmoothedNodeVelocity) :
+				float3(0.0f, 0.0f, 0.0f);
+			if (def.sourceVelocityScale != 0.0f) {
+				const bool useNodeDelta = (def.velocitySource == EmitterDefinition::VelocitySourceMode::NodeDelta) ||
+					(def.velocitySource == EmitterDefinition::VelocitySourceMode::Auto && frame.isNamedBoneHost);
+				if (useNodeDelta) {
+					const float3 scaled = frame.nextSmoothedNodeVelocity * def.sourceVelocityScale;
+					if (scaled.LengthSquared() > 1e-8f) {
+						frame.inheritedVelocity = scaled;
+						frame.nativeVelocityValid = true;
+					}
+				} else if (a_nativeUpdate && nativeSource) {
+					const auto velocity = a_nativeUpdate->InheritedVelocity(nativeSource, def.sourceVelocityScale);
+					if (velocity != GPUParticlesNativeInputs::Velocity{}) {
+						frame.inheritedVelocity = float3(velocity.x, velocity.y, velocity.z);
+						frame.nativeVelocityValid = true;
+					}
+				}
 			}
 		}
 		auto& sim = dynamicSimDataScratch[frame.globalInstanceId];
-		sim.positionAndRadius[0] = frame.worldPos.x;
-		sim.positionAndRadius[1] = frame.worldPos.y;
-		sim.positionAndRadius[2] = frame.worldPos.z;
+		sim.positionAndRadius[0] = frame.isLocalSpace ? 0.0f : frame.worldPos.x;
+		sim.positionAndRadius[1] = frame.isLocalSpace ? 0.0f : frame.worldPos.y;
+		sim.positionAndRadius[2] = frame.isLocalSpace ? 0.0f : frame.worldPos.z;
 		sim.positionAndRadius[3] = def.radius;
-		sim.prevPositionAndSpread[0] = frame.prevWorldPos.x;
-		sim.prevPositionAndSpread[1] = frame.prevWorldPos.y;
-		sim.prevPositionAndSpread[2] = frame.prevWorldPos.z;
+		sim.prevPositionAndSpread[0] = frame.isLocalSpace ? 0.0f : frame.prevWorldPos.x;
+		sim.prevPositionAndSpread[1] = frame.isLocalSpace ? 0.0f : frame.prevWorldPos.y;
+		sim.prevPositionAndSpread[2] = frame.isLocalSpace ? 0.0f : frame.prevWorldPos.z;
 		sim.prevPositionAndSpread[3] = def.spread;
 		sim.directionAndSpeedMin[0] = frame.resolvedDirection.x;
 		sim.directionAndSpeedMin[1] = frame.resolvedDirection.y;
@@ -574,14 +646,39 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		sim.slotParams[1] = frame.logicalQuota;
 		sim.slotParams[2] = frame.globalInstanceId;
 		sim.slotParams[3] = frame.deadCountIndex;
+		frame.shapeOrientation = ResolveShapeOrientationQuat(
+			def.shape,
+			frame.isLocalSpace ? false : (frame.isStatic ? def.attachRotateDirection : frame.useHostRotateDirection),
+			frame.isLocalSpace ? nullptr : rotationMatrix,
+			frame.useShapeOrientation);
 		sim.shapeParams[0] = static_cast<uint32_t>(def.shape.type);
-		sim.shapeParams[1] = def.shape.mode;
+		sim.shapeParams[1] = (def.shape.mode & 0xFFFFu) | ((static_cast<uint32_t>(def.velocityMode) & 3u) << 16u);
 		sim.shapeParams[2] = frame.spawnCount;
 		sim.shapeParams[3] = simEmitterId;
 		sim.overrides[0] = frame.rateScale;
 		sim.overrides[1] = frame.emissiveScale;
 		sim.overrides[2] = frame.activeForSim ? 1.0f : 0.0f;
 		sim.overrides[3] = frame.sizeJitterRange;
+		sim.forceParams[0] = def.drag;
+		sim.forceParams[1] = def.axialAccel;
+		sim.forceParams[2] = def.turbulenceStrength;
+		sim.forceParams[3] = def.turbulenceFreq;
+		sim.shapeOrientation[0] = frame.shapeOrientation.x;
+		sim.shapeOrientation[1] = frame.shapeOrientation.y;
+		sim.shapeOrientation[2] = frame.shapeOrientation.z;
+		sim.shapeOrientation[3] = frame.shapeOrientation.w;
+		if (def.contact.mode != GPUParticlesContact::Mode::Off && !frame.isCpuNativeContact && !frame.isLocalSpace) {
+			sim.collisionParams[0] = static_cast<float>(static_cast<uint32_t>(def.contact.mode));
+			sim.collisionParams[1] = def.contact.restitution;
+			sim.collisionParams[2] = def.contact.tangentialDamping;
+			sim.collisionParams[3] = def.contact.thickness;
+			depthCollisionDemand = true;
+		} else {
+			sim.collisionParams[0] = 0.0f;
+			sim.collisionParams[1] = 0.0f;
+			sim.collisionParams[2] = 0.0f;
+			sim.collisionParams[3] = 0.0f;
+		}
 	};
 
 	std::vector<ResolvedInstanceFrame> resolvedFrames;
@@ -607,9 +704,12 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			const float travelDistance = (worldPos - prevPos).Length();
 			const float surfaceArea = def.spawnRateArea > 0.0f ? ResolveEmissionSurfaceArea(def, ei) : 0.0f;
 			const auto source = (def.sourceVelocityScale != 0.0f ||
-				(def.burstCount && def.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None)) ?
+				(def.burstCount && static_cast<bool>(def.triggerEvent))) ?
 				NativeEmitterSource(def) : RE::ObjectRefHandle{};
-			const RE::NiMatrix3* rotPtr = (def.attachNode && def.attachRotateDirection) ? &def.attachNode->world.rotate : nullptr;
+			const bool needHostRot = def.attachRotateDirection ||
+				(def.shape.inheritHostRotation == ShapeDefinition::HostRotationMode::On) ||
+				(def.simulationSpace == EmitterDefinition::SimulationSpace::Local);
+			const RE::NiMatrix3* rotPtr = (def.attachNode && needHostRot) ? &def.attachNode->world.rotate : nullptr;
 			const float maxExt = std::max({ def.shape.halfExtents.x, def.shape.halfExtents.y, def.shape.halfExtents.z, def.radius });
 
 			ResolvedInstanceFrame frame{};
@@ -625,6 +725,13 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			frame.worldPos = worldPos;
 			frame.prevWorldPos = prevPos;
 			frame.nextClock = GPUParticlesKernel::EmissionClockState{ def.emissionAccumulator, def.burstTimer, def.burstsFired };
+			frame.hadPrevPos = def.emitterInitialized;
+			frame.prevHostRot = def.previousHostRotation;
+			frame.hasPrevHostRot = def.hasPreviousHostRotation;
+			frame.isNamedBoneHost = (def.attachNode != nullptr);
+			frame.currentNodeIdentity = static_cast<const void*>(def.attachNode.get());
+			frame.prevNodeIdentity = def.lastNodeIdentity;
+			frame.prevSmoothedNodeVelocity = def.smoothedNodeVelocity;
 			frame.conservativeRadius = maxExt + std::max(def.speedMax, 0.0f) * std::max(def.lifeMax, 0.0f);
 			frame.sizeJitterRange = def.sizeJitter ? std::clamp(def.sizeJitterRange, 0.0f, 0.99f) : 0.0f;
 			frame.litReceivePolicy = def.sceneLight.receiveParticleLights;
@@ -679,8 +786,12 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 
 		float3 worldPos{};
 		RE::NiMatrix3 hostRotation{};
+		const void* hostNodeIdentity = nullptr;
+		const bool needHostRotation = rec.rotateDirection ||
+			(def->shape.inheritHostRotation == ShapeDefinition::HostRotationMode::On) ||
+			(def->simulationSpace == EmitterDefinition::SimulationSpace::Local);
 		bool hasHostRotation = false;
-		if (!ResolveDynamicHostPosition(rec, worldPos, rec.rotateDirection ? &hostRotation : nullptr)) {
+		if (!ResolveDynamicHostPosition(rec, worldPos, needHostRotation ? &hostRotation : nullptr, &hostNodeIdentity)) {
 			if (rec.state == GPUParticlesKernel::InstanceState::Active) {
 				runtimeKernel.MarkHostLost(rec.token, hostLostClears);
 			}
@@ -689,7 +800,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			} else {
 				continue;
 			}
-		} else if (rec.rotateDirection) {
+		} else if (needHostRotation) {
 			hasHostRotation = (rec.hostKind != GPUParticlesKernel::HostKind::WorldPosition && !rec.overrides.hasWorldPos && rec.targetHandle != 0u);
 		}
 
@@ -739,11 +850,26 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		frame.litReceiveMask = def->sceneLight.receiveLightMask;
 		frame.litCacheMode = def->sceneLight.lightCacheMode;
 		frame.litAmount = def->litAmount;
+		frame.hadPrevPos = hadPrevPos;
+		frame.prevHostRot = float4(rec.prevHostRotation[0], rec.prevHostRotation[1], rec.prevHostRotation[2], rec.prevHostRotation[3]);
+		frame.hasPrevHostRot = rec.hasPrevHostRotation;
+		frame.isNamedBoneHost = (rec.hostKind == GPUParticlesKernel::HostKind::ObjectRefNode && !rec.nodeName.empty());
+		frame.currentNodeIdentity = hostNodeIdentity;
+		frame.prevNodeIdentity = rec.lastNodeIdentity;
+		frame.prevSmoothedNodeVelocity = float3(rec.smoothedNodeVelocity[0], rec.smoothedNodeVelocity[1], rec.smoothedNodeVelocity[2]);
+		frame.useHostRotateDirection = rec.rotateDirection;
 
 		resolveInstanceFrame(
 			frame, canEmit, travelDistance, surfaceArea, dynSource,
 			static_cast<uint64_t>(rec.pendingBurstCount), false,
 			hasHostRotation ? &hostRotation : nullptr, globalInstanceId);
+
+		if (isCpuNativeContact && !a_paused && a_simDt > 0.0f) {
+			rec.smoothedNodeVelocity[0] = frame.nextSmoothedNodeVelocity.x;
+			rec.smoothedNodeVelocity[1] = frame.nextSmoothedNodeVelocity.y;
+			rec.smoothedNodeVelocity[2] = frame.nextSmoothedNodeVelocity.z;
+			rec.lastNodeIdentity = frame.currentNodeIdentity;
+		}
 
 		auto& rd = dynamicRenderDataScratch[slot];
 		for (uint32_t k = 0; k < 4; ++k) {
@@ -804,6 +930,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		participant.occlude = EmitterOccluded(*def);
 		participant.draining = rec.state == GPUParticlesKernel::InstanceState::Draining;
 		participant.isOpaque = (def->blendMode == BlendMode::Opaque);
+		participant.localSpace = (def->simulationSpace == EmitterDefinition::SimulationSpace::Local);
 		participant.litAmount = def->litAmount;
 		participant.receiveParticleLights = def->sceneLight.receiveParticleLights;
 		participant.receiveLightMask = def->sceneLight.receiveLightMask;
@@ -876,7 +1003,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		if (p.globalInstanceId >= simTableCapacity)
 			continue;
 		const auto& sim = dynamicSimDataScratch[p.globalInstanceId];
-		const float3 worldPos(sim.positionAndRadius[0], sim.positionAndRadius[1], sim.positionAndRadius[2]);
+		const auto& pose = instancePoseScratch[p.globalInstanceId];
+		const float3 worldPos(pose.curPos[0], pose.curPos[1], pose.curPos[2]);
 		const float maxExt = std::max({ sim.halfExtentsAndJitter[0], sim.halfExtentsAndJitter[1], sim.halfExtentsAndJitter[2], sim.positionAndRadius[3] });
 		const float conservativeRadius = maxExt + std::max(sim.gravityAndSpeedMax[3], 0.0f) * std::max(sim.lifeAndShapeBias[1], 0.0f);
 		assignLocalAtlasSlot(p.globalInstanceId, static_cast<RenderMode>(p.renderMode), p.litAmount, p.lightCacheMode,
@@ -994,6 +1122,10 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 					*dynamicMeshActiveSlabsBuffer, std::span<const GPUParticlesBatch::ActiveSlabChunk>(dynamicMeshActiveSlabsScratch), GPUParticlesBatch::DynamicTailPolicy::LeaveUninitialized);
 		}
 
+		if (GPUParticlesBatch::EnsureDynamicStructuredBuffer<GPUParticlesBatch::InstancePoseEntry>(instancePoseBuffer, instancePoseCapacity, simTableCapacity, "GPUParticles::InstancePoses")) {
+			GPUParticlesBatch::UploadDynamicStructuredBuffer<GPUParticlesBatch::InstancePoseEntry>(
+				*instancePoseBuffer, std::span<const GPUParticlesBatch::InstancePoseEntry>(instancePoseScratch), GPUParticlesBatch::DynamicTailPolicy::ZeroUnused);
+		}
 		if (meshTotalSpawns > 0 && !dynamicMeshEmitPrefixScratch.empty()) {
 			if (GPUParticlesBatch::EnsureDynamicStructuredBuffer<GPUParticlesBatch::EmitPrefixEntry>(dynamicMeshEmitPrefixBuffer, dynamicMeshEmitPrefixCapacity, static_cast<uint32_t>(dynamicMeshEmitPrefixScratch.size()), "GPUParticles::DynamicMeshEmitPrefix")) {
 				GPUParticlesBatch::UploadDynamicStructuredBuffer<GPUParticlesBatch::EmitPrefixEntry>(
@@ -1042,8 +1174,9 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		if (!shader || spawnCount == 0u || !emitterCB || !perFrameCB)
 			return false;
 		const auto& def = *frame.def;
-		EmitterData emitterData = BuildEmitterData(def, frame.worldPos, frame.globalInstanceId, frame.slotBase, spawnCount);
-		emitterData.prevPosition = frame.prevWorldPos;
+		const float3 emitOrigin = frame.isLocalSpace ? float3(0.0f, 0.0f, 0.0f) : frame.worldPos;
+		EmitterData emitterData = BuildEmitterData(def, emitOrigin, frame.globalInstanceId, frame.slotBase, spawnCount);
+		emitterData.prevPosition = frame.isLocalSpace ? float3(0.0f, 0.0f, 0.0f) : frame.prevWorldPos;
 		emitterData.direction = frame.resolvedDirection;
 		emitterData.gravity = frame.resolvedGravity;
 		emitterData.maxParticles = (frame.mode == RenderMode::Ribbon) ? frame.ribbonSlotQuota : frame.logicalQuota;
@@ -1101,31 +1234,51 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 						(!meshSurface->hasSmoothField || std::abs(meshSurface->builtSmoothRadius - def.shape.meshNormalSmoothRadius) > 1e-3f)) {
 						meshEmission.ComputeSmoothNormals(globals::d3d::device, a_context, *meshSurface, def.shape.meshNormalSmoothRadius);
 					}
-					float3 axis = frame.resolvedDirection;
-					const float axisLenSq = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z;
-					if (axisLenSq > 1e-12f) {
-						const float inv = 1.0f / std::sqrt(axisLenSq);
-						axis = float3(axis.x * inv, axis.y * inv, axis.z * inv);
+					float3 tangent(1.0f, 0.0f, 0.0f), bitangent(0.0f, 1.0f, 0.0f), axis(0.0f, 0.0f, 1.0f);
+					if (frame.useShapeOrientation) {
+						const float4 q = frame.shapeOrientation;
+						const auto qrot = [&q](const float3& v) {
+							const float3 qv(q.x, q.y, q.z);
+							const float3 t = float3(
+								2.0f * (qv.y * v.z - qv.z * v.y),
+								2.0f * (qv.z * v.x - qv.x * v.z),
+								2.0f * (qv.x * v.y - qv.y * v.x));
+							const float3 c(
+								qv.y * t.z - qv.z * t.y,
+								qv.z * t.x - qv.x * t.z,
+								qv.x * t.y - qv.y * t.x);
+							return v + t * q.w + c;
+						};
+						tangent = qrot(float3(1.0f, 0.0f, 0.0f));
+						bitangent = qrot(float3(0.0f, 1.0f, 0.0f));
+						axis = qrot(float3(0.0f, 0.0f, 1.0f));
 					} else {
-						axis = float3(0.0f, 0.0f, 1.0f);
-					}
-					float3 tangent(1.0f, 0.0f, 0.0f), bitangent(0.0f, 1.0f, 0.0f);
-					if (std::abs(axis.z) > 0.999f) {
-						bitangent = axis.z > 0.0f ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, -1.0f, 0.0f);
-					} else {
-						const float3 rawT(-axis.y, axis.x, 0.0f);
-						const float tInv = 1.0f / std::sqrt(rawT.x * rawT.x + rawT.y * rawT.y);
-						tangent = float3(rawT.x * tInv, rawT.y * tInv, 0.0f);
-						bitangent = float3(
-							axis.y * tangent.z - axis.z * tangent.y,
-							axis.z * tangent.x - axis.x * tangent.z,
-							axis.x * tangent.y - axis.y * tangent.x);
+						axis = frame.resolvedDirection;
+						const float axisLenSq = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z;
+						if (axisLenSq > 1e-12f) {
+							const float inv = 1.0f / std::sqrt(axisLenSq);
+							axis = float3(axis.x * inv, axis.y * inv, axis.z * inv);
+						} else {
+							axis = float3(0.0f, 0.0f, 1.0f);
+						}
+						if (std::abs(axis.z) > 0.999f) {
+							bitangent = axis.z > 0.0f ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, -1.0f, 0.0f);
+						} else {
+							const float3 rawT(-axis.y, axis.x, 0.0f);
+							const float tInv = 1.0f / std::sqrt(rawT.x * rawT.x + rawT.y * rawT.y);
+							tangent = float3(rawT.x * tInv, rawT.y * tInv, 0.0f);
+							bitangent = float3(
+								axis.y * tangent.z - axis.z * tangent.y,
+								axis.z * tangent.x - axis.x * tangent.z,
+								axis.x * tangent.y - axis.y * tangent.x);
+						}
 					}
 					const float3 sc = def.shape.scale;
+					const float3 meshOrigin = frame.isLocalSpace ? float3(0.0f, 0.0f, 0.0f) : frame.worldPos;
 					DirectX::XMFLOAT4X4 meshTransform{
-						tangent.x * sc.x, bitangent.x * sc.y, axis.x * sc.z, frame.worldPos.x,
-						tangent.y * sc.x, bitangent.y * sc.y, axis.y * sc.z, frame.worldPos.y,
-						tangent.z * sc.x, bitangent.z * sc.y, axis.z * sc.z, frame.worldPos.z,
+						tangent.x * sc.x, bitangent.x * sc.y, axis.x * sc.z, meshOrigin.x,
+						tangent.y * sc.x, bitangent.y * sc.y, axis.y * sc.z, meshOrigin.y,
+						tangent.z * sc.x, bitangent.z * sc.y, axis.z * sc.z, meshOrigin.z,
 						0.0f,             0.0f,               0.0f,          1.0f
 					};
 					boundMeshEmission = meshEmission.BindForEmit(
@@ -1250,14 +1403,19 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 	}
 	const uint32_t localAtlasSlotCountForSim = atlasReductionPrepared ? static_cast<uint32_t>(frameLocalAtlasSlots.size()) : 0u;
 
+	if (billboardPlan.ready || crossPlan.ready || meshPlan.ready)
+		depthCollision.UpdateSimCB(a_paused);
+
 	if (billboardPlan.ready) {
-		SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), { localAtlasSlotCountForSim, 0u } };
+		SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), localAtlasSlotCountForSim, static_cast<float>(simTimeSeconds) };
 		simulateBatchedCB->Update(simCb);
-		ID3D11Buffer* cbs[1] = { simulateBatchedCB->CB() };
+		ID3D11Buffer* cbs[2] = { simulateBatchedCB->CB(), depthCollision.SimCB() };
 		ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->srv.get(), dynamicActiveSlabsBuffer->srv.get() };
+		ID3D11ShaderResourceView* poseAndDepthSrvs[2] = { InstancePoseSRV(), depthCollision.LinearDepthSRV() };
 		a_context->CSSetShader(simulateBatchedCS.get(), nullptr, 0);
-		a_context->CSSetConstantBuffers(0, 1, cbs);
+		a_context->CSSetConstantBuffers(0, 2, cbs);
 		a_context->CSSetShaderResources(0, 2, srvs);
+		a_context->CSSetShaderResources(4, 2, poseAndDepthSrvs);
 		if (atlasReductionPrepared) {
 			ID3D11UnorderedAccessView* atlasUav[1] = { lightProxy.LocalAtlasReductionUAV() };
 			ID3D11ShaderResourceView* atlasMapSrv[1] = { lightProxy.LocalAtlasInstanceMapSRV() };
@@ -1271,6 +1429,10 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			a_context->CSSetUnorderedAccessViews(4, 1, nullAtlasUav, nullptr);
 			a_context->CSSetShaderResources(3, 1, nullAtlasMapSrv);
 		}
+		ID3D11ShaderResourceView* nullPoseAndDepthSrvs[2] = { nullptr, nullptr };
+		ID3D11Buffer* nullDepthCb[1] = { nullptr };
+		a_context->CSSetShaderResources(4, 2, nullPoseAndDepthSrvs);
+		a_context->CSSetConstantBuffers(1, 1, nullDepthCb);
 		billboardPlan.executed = true;
 	}
 
@@ -1308,13 +1470,15 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		}
 
 		if (simulateBatchedCrossCS && simulateBatchedCB && dynamicCrossActiveSlabsBuffer && dynamicCrossActiveSlabsBuffer->srv) {
-			SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicCrossActiveSlabsScratch.size()), { localAtlasSlotCountForSim, 0u } };
+			SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicCrossActiveSlabsScratch.size()), localAtlasSlotCountForSim, static_cast<float>(simTimeSeconds) };
 			simulateBatchedCB->Update(simCb);
-			ID3D11Buffer* cbs[1] = { simulateBatchedCB->CB() };
+			ID3D11Buffer* cbs[2] = { simulateBatchedCB->CB(), depthCollision.SimCB() };
 			ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->srv.get(), dynamicCrossActiveSlabsBuffer->srv.get() };
+			ID3D11ShaderResourceView* poseAndDepthSrvs[2] = { InstancePoseSRV(), depthCollision.LinearDepthSRV() };
 			a_context->CSSetShader(simulateBatchedCrossCS.get(), nullptr, 0);
-			a_context->CSSetConstantBuffers(0, 1, cbs);
+			a_context->CSSetConstantBuffers(0, 2, cbs);
 			a_context->CSSetShaderResources(0, 2, srvs);
+			a_context->CSSetShaderResources(4, 2, poseAndDepthSrvs);
 			if (atlasReductionPrepared) {
 				ID3D11UnorderedAccessView* atlasUav[1] = { lightProxy.LocalAtlasReductionUAV() };
 				ID3D11ShaderResourceView* atlasMapSrv[1] = { lightProxy.LocalAtlasInstanceMapSRV() };
@@ -1328,6 +1492,10 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 				a_context->CSSetUnorderedAccessViews(4, 1, nullAtlasUav, nullptr);
 				a_context->CSSetShaderResources(3, 1, nullAtlasMapSrv);
 			}
+			ID3D11ShaderResourceView* nullPoseAndDepthSrvs[2] = { nullptr, nullptr };
+			ID3D11Buffer* nullDepthCb[1] = { nullptr };
+			a_context->CSSetShaderResources(4, 2, nullPoseAndDepthSrvs);
+			a_context->CSSetConstantBuffers(1, 1, nullDepthCb);
 			crossPlan.executed = true;
 		}
 
@@ -1376,14 +1544,20 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		}
 
 		if (simulateBatchedMeshCS && simulateBatchedCB && dynamicMeshActiveSlabsBuffer && dynamicMeshActiveSlabsBuffer->srv) {
-			SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicMeshActiveSlabsScratch.size()), { 0u, 0u } };
+			SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicMeshActiveSlabsScratch.size()), 0u, static_cast<float>(simTimeSeconds) };
 			simulateBatchedCB->Update(simCb);
-			ID3D11Buffer* cbs[1] = { simulateBatchedCB->CB() };
+			ID3D11Buffer* cbs[2] = { simulateBatchedCB->CB(), depthCollision.SimCB() };
 			ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->srv.get(), dynamicMeshActiveSlabsBuffer->srv.get() };
+			ID3D11ShaderResourceView* poseAndDepthSrvs[2] = { InstancePoseSRV(), depthCollision.LinearDepthSRV() };
 			a_context->CSSetShader(simulateBatchedMeshCS.get(), nullptr, 0);
-			a_context->CSSetConstantBuffers(0, 1, cbs);
+			a_context->CSSetConstantBuffers(0, 2, cbs);
 			a_context->CSSetShaderResources(0, 2, srvs);
+			a_context->CSSetShaderResources(4, 2, poseAndDepthSrvs);
 			a_context->Dispatch(static_cast<uint32_t>(dynamicMeshActiveSlabsScratch.size()), 1u, 1u);
+			ID3D11ShaderResourceView* nullPoseAndDepthSrvs[2] = { nullptr, nullptr };
+			ID3D11Buffer* nullDepthCb[1] = { nullptr };
+			a_context->CSSetShaderResources(4, 2, nullPoseAndDepthSrvs);
+			a_context->CSSetConstantBuffers(1, 1, nullDepthCb);
 			meshPlan.executed = true;
 		}
 
@@ -1443,10 +1617,23 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 				def.lastSpawnCount = frame.spawnCount;
 				def.previousWorldPosition = frame.worldPos;
 				def.emitterInitialized = true;
+				def.previousHostRotation = frame.curHostRot;
+				def.hasPreviousHostRotation = true;
+				def.smoothedNodeVelocity = frame.nextSmoothedNodeVelocity;
+				def.lastNodeIdentity = frame.currentNodeIdentity;
 			} else if (frame.dynamicSlot < mutableInstances.size()) {
 				auto& rec = mutableInstances[frame.dynamicSlot];
 				rec.emissionClock = frame.nextClock;
 				rec.pendingBurstCount = 0;
+				rec.prevHostRotation[0] = frame.curHostRot.x;
+				rec.prevHostRotation[1] = frame.curHostRot.y;
+				rec.prevHostRotation[2] = frame.curHostRot.z;
+				rec.prevHostRotation[3] = frame.curHostRot.w;
+				rec.hasPrevHostRotation = true;
+				rec.smoothedNodeVelocity[0] = frame.nextSmoothedNodeVelocity.x;
+				rec.smoothedNodeVelocity[1] = frame.nextSmoothedNodeVelocity.y;
+				rec.smoothedNodeVelocity[2] = frame.nextSmoothedNodeVelocity.z;
+				rec.lastNodeIdentity = frame.currentNodeIdentity;
 			}
 		}
 	};

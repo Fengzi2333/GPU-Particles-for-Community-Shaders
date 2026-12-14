@@ -22,9 +22,17 @@
 #include <REX/W32/KERNEL32.h>
 
 #include <limits>
+#include <string>
+#include <vector>
 
 namespace GPUParticlesNativeInputs
 {
+	struct ObservedEvent
+	{
+		std::string triggerText;
+		uint32_t count = 1u;
+		bool fromPlayer = false;
+	};
 	/** @brief A raw diagnostic reading. CommonLib does not attest the units of this virtual. */
 	struct RawNativeVelocity { float x{}, y{}, z{}; };
 
@@ -34,7 +42,10 @@ namespace GPUParticlesNativeInputs
 	 */
 	using WorldVelocityReader = std::optional<Velocity> (*)(RE::TESObjectREFR&) noexcept;
 
-	class Inputs final : private RE::BSTEventSink<RE::TESHitEvent>, private RE::BSTEventSink<RE::TESSpellCastEvent>
+	class Inputs final :
+		private RE::BSTEventSink<RE::TESHitEvent>,
+		private RE::BSTEventSink<RE::TESSpellCastEvent>,
+		private RE::BSTEventSink<SKSE::ModCallbackEvent>
 	{
 	public:
 		/** @brief Process-lifetime adapter; never registered on a feature/emitter instance. */
@@ -63,6 +74,9 @@ namespace GPUParticlesNativeInputs
 				return false;
 			holder->AddEventSink<RE::TESHitEvent>(this);
 			holder->AddEventSink<RE::TESSpellCastEvent>(this);
+			if (auto* modSrc = SKSE::GetModCallbackEventSource()) {
+				modSrc->AddEventSink(this);
+			}
 			installed.store(true, std::memory_order_release);
 			if (auto* tasks = SKSE::GetTaskInterface()) {
 				tasks->AddTask([]() {
@@ -70,6 +84,37 @@ namespace GPUParticlesNativeInputs
 				});
 			}
 			return true;
+		}
+
+		/** @brief Forward an observed BSAnimationGraphEvent tag for a reference handle into the bounded mailbox. */
+		void SubmitAnimEvent(uint32_t a_rawHandle, std::string_view a_tag, bool a_isPlayer = false) noexcept
+		{
+			if (a_rawHandle == 0u || a_tag.empty())
+				return;
+			RecordObservedEvent("Anim:", a_tag, a_isPlayer);
+			if (!installed.load(std::memory_order_acquire))
+				return;
+			const auto stamp = Capture();
+			if (stamp.identity) {
+				const detail::Notice notice{ detail::Notice::Kind::AnimEvent, a_rawHandle, 0u, HashTagLower(a_tag) };
+				if (stamp.identity.scene == SceneEpoch())
+					(void)mailbox.Submit(stamp, notice);
+			}
+		}
+
+		void SetEventMonitorEnabled(bool a_enabled) noexcept { eventMonitorEnabled.store(a_enabled, std::memory_order_relaxed); }
+		[[nodiscard]] bool EventMonitorEnabled() const noexcept { return eventMonitorEnabled.load(std::memory_order_relaxed); }
+		void SetEventMonitorLogToFile(bool a_enabled) noexcept { eventMonitorLogToFile.store(a_enabled, std::memory_order_relaxed); }
+		[[nodiscard]] bool EventMonitorLogToFile() const noexcept { return eventMonitorLogToFile.load(std::memory_order_relaxed); }
+		void ClearObservedEvents()
+		{
+			std::lock_guard lock(eventMonitorMutex);
+			observedEvents.clear();
+		}
+		[[nodiscard]] std::vector<ObservedEvent> SnapshotObservedEvents() const
+		{
+			std::lock_guard lock(eventMonitorMutex);
+			return observedEvents;
 		}
 
 		[[nodiscard]] uint32_t GameThreadID() const noexcept { return gameThread.load(std::memory_order_acquire); }
@@ -94,13 +139,19 @@ namespace GPUParticlesNativeInputs
 				return source && Current() ? SourceTicket{ batch.stamp.identity.scene, batch.stamp.serial, source.native_handle() } : SourceTicket{};
 			}
 
-			/** @brief Add only to existing manual births. Pass the effective source's same engine handle. */
+			/** @brief Add only to existing manual births. Pass the effective source's same engine handle (optional for global ModEvent). */
+			[[nodiscard]] uint32_t ManualBursts(TriggerSpec trigger, const RE::ObjectRefHandle& source) const noexcept
+			{
+				if (!trigger || !Current()) return 0;
+				if (trigger.kind != TriggerEvent::ModEvent && !source) return 0;
+				const auto count = batch.Count(trigger, source ? source.native_handle() : 0u);
+				// Never resolve a handle from a notification. Only verify the resolver's own handle when provided.
+				return count != 0 && (!source || source.get()) && Current() ? count : 0;
+			}
+
 			[[nodiscard]] uint32_t ManualBursts(TriggerEvent trigger, const RE::ObjectRefHandle& source) const noexcept
 			{
-				if (!source || !Current()) return 0;
-				const auto count = batch.Count(trigger, source.native_handle());
-				// Never resolve a handle from a notification. Only verify the resolver's own handle.
-				return count != 0 && source.get() && Current() ? count : 0;
+				return ManualBursts(TriggerSpec{ trigger, 0u }, source);
 			}
 
 			/** @brief Return the scaled, additive birth velocity. No provider, no motion contribution. */
@@ -270,8 +321,59 @@ namespace GPUParticlesNativeInputs
 			return RE::BSEventNotifyControl::kContinue;
 		}
 
+		RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* event, RE::BSTEventSource<SKSE::ModCallbackEvent>*) noexcept override
+		{
+			if (event && event->eventName.c_str() && event->eventName.c_str()[0] != '\0') {
+				// Third-party SKSE plugins can dispatch ModCallbackEvent with a non-form/uninitialized sender pointer; never dereference event->sender.
+				RecordObservedEvent("Mod:", event->eventName.c_str(), false);
+				const auto stamp = Capture();
+				if (stamp.identity) {
+					const detail::Notice notice{ detail::Notice::Kind::ModEvent, 0u, 0u, HashTagLower(event->eventName.c_str()) };
+					if (stamp.identity.scene == SceneEpoch()) (void)mailbox.Submit(stamp, notice);
+				}
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+
+		void RecordObservedEvent(std::string_view a_prefix, std::string_view a_tag, bool a_fromPlayer) noexcept
+		{
+			if (!eventMonitorEnabled.load(std::memory_order_relaxed) || a_tag.empty())
+				return;
+			try {
+				std::string text;
+				text.reserve(a_prefix.size() + a_tag.size());
+				text.append(a_prefix);
+				text.append(a_tag);
+				const uint64_t newHash = HashTagLower(text);
+				{
+					std::lock_guard lock(eventMonitorMutex);
+					for (size_t i = 0; i < observedEvents.size(); ++i) {
+						if (HashTagLower(observedEvents[i].triggerText) == newHash) {
+							ObservedEvent item = std::move(observedEvents[i]);
+							++item.count;
+							item.fromPlayer = item.fromPlayer || a_fromPlayer;
+							observedEvents.erase(observedEvents.begin() + static_cast<ptrdiff_t>(i));
+							observedEvents.insert(observedEvents.begin(), std::move(item));
+							goto maybe_log;
+						}
+					}
+					if (observedEvents.size() >= 64u)
+						observedEvents.pop_back();
+					observedEvents.insert(observedEvents.begin(), ObservedEvent{ text, 1u, a_fromPlayer });
+				}
+			maybe_log:
+				if (eventMonitorLogToFile.load(std::memory_order_relaxed))
+					logger::info("[GPU Particles][EventMonitor] {} (player={})", text, a_fromPlayer);
+			} catch (...) {
+			}
+		}
+
 		std::atomic<bool> installed{ false };
 		std::atomic<uint32_t> gameThread{ 0 };
 		detail::Mailbox mailbox;
+		std::atomic<bool> eventMonitorEnabled{ false };
+		std::atomic<bool> eventMonitorLogToFile{ false };
+		mutable std::mutex eventMonitorMutex;
+		std::vector<ObservedEvent> observedEvents;
 	};
 }

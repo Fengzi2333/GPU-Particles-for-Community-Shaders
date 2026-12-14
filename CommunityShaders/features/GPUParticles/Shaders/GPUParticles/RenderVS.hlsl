@@ -3,6 +3,8 @@
 // (docs/issues/camera-space-saga.md section 39.11).
 #include "GPUParticles/GPUParticles.hlsli"
 #include "GPUParticles/SortCommon.hlsli"
+#include "GPUParticles/InstancePose.hlsli"
+StructuredBuffer<GPUParticles_InstancePose> GPUParticles_InstancePoses : register(t19);
 
 #ifdef GPUPARTICLES_CROSS_BILLBOARD
 #include "GPUParticles/CrossBillboard.hlsli"
@@ -272,6 +274,7 @@ float3 GPUParticles_EvaluateSegCVs(float3 worldPos, uint emitterIndex, uint part
 #endif
 VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 {
+	VSOutput output = (VSOutput)0;
 #ifdef GPUPARTICLES_RIBBON_RENDER
 	VSOutput ribbonEmpty=(VSOutput)0; ribbonEmpty.positionCS=float4(0,0,0,1);
 	if(RibbonDraw.y==0) return ribbonEmpty;
@@ -324,11 +327,10 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 #ifdef GPUPARTICLES_CROSS_BILLBOARD
 		return empty;
 #else
-		VSOutput emptySorted = (VSOutput)0;
-		emptySorted.positionCS = float4(0, 0, 0, 1);
-		return emptySorted;
+		output.positionCS = float4(0, 0, 0, 1);
+		return output;
 #endif
-	}
+	} else {
 #ifdef GPUPARTICLES_CROSS_BILLBOARD
 	if (GPUParticles_IsCrossPrimitive(slotIndex)) {
 		plane = GPUParticles_UnpackCrossPlane(slotIndex);
@@ -386,7 +388,15 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 			if (state.valid == 0u) return empty;
 			float2 crossCorner = GPUParticles_QuadCorner(vertexID);
 			float3 offset = GPUParticles_CrossVertexOffset(geometry, state, plane, size, crossCorner);
-			float3 absolute = particle.position + offset;
+			GPUParticles_InstancePose crossPose;
+			float3 crossCenterWS = particle.position;
+			float3 crossMotionVelWS = particle.velocity;
+			if (GPUParticles_LoadLocalPose(particle.emitterIndex, GPUParticles_InstancePoses, crossPose)) {
+				crossCenterWS = GPUParticles_TransformPointToWorld(particle.position, crossPose);
+				offset = GPUParticles_TransformVectorToWorld(offset, crossPose);
+				crossMotionVelWS = GPUParticles_LocalMotionVelocityWS(particle.position, particle.velocity, crossPose, GPUParticles_DeltaTimeAndTime.x);
+			}
+			float3 absolute = crossCenterWS + offset;
 			float3 relative = absolute - GPUParticles_CameraPosAdjust.xyz;
 			float3 view = mul(GPUParticles_CameraView, float4(relative,1)).xyz;
 			VSOutput crossOutput = (VSOutput)0;
@@ -400,15 +410,15 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 			crossOutput.cameraWS = GPUParticles_CameraPosAdjust.xyz;
 			crossOutput.viewPos = view;
 			crossOutput.emitterIndex = particleEmitterIndex;
-			crossOutput.particleCenterWS = particle.position;
-			crossOutput.motionVelocityWS = particle.velocity;
+			crossOutput.particleCenterWS = crossCenterWS;
+			crossOutput.motionVelocityWS = crossMotionVelWS;
 			uint crossPointCount, crossPointStride;
 			GPUParticles_PointResults.GetDimensions(crossPointCount, crossPointStride);
 			float crossLit = 0.0f, crossLightCtrl = 0.0f;
 			GPUParticles_LoadEmitterLightParams(particleEmitterIndex, crossLit, crossLightCtrl);
 			const bool isolateProxyDirect = ((GPUParticles_VsProxyInfo.w >> 8u) & 7u) == 1u;
 			crossOutput.pointLighting = (!isolateProxyDirect && slotIndex < crossPointCount ? GPUParticles_PointResults[slotIndex].rgb : 0.0f.xxx) +
-				GPUParticles_EvaluateSegCVs(particle.position, particleEmitterIndex, slotIndex, 3u, crossLightCtrl, crossLit);
+				GPUParticles_EvaluateSegCVs(crossCenterWS, particleEmitterIndex, slotIndex, 3u, crossLightCtrl, crossLit);
 			return crossOutput;
 		}
 	}
@@ -440,7 +450,14 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	// per frame block, NOT in the particle buffer, so the simulation's own output stays
 	// untouched and the panel's ParticlePos readout stays comparable. Mode 0 is the
 	// shipping expression, and a frame with flags == 0 is bit for bit the old draw.
-	float3 worldPosition = particle.position;
+	GPUParticles_InstancePose bbPose;
+	float3 particleCenterWS = particle.position;
+	float3 bbMotionVelWS = particle.velocity;
+	if (GPUParticles_LoadLocalPose(particleEmitterIndex, GPUParticles_InstancePoses, bbPose)) {
+		particleCenterWS = GPUParticles_TransformPointToWorld(particle.position, bbPose);
+		bbMotionVelWS = GPUParticles_LocalMotionVelocityWS(particle.position, particle.velocity, bbPose, GPUParticles_DeltaTimeAndTime.x);
+	}
+	float3 worldPosition = particleCenterWS;
 	const uint projectionProbe = (GPUParticles_Flags >> GPUPARTICLES_PROJECTION_SHIFT) & GPUPARTICLES_PROJECTION_MASK;
 	if (projectionProbe == GPUPARTICLES_PROJECTION_ABSOLUTE) {
 		worldPosition = GPUParticles_DebugParticlePos.xyz;
@@ -534,7 +551,6 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 		viewOffset = GPUParticles_QuadExtent(corner, size);
 	viewPosition.xy += viewOffset;
 
-	VSOutput output;
 	// Two ways to reach clip space from here, and the panel's Matrix Source probe picks between
 	// them (docs/issues/camera-space-saga.md section 39.11). The default multiplies the view and
 	// projection matrices separately, which is what every shader in the tree does. The terrain
@@ -580,8 +596,8 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	// The particle's own position, the centre of the billboard: the point the shadow
 	// and the sky's visibility are taken at. It is absolute world space, like every
 	// other position the particle path carries (docs/particle-emission-pool.md).
-	output.particleCenterWS = particle.position;
-	output.motionVelocityWS = particle.velocity;
+	output.particleCenterWS = particleCenterWS;
+	output.motionVelocityWS = bbMotionVelWS;
 	// t3 carries T5 bounce centers when enabled; VS exception path evaluates Seg C directly.
 	uint pointCount, pointStride;
 	GPUParticles_PointResults.GetDimensions(pointCount, pointStride);
@@ -589,7 +605,7 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	GPUParticles_LoadEmitterLightParams(particleEmitterIndex, bbLit, bbLightCtrl);
 	const bool isolateProxyDirect = ((GPUParticles_VsProxyInfo.w >> 8u) & 7u) == 1u;
 	output.pointLighting = (!isolateProxyDirect && slotIndex < pointCount ? GPUParticles_PointResults[slotIndex].rgb : 0.0f.xxx) +
-		GPUParticles_EvaluateSegCVs(particle.position, particleEmitterIndex, slotIndex, 3u, bbLightCtrl, bbLit);
+		GPUParticles_EvaluateSegCVs(particleCenterWS, particleEmitterIndex, slotIndex, 3u, bbLightCtrl, bbLit);
 	output.cameraWS = GPUParticles_CameraPosAdjust.xyz;
 	// The clip probe payload: exactly the view space position this shader computed, unprojected and
 	// uninterpolated in meaning (it is a per vertex value, so the pixel shader receives the
@@ -599,5 +615,8 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	output.ribbonTile = 0u; // Legacy entries in a mixed list retain the s1 clamp material path.
 #endif
 	return output;
+#if defined(GPUPARTICLES_SORTED_LIST) || defined(GPUPARTICLES_VISIBLE_LIST)
+	}
+#endif
 }
 #endif // !GPUPARTICLES_TRANSMITTANCE_SURFACE_VS

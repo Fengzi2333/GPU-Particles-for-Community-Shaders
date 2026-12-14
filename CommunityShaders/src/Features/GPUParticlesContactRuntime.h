@@ -194,7 +194,7 @@ bool GPUParticles::PrepareNativeContactFrame(float dt, bool paused)
 	auto* device = globals::d3d::device;
 	bool needCross = false, needMesh = false;
 	for (const auto& emitter : emitters) {
-		if (emitter.contact.mode == GPUParticlesContact::Mode::Off) continue;
+		if (!emitter.contact.IsNativePick()) continue;
 		if (emitter.contactBase == UINT32_MAX && tier1ContactSlots == 0u) continue;
 		needCross |= emitter.renderMode == RenderMode::CrossBillboard;
 		needMesh |= emitter.renderMode == RenderMode::Mesh;
@@ -258,7 +258,7 @@ bool GPUParticles::PrepareNativeContactFrame(float dt, bool paused)
 			state.publishShaders[0].attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(path, {}, "cs_5_0")));
 			bool cross = false, mesh = false;
 			for (const auto& emitter : emitters) {
-				if (emitter.contact.mode == GPUParticlesContact::Mode::Off) continue;
+				if (!emitter.contact.IsNativePick()) continue;
 				if (emitter.contactBase == UINT32_MAX && tier1ContactSlots == 0u) continue;
 				cross |= emitter.renderMode == RenderMode::CrossBillboard;
 				mesh |= emitter.renderMode == RenderMode::Mesh;
@@ -324,7 +324,7 @@ bool GPUParticles::PrepareNativeContactFrame(float dt, bool paused)
 		} else if (!state.allocationFailed) {
 			state.building = std::make_shared<Work>(totalContactSlots, nativeContactEmitters);
 		}
-		if (state.building) state.building->Begin(now, state.accumulatedDt);
+		if (state.building) state.building->Begin(now, state.accumulatedDt, static_cast<float>(simTimeSeconds));
 	} catch (...) {
 		state.allocationFailed = true;
 		logger::warn("[GPUParticles Contact] cannot allocate CPU batch for {} slots; pending output remains governed by the current ticket", totalContactSlots);
@@ -343,6 +343,7 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 	if (!quota || !RangeFits(begin, quota, nativeContactSlots)) return;
 	if (definition.shape.type == ShapeType::PointCloud && definition.shape.contactPoints.empty()) return;
 	const auto origin = ResolveWorldOrigin(definition);
+	const bool hadPrevPos = definition.emitterInitialized;
 	if (!definition.emitterInitialized) {
 		definition.previousWorldPosition = origin;
 		definition.emitterInitialized = true;
@@ -354,6 +355,8 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 		definition.pendingManualBursts -= std::min(definition.pendingManualBursts, schedule.manual);
 		definition.nativeContactBursts.Published(schedule.nativeSource, schedule.nativeBursts);
 		definition.previousWorldPosition = float3(schedule.origin.x, schedule.origin.y, schedule.origin.z);
+		definition.smoothedNodeVelocity = float3(schedule.smoothedNodeVelocity.x, schedule.smoothedNodeVelocity.y, schedule.smoothedNodeVelocity.z);
+		definition.lastNodeIdentity = schedule.nodeIdentity;
 	};
 
 	const Work::Input* readyEntry = nullptr;
@@ -437,19 +440,49 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 		variant >= 2u ? meshRuntime->frameMetadata[emitterIndex].frameOrientation : GPUParticlesCross::Quaternion{};
 	schedule.birthOrientation = { saved.x, saved.y, saved.z, saved.w };
 	const uint32_t requested = sched.totalSpawnCount;
+	const void* curNodeId = static_cast<const void*>(definition.attachNode.get());
+	const float3 nextSmoothed = ComputeFilteredNodeDeltaVelocity(
+		origin, definition.previousWorldPosition, hadPrevPos, stepDt,
+		curNodeId, definition.lastNodeIdentity, definition.smoothedNodeVelocity);
+	schedule.smoothedNodeVelocity = ToContact(nextSmoothed);
+	schedule.nodeIdentity = curNodeId;
+
+	const bool useNodeDelta = definition.sourceVelocityScale != 0.0f &&
+		(definition.velocitySource == EmitterDefinition::VelocitySourceMode::NodeDelta ||
+		(definition.velocitySource == EmitterDefinition::VelocitySourceMode::Auto && definition.attachNode != nullptr));
+	const GPUParticlesContact::Vec3 resolvedInheritedVel = useNodeDelta ?
+		GPUParticlesContact::Vec3{
+			nextSmoothed.x * definition.sourceVelocityScale,
+			nextSmoothed.y * definition.sourceVelocityScale,
+			nextSmoothed.z * definition.sourceVelocityScale } :
+		GPUParticlesContact::Vec3{ inheritedVelocity.x, inheritedVelocity.y, inheritedVelocity.z };
+
 	schedule.nativeBursts = nativeBursts;
-	if (nativeBursts || (requested && inheritedVelocity != GPUParticlesNativeInputs::Velocity{}))
+	if (nativeBursts || (!useNodeDelta && requested && inheritedVelocity != GPUParticlesNativeInputs::Velocity{}))
 		schedule.nativeSource = nativeSource;
 	const auto emitter = BuildEmitterData(definition, origin, emitterIndex, definition.slotBase, requested);
+	bool hasShapeQuat = false;
+	const bool needHostRot = definition.attachRotateDirection ||
+		(definition.shape.inheritHostRotation == ShapeDefinition::HostRotationMode::On);
+	const RE::NiMatrix3* rotPtr = (definition.attachNode && needHostRot) ? &definition.attachNode->world.rotate : nullptr;
+	const float4 shapeQuat = ResolveShapeOrientationQuat(definition.shape, definition.attachRotateDirection, rotPtr, hasShapeQuat);
 	const BirthInput birth{ .previousOrigin = ToContact(emitter.prevPosition), .origin = ToContact(emitter.position),
 		.direction = ToContact(emitter.direction), .halfExtents = ToContact(emitter.halfExtents),
 		.shape = static_cast<Shape>(emitter.shapeType), .shapeMode = emitter.shapeMode,
 		.radius = emitter.radius, .height = emitter.shapeHeight, .scale = ToContact(emitter.shapeScale), .jitter = emitter.shapeJitter, .surfaceBias = emitter.surfaceBias,
 		.spread = emitter.spread, .speedMin = emitter.speedMinMax.x, .speedMax = emitter.speedMinMax.y,
 		.lifeMin = emitter.lifeMin, .lifeMax = emitter.lifeMax, .points = definition.shape.contactPoints,
-		.inheritedVelocity = { inheritedVelocity.x, inheritedVelocity.y, inheritedVelocity.z },
-		.sizeJitter = definition.sizeJitter, .sizeJitterRange = definition.sizeJitterRange };
-	input.gravity = ToContact(emitter.gravity);
+		.inheritedVelocity = resolvedInheritedVel,
+		.sizeJitter = definition.sizeJitter, .sizeJitterRange = definition.sizeJitterRange,
+		.shapeOrientation = { shapeQuat.x, shapeQuat.y, shapeQuat.z, shapeQuat.w },
+		.velocityMode = static_cast<uint32_t>(definition.velocityMode) };
+	input.forces = {
+		ToContact(emitter.gravity),
+		definition.drag,
+		definition.axialAccel,
+		definition.turbulenceStrength,
+		definition.turbulenceFreq
+	};
 	uint32_t birthIndex = 0;
 	for (uint32_t i = 0; i < quota; ++i) {
 		const uint32_t n = begin + i;
@@ -558,6 +591,33 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 		}
 	}
 
+	// Buffer TriggerEvent bursts even while an async Contact batch is in flight (!state.building),
+	// matching static Contact's nativeContactBursts behavior so SpellCast/Hit events are never dropped.
+	if (a_native) {
+		for (uint32_t slot = 0; slot < static_cast<uint32_t>(mutableInstances.size()); ++slot) {
+			auto& rec = mutableInstances[slot];
+			if (rec.state != GPUParticlesKernel::InstanceState::Active || !rec.overrides.active ||
+				rec.simBackend != GPUParticlesKernel::SimBackend::CpuNativePick || !rec.contactSlab.valid)
+				continue;
+			const EmitterDefinition* def = nullptr;
+			uint32_t presetIndex = 0u;
+			if (!resolvePreset(rec.presetName, def, presetIndex) || !def->burstCount || !def->triggerEvent)
+				continue;
+			RE::ObjectRefHandle dynSource{};
+			if (rec.hostKind != GPUParticlesKernel::HostKind::WorldPosition && !rec.overrides.hasWorldPos && rec.targetHandle != 0u) {
+				std::memcpy(&dynSource, &rec.targetHandle, sizeof(uint32_t));
+			}
+			if (def->triggerEvent.kind == GPUParticlesNativeInputs::TriggerEvent::AnimEvent && dynSource)
+				EnsureActorAnimEventSink(dynSource);
+			const uint32_t sceneEventBursts = a_native->ManualBursts(def->triggerEvent, dynSource);
+			if (sceneEventBursts > 0u) {
+				const uint64_t totalPending = static_cast<uint64_t>(rec.pendingBurstCount) +
+					static_cast<uint64_t>(sceneEventBursts) * static_cast<uint64_t>(def->burstCount);
+				rec.pendingBurstCount = static_cast<uint32_t>(std::min<uint64_t>(totalPending, UINT32_MAX));
+			}
+		}
+	}
+
 	if (!state.building)
 		return;
 
@@ -612,15 +672,8 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 		uint32_t manualBursts = 0u;
 		uint32_t requested = 0u;
 		if (rec.state == GPUParticlesKernel::InstanceState::Active && rec.overrides.active) {
-			RE::ObjectRefHandle dynSource{};
-			if (rec.hostKind != GPUParticlesKernel::HostKind::WorldPosition && !rec.overrides.hasWorldPos && rec.targetHandle != 0u) {
-				std::memcpy(&dynSource, &rec.targetHandle, sizeof(uint32_t));
-			}
-			const uint32_t sceneEventBursts = (a_native && def->burstCount && def->triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None) ?
-				a_native->ManualBursts(def->triggerEvent, dynSource) : 0u;
 			manualBursts = rec.pendingBurstCount;
-			const uint64_t manualCount = static_cast<uint64_t>(manualBursts) +
-				static_cast<uint64_t>(sceneEventBursts) * static_cast<uint64_t>(def->burstCount);
+			const uint64_t manualCount = static_cast<uint64_t>(manualBursts);
 			requested = AdvanceEmissionSchedule(
 				*def, rec.emissionClock, stepDt, travelDistance, surfaceArea,
 				rec.overrides.rateScale, quota, manualCount).totalSpawnCount;
@@ -637,7 +690,13 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 		input.quota = quota;
 		input.variant = variant;
 		input.config = def->contact;
-		input.gravity = ToContact(resolvedGravity);
+		input.forces = {
+			ToContact(resolvedGravity),
+			def->drag,
+			def->axialAccel,
+			def->turbulenceStrength,
+			def->turbulenceFreq
+		};
 		input.schedule.accumulator = nextClock.accumulator;
 		input.schedule.timer = nextClock.burstTimer;
 		input.schedule.fired = nextClock.burstsFired;
@@ -650,6 +709,11 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 				: GPUParticlesCross::Quaternion{});
 		input.schedule.birthOrientation = { saved.x, saved.y, saved.z, saved.w };
 
+		std::array<float, 4> dynShapeQuat{ 0.0f, 0.0f, 0.0f, 0.0f };
+		if (globalInstanceId < dynamicSimDataScratch.size()) {
+			const auto& sim = dynamicSimDataScratch[globalInstanceId];
+			dynShapeQuat = { sim.shapeOrientation[0], sim.shapeOrientation[1], sim.shapeOrientation[2], sim.shapeOrientation[3] };
+		}
 		const BirthInput birth{
 			.previousOrigin = ToContact(prevPos),
 			.origin = ToContact(worldPos),
@@ -670,7 +734,9 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 			.points = def->shape.contactPoints,
 			.inheritedVelocity = inheritedVelocity,
 			.sizeJitter = def->sizeJitter,
-			.sizeJitterRange = def->sizeJitterRange
+			.sizeJitterRange = def->sizeJitterRange,
+			.shapeOrientation = dynShapeQuat,
+			.velocityMode = static_cast<uint32_t>(def->velocityMode)
 		};
 
 		uint32_t birthIndex = 0;
@@ -785,8 +851,10 @@ void GPUParticles::StepNativeContactBackend(float a_deltaTime, const GPUParticle
 			continue;
 
 		const auto source = (definition.sourceVelocityScale != 0.0f ||
-			(definition.burstCount && definition.triggerEvent != GPUParticlesNativeInputs::TriggerEvent::None)) ?
+			(definition.burstCount && static_cast<bool>(definition.triggerEvent))) ?
 			NativeEmitterSource(definition) : RE::ObjectRefHandle{};
+		if (definition.triggerEvent.kind == GPUParticlesNativeInputs::TriggerEvent::AnimEvent && source)
+			EnsureActorAnimEventSink(source);
 		const uint32_t sceneEventBursts = definition.burstCount ? a_native.ManualBursts(definition.triggerEvent, source) : 0u;
 		const auto nativeSource = a_native.TicketFor(source);
 		definition.nativeContactBursts.Observe(nativeSource, sceneEventBursts);

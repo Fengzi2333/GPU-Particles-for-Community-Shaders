@@ -16,6 +16,13 @@
 #define GPUPARTICLES_SHAPE_SURFACE 2u
 #define GPUPARTICLES_SHAPE_SEQUENTIAL 4u
 
+// Velocity launch mode bits packed in upper bits of shapeParams.y.
+#define GPUPARTICLES_VELOCITY_MODE_SHIFT 16u
+#define GPUPARTICLES_VELOCITY_MODE_MASK 3u
+#define GPUPARTICLES_VELOCITY_DIRECTION 0u
+#define GPUPARTICLES_VELOCITY_RADIAL 1u
+#define GPUPARTICLES_VELOCITY_SHAPE_NORMAL 2u
+
 struct GPUParticles_AnalyticShapeParams
 {
 	uint shapeType;
@@ -25,6 +32,7 @@ struct GPUParticles_AnalyticShapeParams
 	float3 halfExtents;
 	float surfaceBias;
 	float3 direction;
+	float4 shapeOrientation;
 };
 
 struct GPUParticles_BirthParams
@@ -112,6 +120,19 @@ float3 GPUParticles_ToWorldOffset(float3 a_local, float3 direction)
 {
 	const GPUParticles_ShapeFrame frame = GPUParticles_GetShapeFrame(direction);
 	return frame.tangent * a_local.x + frame.bitangent * a_local.y + frame.axis * a_local.z;
+}
+
+float3 GPUParticles_QuatRotate(float4 q, float3 v)
+{
+	float3 t = 2.0f * cross(q.xyz, v);
+	return v + q.w * t + cross(q.xyz, t);
+}
+
+float3 GPUParticles_ToShapeWorld(float3 a_local, float3 direction, float4 shapeQuat)
+{
+	if (dot(shapeQuat, shapeQuat) > 0.5f)
+		return GPUParticles_QuatRotate(shapeQuat, a_local);
+	return GPUParticles_ToWorldOffset(a_local, direction);
 }
 
 // --- Sphere -------------------------------------------------------------------------
@@ -211,35 +232,115 @@ float3 GPUParticles_SampleCylinderSurface(uint seed, float radiusIn, float shape
 	return GPUParticles_ToWorldOffset(localPos, direction);
 }
 
-float3 GPUParticles_SampleAnalyticShape(GPUParticles_AnalyticShapeParams shape, uint seed)
+float3 GPUParticles_SampleAnalyticShapeWithNormal(GPUParticles_AnalyticShapeParams shape, uint seed, out float3 outNormalWS)
 {
+	outNormalWS = float3(0.0f, 0.0f, 1.0f);
 	const uint both = GPUPARTICLES_SHAPE_VOLUME | GPUPARTICLES_SHAPE_SURFACE;
 	uint selectionSeed = seed ^ 0x9E3779B9u;
 	const bool surface = (shape.shapeMode & both) == both ?
 	                         (GPUParticles_Rand(selectionSeed) < shape.surfaceBias) :
 	                         ((shape.shapeMode & GPUPARTICLES_SHAPE_SURFACE) != 0u);
 
+	float3 localPos = 0.0f.xxx;
+	float3 localNormal = float3(0.0f, 0.0f, 1.0f);
+
+	if (shape.shapeType == GPUPARTICLES_SHAPE_BOX) {
+		const float3 extents = max(shape.halfExtents, float3(1e-5, 1e-5, 1e-5));
+		localPos = (float3(GPUParticles_Rand(seed), GPUParticles_Rand(seed), GPUParticles_Rand(seed)) * 2.0 - 1.0) * extents;
+		if (surface) {
+			const float areaX = extents.y * extents.z;
+			const float areaY = extents.x * extents.z;
+			const float areaZ = extents.x * extents.y;
+			const float pick = GPUParticles_Rand(seed) * (2.0 * (areaX + areaY + areaZ));
+			if (pick < areaX) {
+				localPos.x = -extents.x;
+				localNormal = float3(-1.0f, 0.0f, 0.0f);
+			} else if (pick < 2.0 * areaX) {
+				localPos.x = extents.x;
+				localNormal = float3(1.0f, 0.0f, 0.0f);
+			} else if (pick < 2.0 * areaX + areaY) {
+				localPos.y = -extents.y;
+				localNormal = float3(0.0f, -1.0f, 0.0f);
+			} else if (pick < 2.0 * areaX + 2.0 * areaY) {
+				localPos.y = extents.y;
+				localNormal = float3(0.0f, 1.0f, 0.0f);
+			} else if (pick < 2.0 * areaX + 2.0 * areaY + areaZ) {
+				localPos.z = -extents.z;
+				localNormal = float3(0.0f, 0.0f, -1.0f);
+			} else {
+				localPos.z = extents.z;
+				localNormal = float3(0.0f, 0.0f, 1.0f);
+			}
+		} else {
+			float3 normPos = localPos / extents;
+			float3 absNorm = abs(normPos);
+			if (absNorm.x >= absNorm.y && absNorm.x >= absNorm.z)
+				localNormal = float3(normPos.x >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f);
+			else if (absNorm.y >= absNorm.z)
+				localNormal = float3(0.0f, normPos.y >= 0.0f ? 1.0f : -1.0f, 0.0f);
+			else
+				localNormal = float3(0.0f, 0.0f, normPos.z >= 0.0f ? 1.0f : -1.0f);
+		}
+	} else if (shape.shapeType == GPUPARTICLES_SHAPE_CONE) {
+		const float height = max(shape.shapeHeight, 1e-5);
+		const float h = surface ? height * sqrt(GPUParticles_Rand(seed)) : height * pow(GPUParticles_Rand(seed), 1.0 / 3.0);
+		const float radiusAtHeight = shape.radius * (h / height);
+		const float r = surface ? radiusAtHeight : radiusAtHeight * sqrt(GPUParticles_Rand(seed));
+		const float phi = GPUParticles_Rand(seed) * 6.28318530718;
+		float c = cos(phi), s = sin(phi);
+		localPos = float3(r * c, r * s, h);
+		localNormal = normalize(float3(height * c, height * s, -shape.radius));
+	} else if (shape.shapeType == GPUPARTICLES_SHAPE_CYLINDER) {
+		if (surface) {
+			const float radius = max(shape.radius, 1e-5);
+			const float height = max(shape.shapeHeight, 1e-5);
+			const float lateralArea = 6.28318530718 * radius * height;
+			const float capArea = 3.14159265359 * radius * radius;
+			const float pick = GPUParticles_Rand(seed) * (lateralArea + 2.0 * capArea);
+			if (pick < lateralArea) {
+				const float h = height * GPUParticles_Rand(seed);
+				const float phi = GPUParticles_Rand(seed) * 6.28318530718;
+				float c = cos(phi), s = sin(phi);
+				localPos = float3(radius * c, radius * s, h);
+				localNormal = float3(c, s, 0.0f);
+			} else {
+				const float capRadius = radius * sqrt(GPUParticles_Rand(seed));
+				const float phi = GPUParticles_Rand(seed) * 6.28318530718;
+				const bool topCap = pick >= lateralArea + capArea;
+				const float h = topCap ? height : 0.0;
+				localPos = float3(capRadius * cos(phi), capRadius * sin(phi), h);
+				localNormal = float3(0.0f, 0.0f, topCap ? 1.0f : -1.0f);
+			}
+		} else {
+			const float h = shape.shapeHeight * GPUParticles_Rand(seed);
+			const float r = shape.radius * sqrt(GPUParticles_Rand(seed));
+			const float phi = GPUParticles_Rand(seed) * 6.28318530718;
+			float c = cos(phi), s = sin(phi);
+			localPos = float3(r * c, r * s, h);
+			localNormal = float3(c, s, 0.0f);
+		}
+	}
+
 	float3 result = 0.0f.xxx;
-	if (surface) {
-		if (shape.shapeType == GPUPARTICLES_SHAPE_BOX)
-			result = GPUParticles_SampleBoxSurface(seed, shape.halfExtents, shape.direction);
-		else if (shape.shapeType == GPUPARTICLES_SHAPE_CONE)
-			result = GPUParticles_SampleConeSurface(seed, shape.radius, shape.shapeHeight, shape.direction);
-		else if (shape.shapeType == GPUPARTICLES_SHAPE_CYLINDER)
-			result = GPUParticles_SampleCylinderSurface(seed, shape.radius, shape.shapeHeight, shape.direction);
-		else
-			result = GPUParticles_SampleSphereSurface(seed, shape.radius);
+	if (shape.shapeType != GPUPARTICLES_SHAPE_BOX && shape.shapeType != GPUPARTICLES_SHAPE_CONE && shape.shapeType != GPUPARTICLES_SHAPE_CYLINDER) {
+		const float3 offset = GPUParticles_RandomPointInSphere(seed);
+		const float lenSq = dot(offset, offset);
+		const float3 unitDir = lenSq > 1e-12 ? offset * rsqrt(lenSq) : float3(0.0, 0.0, 1.0);
+		localPos = surface ? unitDir * shape.radius : offset * shape.radius;
+		localNormal = unitDir;
+		outNormalWS = GPUParticles_ToShapeWorld(localNormal, shape.direction, shape.shapeOrientation);
+		result = localPos;
 	} else {
-		if (shape.shapeType == GPUPARTICLES_SHAPE_BOX)
-			result = GPUParticles_SampleBoxVolume(seed, shape.halfExtents, shape.direction);
-		else if (shape.shapeType == GPUPARTICLES_SHAPE_CONE)
-			result = GPUParticles_SampleConeVolume(seed, shape.radius, shape.shapeHeight, shape.direction);
-		else if (shape.shapeType == GPUPARTICLES_SHAPE_CYLINDER)
-			result = GPUParticles_SampleCylinderVolume(seed, shape.radius, shape.shapeHeight, shape.direction);
-		else
-			result = GPUParticles_SampleSphereVolume(seed, shape.radius);
+		outNormalWS = GPUParticles_ToShapeWorld(localNormal, shape.direction, shape.shapeOrientation);
+		result = GPUParticles_ToShapeWorld(localPos, shape.direction, shape.shapeOrientation);
 	}
 	return result;
+}
+
+float3 GPUParticles_SampleAnalyticShape(GPUParticles_AnalyticShapeParams shape, uint seed)
+{
+	float3 unusedNormal = 0.0f.xxx;
+	return GPUParticles_SampleAnalyticShapeWithNormal(shape, seed, unusedNormal);
 }
 
 float GPUParticles_SubFramePreTime(float deltaTime, float subFrameT)

@@ -147,8 +147,11 @@ namespace
 		U4 slotParams;
 		U4 shapeParams;
 		F4 overrides;
+		F4 forceParams;
+		F4 shapeOrientation;
+		F4 collisionParams;
 	};
-	static_assert(sizeof(InstanceSimDataGpu) == 160);
+	static_assert(sizeof(InstanceSimDataGpu) == 208);
 
 	struct ActiveSlabChunkGpu { uint32_t chunkBase, instanceSlot; };
 	static_assert(sizeof(ActiveSlabChunkGpu) == 8);
@@ -157,7 +160,8 @@ namespace
 	{
 		float deltaTime{};
 		uint32_t activeChunkCount{};
-		uint32_t padding[2]{};
+		uint32_t localAtlasActiveSlots{};
+		float totalTime{};
 	};
 	static_assert(sizeof(SimulateBatchedCBGpu) == 16);
 
@@ -721,21 +725,21 @@ try {
 		HR(device->CreateUnorderedAccessView(boundsU32Buf.Get(), &ud2, &boundsU32UAV));
 	}
 
-	SimulateBatchedCBGpu simCBData{ 0.016f, 2u, { 2u, 0u } };
+	SimulateBatchedCBGpu simCBData{ 0.016f, 2u, 2u, 0.0f };
 	auto simCB = makeCB(sizeof(SimulateBatchedCBGpu), &simCBData);
 	{
 		ID3D11Buffer* cbs[]{ simCB.Get() };
-		ID3D11ShaderResourceView* srvs[]{ srvSimInst.Get(), srvSimChunks.Get(), nullptr, srvAtlasInstMap.Get() };
+		ID3D11ShaderResourceView* srvs[]{ srvSimInst.Get(), srvSimChunks.Get(), nullptr, srvAtlasInstMap.Get(), nullptr, nullptr };
 		ID3D11UnorderedAccessView* uavs[]{ simParticleUAV.Get(), simDeadListUAV.Get(), simDeadCountUAV.Get(), nullptr, boundsU32UAV.Get() };
 		context->CSSetShader(simBatchedCS.Get(), nullptr, 0);
 		context->CSSetConstantBuffers(0, 1, cbs);
-		context->CSSetShaderResources(0, 4, srvs);
+		context->CSSetShaderResources(0, 6, srvs);
 		context->CSSetUnorderedAccessViews(0, 5, uavs, nullptr);
 		context->Dispatch(2, 1, 1);
 		ID3D11UnorderedAccessView* nullUavs[5]{};
-		ID3D11ShaderResourceView* nullSrvs[4]{};
+		ID3D11ShaderResourceView* nullSrvs[6]{};
 		context->CSSetUnorderedAccessViews(0, 5, nullUavs, nullptr);
-		context->CSSetShaderResources(0, 4, nullSrvs);
+		context->CSSetShaderResources(0, 6, nullSrvs);
 	}
 	context->CopyResource(boundsReadBuf.Get(), boundsU32Buf.Get());
 	D3D11_MAPPED_SUBRESOURCE bMap{};

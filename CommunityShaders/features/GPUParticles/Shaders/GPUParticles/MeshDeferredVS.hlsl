@@ -11,6 +11,7 @@
 #endif
 
 #include "GPUParticles/GPUParticles.hlsli"
+#include "GPUParticles/InstancePose.hlsli"
 #include "GPUParticles/ParticleSceneLightContract.hlsli"
 #include "GPUParticles/MeshMotion.hlsli"
 #include "GPUParticles/MeshRender.hlsli" // VS b4 is the original 64B publication, not PS Permutation b4.
@@ -32,6 +33,7 @@ StructuredBuffer<MeshEmitterGpu> MeshEmitters : register(t13);
 StructuredBuffer<MeshState> MeshStates : register(t14);
 StructuredBuffer<uint4> MeshDrawEmitters : register(t15);
 StructuredBuffer<MeshMotionHistory> MeshPrevious : register(t16);
+StructuredBuffer<GPUParticles_InstancePose> GPUParticles_InstancePoses : register(t19);
 // Same surface buffer as PS t110. Needed only for an actual material range check, not shading.
 StructuredBuffer<MeshSurfaceGpu> MeshSurfaces : register(t110);
 
@@ -112,6 +114,12 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
     if (!MeshStateIndex(slot, count, config, stateIndex)) return empty;
     MeshState state = MeshStates[stateIndex]; float4 orientation;
     if ((state.valid & 1u) == 0u || !MeshUnitQuaternion(MeshFinalOrientation(state, config), orientation)) return empty;
+    float3 particleWorldPos = particle.position;
+    GPUParticles_InstancePose meshPose;
+    if (GPUParticles_LoadLocalPose(emitter.emitterIndex, GPUParticles_InstancePoses, meshPose)) {
+        particleWorldPos = GPUParticles_TransformPointToWorld(particle.position, meshPose);
+        orientation = normalize(GPUParticles_PoseQuatMul(meshPose.curRot, orientation));
+    }
     MeshTriangles.GetDimensions(count, stride);
     if (draw.x > count || draw.y > count - draw.x) return empty;
     uint4 face = MeshTriangles[draw.x + reference.y];
@@ -140,7 +148,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
         float3 candidateNormal = 0, candidateTangent = 0;
         bool frameValid = MeshDeferredFrame(candidate, scale, orientation, candidateNormal, candidateTangent);
         float3 candidateExtent = GPUParticles_CrossRotate(orientation, candidate.position * scale);
-        precise float3 candidateRelative = (particle.position - FrameBuffer::CameraPosAdjust.xyz) + candidateExtent;
+        precise float3 candidateRelative = (particleWorldPos - FrameBuffer::CameraPosAdjust.xyz) + candidateExtent;
         float4 candidateClip = mul(FrameBuffer::CameraViewProj, float4(candidateRelative, 1));
         faceValid = faceValid && frameValid && all(isfinite(candidateRelative)) && all(isfinite(candidateClip));
     }
@@ -149,10 +157,10 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
     float3 normal, tangent;
     if (!MeshDeferredFrame(vertex, scale, orientation, normal, tangent)) return empty;
     float3 extent = GPUParticles_CrossRotate(orientation, vertex.position * scale);
-    precise float3 worldPosition = (particle.position - FrameBuffer::CameraPosAdjust.xyz) + extent;
+    precise float3 worldPosition = (particleWorldPos - FrameBuffer::CameraPosAdjust.xyz) + extent;
     // On birth/slot reuse/missing history keep the CURRENT absolute pose, but use
     // the PREVIOUS camera origin. Camera-only motion must not become zero motion.
-    precise float3 previousWorldPosition = (particle.position - FrameBuffer::CameraPreviousPosAdjust.xyz) + extent;
+    precise float3 previousWorldPosition = (particleWorldPos - FrameBuffer::CameraPreviousPosAdjust.xyz) + extent;
     MeshPrevious.GetDimensions(count, stride);
     if (stateIndex < count) {
         MeshMotionHistory previous = MeshPrevious[stateIndex];
