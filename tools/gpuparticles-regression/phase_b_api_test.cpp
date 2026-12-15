@@ -2,8 +2,10 @@
 #include "GPUParticlesRuntimeKernel.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -54,7 +56,8 @@ namespace
 
 	bool MockOverrides(uint64_t a_token, const GPUParticlesDynamicOverrides* a_ov) noexcept
 	{
-		if (!MockIsReady() || !a_ov || a_ov->structSize < sizeof(GPUParticlesDynamicOverrides))
+		constexpr size_t kMinV1Size = offsetof(GPUParticlesDynamicOverrides, worldTransform);
+		if (!MockIsReady() || !a_ov || a_ov->structSize < kMinV1Size)
 			return false;
 		DynamicOverrides ov{};
 		ov.rateScale = a_ov->rateScale;
@@ -63,6 +66,10 @@ namespace
 		std::memcpy(ov.worldPos, a_ov->worldPos, sizeof(ov.worldPos));
 		ov.hasWorldPos = (a_ov->hasWorldPos != 0);
 		ov.active = (a_ov->active != 0);
+		if (a_ov->structSize >= sizeof(GPUParticlesDynamicOverrides)) {
+			std::memcpy(ov.worldTransform, a_ov->worldTransform, sizeof(ov.worldTransform));
+			ov.hasWorldTransform = (a_ov->hasWorldTransform != 0);
+		}
 		return g_kernel.EnqueueOverrides(a_token, ov);
 	}
 
@@ -133,7 +140,71 @@ int main()
 	assert(rec->overrides.rateScale == 1.75f);
 	assert(rec->pendingBurstCount == 48u);
 
-	// 3. Stop(drain=true) -> Draining -> Reaped.
+	// 3. v1 ABI backward compatibility (structSize == offsetof(worldTransform)) + worldTransform[16] rigid extraction.
+	GPUParticlesDynamicOverrides v1Ov{};
+	v1Ov.structSize = static_cast<uint32_t>(offsetof(GPUParticlesDynamicOverrides, worldTransform));
+	v1Ov.rateScale = 2.25f;
+	v1Ov.active = 1;
+	assert(api.SetDynamicOverrides(tok, &v1Ov));
+	g_kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+	rec = g_kernel.GetRecord(tok);
+	assert(rec != nullptr && rec->overrides.rateScale == 2.25f && !rec->overrides.hasWorldTransform);
+
+	GPUParticlesDynamicOverrides xfOv{};
+	xfOv.structSize = sizeof(xfOv);
+	xfOv.rateScale = 1.0f;
+	xfOv.active = 1;
+	xfOv.hasWorldTransform = 1;
+	// Scaled + 90 deg Z rotation in row-major DirectXMath layout, with translation (10, 20, 30).
+	const float scaledRot[16] = {
+		0.0f, 3.0f, 0.0f, 0.0f,
+		-2.0f, 0.0f, 0.0f, 0.0f,
+		0.0f, 0.0f, 5.0f, 0.0f,
+		10.0f, 20.0f, 30.0f, 1.0f
+	};
+	std::memcpy(xfOv.worldTransform, scaledRot, sizeof(scaledRot));
+	assert(api.SetDynamicOverrides(tok, &xfOv));
+	g_kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+	rec = g_kernel.GetRecord(tok);
+	assert(rec != nullptr && rec->overrides.hasWorldTransform);
+
+	float pos[3]{};
+	float cols[3][3]{};
+	assert(ExtractRigidBasisFromRowMajor4x4(rec->overrides.worldTransform, pos, cols));
+	assert(std::abs(pos[0] - 10.0f) < 1e-5f && std::abs(pos[1] - 20.0f) < 1e-5f && std::abs(pos[2] - 30.0f) < 1e-5f);
+	assert(std::abs(cols[0][0]) < 1e-5f && std::abs(cols[0][1] - 1.0f) < 1e-5f && std::abs(cols[0][2]) < 1e-5f);
+	assert(std::abs(cols[1][0] + 1.0f) < 1e-5f && std::abs(cols[1][1]) < 1e-5f && std::abs(cols[1][2]) < 1e-5f);
+	assert(std::abs(cols[2][2] - 1.0f) < 1e-5f);
+
+	// Mirrored negative-determinant matrix falls back to identity rotation while preserving translation.
+	const float mirrored[16] = {
+		-1.0f, 0.0f, 0.0f, 0.0f,
+		0.0f, 1.0f, 0.0f, 0.0f,
+		0.0f, 0.0f, 1.0f, 0.0f,
+		4.0f, 5.0f, 6.0f, 1.0f
+	};
+	assert(ExtractRigidBasisFromRowMajor4x4(mirrored, pos, cols));
+	assert(pos[0] == 4.0f && pos[1] == 5.0f && pos[2] == 6.0f);
+	assert(cols[0][0] == 1.0f && cols[1][1] == 1.0f && cols[2][2] == 1.0f && cols[0][1] == 0.0f);
+
+	// Degenerate zero basis falls back to identity rotation while preserving translation.
+	const float zeroBasis[16] = {
+		0.0f, 0.0f, 0.0f, 0.0f,
+		0.0f, 0.0f, 0.0f, 0.0f,
+		0.0f, 0.0f, 0.0f, 0.0f,
+		7.0f, 8.0f, 9.0f, 1.0f
+	};
+	assert(ExtractRigidBasisFromRowMajor4x4(zeroBasis, pos, cols));
+	assert(pos[0] == 7.0f && pos[1] == 8.0f && pos[2] == 9.0f);
+	assert(cols[0][0] == 1.0f && cols[1][1] == 1.0f && cols[2][2] == 1.0f);
+
+	// Non-finite translation is rejected.
+	float nanTrans[16]{};
+	nanTrans[0] = nanTrans[5] = nanTrans[10] = nanTrans[15] = 1.0f;
+	nanTrans[12] = std::numeric_limits<float>::quiet_NaN();
+	assert(!ExtractRigidBasisFromRowMajor4x4(nanTrans, pos, cols));
+
+	// 4. Stop(drain=true) -> Draining -> Reaped.
 	assert(api.StopInstance(tok, true));
 	g_kernel.ConsumeAndAdvance(0.5f, false, clears, fullWipe);
 	assert(g_kernel.GetRecord(tok) != nullptr && g_kernel.GetRecord(tok)->state == InstanceState::Draining);

@@ -44,6 +44,16 @@ typedef struct GPUParticlesDynamicOverrides
 	uint8_t hasWorldPos;
 	uint8_t active;
 	uint8_t reserved[2];
+	/* v1.1+ extension (backward-compatible via structSize):
+	 * DirectXMath row-vector 4x4 matrix:
+	 *   row 0 (m[0..2])  = local X axis
+	 *   row 1 (m[4..6])  = local Y axis
+	 *   row 2 (m[8..10]) = local Z axis
+	 *   row 3 (m[12..14]) = world translation
+	 * Only rigid translation and orthonormalized rotation are consumed (scale is ignored). */
+	float worldTransform[16];
+	uint8_t hasWorldTransform;
+	uint8_t reserved2[3];
 } GPUParticlesDynamicOverrides;
 
 typedef struct GPUParticlesAPI_v1

@@ -170,7 +170,8 @@ uint64_t GPUParticles::ApiSpawnInstance(const GPUParticlesSpawnDesc* a_desc) noe
 bool GPUParticles::ApiSetDynamicOverrides(uint64_t a_token, const GPUParticlesDynamicOverrides* a_overrides) noexcept
 {
 	try {
-		if (!IsControlPlaneReady() || !a_overrides || a_overrides->structSize < sizeof(GPUParticlesDynamicOverrides))
+		constexpr size_t kMinV1Size = offsetof(GPUParticlesDynamicOverrides, worldTransform);
+		if (!IsControlPlaneReady() || !a_overrides || a_overrides->structSize < kMinV1Size)
 			return false;
 		GPUParticlesKernel::DynamicOverrides ov{};
 		ov.rateScale = a_overrides->rateScale;
@@ -181,6 +182,11 @@ bool GPUParticles::ApiSetDynamicOverrides(uint64_t a_token, const GPUParticlesDy
 			ov.worldPos[i] = a_overrides->worldPos[i];
 		ov.hasWorldPos = (a_overrides->hasWorldPos != 0);
 		ov.active = (a_overrides->active != 0);
+		if (a_overrides->structSize >= sizeof(GPUParticlesDynamicOverrides)) {
+			for (int i = 0; i < 16; ++i)
+				ov.worldTransform[i] = a_overrides->worldTransform[i];
+			ov.hasWorldTransform = (a_overrides->hasWorldTransform != 0);
+		}
 		return runtimeKernel.EnqueueOverrides(a_token, ov);
 	} catch (...) {
 		return false;
@@ -336,6 +342,21 @@ bool GPUParticles::ResolveDynamicHostPosition(const GPUParticlesKernel::Instance
 {
 	if (a_outNodeIdentity)
 		*a_outNodeIdentity = nullptr;
+	if (a_rec.overrides.hasWorldTransform) {
+		float pos[3]{};
+		float cols[3][3]{};
+		if (!GPUParticlesKernel::ExtractRigidBasisFromRowMajor4x4(a_rec.overrides.worldTransform, pos, cols))
+			return false;
+		a_outPos = float3(pos[0], pos[1], pos[2]);
+		if (a_outRotation) {
+			for (size_t r = 0; r < 3; ++r) {
+				for (size_t c = 0; c < 3; ++c) {
+					a_outRotation->entry[r][c] = cols[c][r];
+				}
+			}
+		}
+		return true;
+	}
 	if (a_rec.hostKind == GPUParticlesKernel::HostKind::WorldPosition || a_rec.overrides.hasWorldPos) {
 		a_outPos = float3(a_rec.overrides.worldPos[0], a_rec.overrides.worldPos[1], a_rec.overrides.worldPos[2]);
 		return true;
@@ -345,7 +366,9 @@ bool GPUParticles::ResolveDynamicHostPosition(const GPUParticlesKernel::Instance
 		return false;
 
 	RE::NiAVObject* root = nullptr;
-	if (a_rec.hostKind == GPUParticlesKernel::HostKind::ObjectRefNode && !a_rec.nodeName.empty()) {
+	if ((a_rec.hostKind == GPUParticlesKernel::HostKind::ObjectRefNode ||
+			a_rec.hostKind == GPUParticlesKernel::HostKind::ActiveEffectTriple) &&
+		!a_rec.nodeName.empty()) {
 		if (auto* player = RE::PlayerCharacter::GetSingleton(); ref.get() == player) {
 			// Symmetric 1P/3P skeleton resolution (1-33-4).
 			const bool thirdPerson = player->Is3rdPersonVisible();
@@ -550,7 +573,13 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			frame.uncappedRequested = sched.uncappedRateCount + sched.autoBurst + sched.manualBurst;
 		}
 		frame.isLocalSpace = (def.simulationSpace == EmitterDefinition::SimulationSpace::Local);
-		frame.curHostRot = rotationMatrix ? MatrixToUnitQuat(*rotationMatrix) : float4(0.0f, 0.0f, 0.0f, 1.0f);
+		if (rotationMatrix) {
+			frame.curHostRot = MatrixToUnitQuat(*rotationMatrix);
+		} else if (frame.isLocalSpace && frame.hasPrevHostRot) {
+			frame.curHostRot = frame.prevHostRot;
+		} else {
+			frame.curHostRot = float4(0.0f, 0.0f, 0.0f, 1.0f);
+		}
 		{
 			auto& pose = instancePoseScratch[frame.globalInstanceId];
 			pose.curPos[0] = frame.worldPos.x;
@@ -580,7 +609,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		} else {
 			frame.resolvedDirection = def.direction;
 			frame.resolvedGravity = def.gravity;
-			if (rotationMatrix) {
+			const bool rotateDir = frame.isStatic ? def.attachRotateDirection : frame.useHostRotateDirection;
+			if (rotationMatrix && rotateDir) {
 				const auto rotate = [rotationMatrix](const float3& a_vector) {
 					const RE::NiPoint3 rotated = (*rotationMatrix) * RE::NiPoint3(a_vector.x, a_vector.y, a_vector.z);
 					return float3(rotated.x, rotated.y, rotated.z);
@@ -788,6 +818,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		RE::NiMatrix3 hostRotation{};
 		const void* hostNodeIdentity = nullptr;
 		const bool needHostRotation = rec.rotateDirection ||
+			rec.overrides.hasWorldTransform ||
 			(def->shape.inheritHostRotation == ShapeDefinition::HostRotationMode::On) ||
 			(def->simulationSpace == EmitterDefinition::SimulationSpace::Local);
 		bool hasHostRotation = false;
@@ -801,7 +832,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 				continue;
 			}
 		} else if (needHostRotation) {
-			hasHostRotation = (rec.hostKind != GPUParticlesKernel::HostKind::WorldPosition && !rec.overrides.hasWorldPos && rec.targetHandle != 0u);
+			hasHostRotation = rec.overrides.hasWorldTransform ||
+				(rec.hostKind != GPUParticlesKernel::HostKind::WorldPosition && !rec.overrides.hasWorldPos && rec.targetHandle != 0u);
 		}
 
 		const bool hadPrevPos = rec.hasLastWorldPos;
@@ -812,7 +844,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		rec.hasLastWorldPos = true;
 
 		RE::ObjectRefHandle dynSource{};
-		if (rec.hostKind != GPUParticlesKernel::HostKind::WorldPosition && !rec.overrides.hasWorldPos && rec.targetHandle != 0u) {
+		if (!rec.overrides.hasWorldTransform && rec.hostKind != GPUParticlesKernel::HostKind::WorldPosition && !rec.overrides.hasWorldPos && rec.targetHandle != 0u) {
 			std::memcpy(&dynSource, &rec.targetHandle, sizeof(uint32_t));
 		}
 
@@ -853,11 +885,12 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		frame.hadPrevPos = hadPrevPos;
 		frame.prevHostRot = float4(rec.prevHostRotation[0], rec.prevHostRotation[1], rec.prevHostRotation[2], rec.prevHostRotation[3]);
 		frame.hasPrevHostRot = rec.hasPrevHostRotation;
-		frame.isNamedBoneHost = (rec.hostKind == GPUParticlesKernel::HostKind::ObjectRefNode && !rec.nodeName.empty());
+		frame.isNamedBoneHost = ((rec.hostKind == GPUParticlesKernel::HostKind::ObjectRefNode ||
+			rec.hostKind == GPUParticlesKernel::HostKind::ActiveEffectTriple) && !rec.nodeName.empty());
 		frame.currentNodeIdentity = hostNodeIdentity;
 		frame.prevNodeIdentity = rec.lastNodeIdentity;
 		frame.prevSmoothedNodeVelocity = float3(rec.smoothedNodeVelocity[0], rec.smoothedNodeVelocity[1], rec.smoothedNodeVelocity[2]);
-		frame.useHostRotateDirection = rec.rotateDirection;
+		frame.useHostRotateDirection = rec.rotateDirection || rec.overrides.hasWorldTransform;
 
 		resolveInstanceFrame(
 			frame, canEmit, travelDistance, surfaceArea, dynSource,

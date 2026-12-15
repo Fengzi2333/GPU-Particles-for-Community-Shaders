@@ -1091,7 +1091,7 @@ void GPUParticles::LoadMaterialTextures()
 					continue;
 				}
 				const size_t nextWidth = std::max(width, metadata.width), nextHeight = std::max(height, metadata.height);
-				if (!GPUParticlesMaterial::ValidAllocation(nextWidth, nextHeight, sources.size() + 1)) {
+				if (!GPUParticlesMaterial::ValidAllocation(nextWidth, nextHeight, sources.size() + 1, scalar ? 1u : 4u)) {
 					fallback("texture pool exceeds D3D11 resource limits");
 					continue;
 				}
@@ -1110,7 +1110,7 @@ void GPUParticles::LoadMaterialTextures()
 			}
 			if (sources.empty())
 				continue;
-			if (!GPUParticlesMaterial::ValidAllocation(width, height, sources.size()))
+			if (!GPUParticlesMaterial::ValidAllocation(width, height, sources.size(), scalar ? 1u : 4u))
 				throw std::runtime_error("material array byte size exceeds hardware limit");
 			struct Prepared
 			{
@@ -1134,7 +1134,7 @@ void GPUParticles::LoadMaterialTextures()
 			desc.Height = static_cast<UINT>(height);
 			desc.MipLevels = static_cast<UINT>(prepared.front().image.GetImageCount());
 			desc.ArraySize = static_cast<UINT>(prepared.size());
-			desc.Format = scalar ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+			desc.Format = scalar ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 			desc.SampleDesc.Count = 1;
 			desc.Usage = D3D11_USAGE_DEFAULT;
 			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -6494,6 +6494,7 @@ void GPUParticles::DataLoaded()
 #include "GPUParticlesContactRuntime.h"
 #include "GPUParticlesScreenSpaceBounce.h"
 #include "GPUParticlesControlPlane.h"
+#include "GPUParticlesEngineHooks.h"
 #include "GPUParticlesBinderRuntime.h"
 
 void GPUParticles::CreateParticleBuffer()
@@ -7375,6 +7376,7 @@ namespace
 void GPUParticles::PostPostLoad()
 {
 	GPUParticlesNativeInputs::Inputs::Get().AnchorGameThread(REX::W32::GetCurrentThreadId());
+	GPUParticlesEngineHooks::InstallHooks();
 	// The engine's post processing entry point is a single call instruction, and
 	// two features patching the same call instruction means one of them silently
 	// stops running. The ownership is therefore explicit:

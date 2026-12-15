@@ -291,3 +291,89 @@ Bool Function TriggerBurst(ObjectReference akTarget, String asTag, Int aiCount =
 - **增量包（基于 `GPUParticles-1-49-0-U4-DynamicContact-Delta.zip` 覆盖安装）**：
   - `CommunityShaders\build\ALL\GPUParticles-1-50-0-U4-DynamicContact-ControlPlane-Delta.zip`（`SKSE\Plugins\CommunityShaders.dll` `23,514,112 B` + `Shaders\Features\GPUParticles.ini` `24 B`；总长 `5,964,434 B`；SHA-256 `C4AA2D44F69D9C321D022961624CF00930A4FC6FB16233845FB38CB9413DB3CF`）。
 - **状态**：待用户进游戏实机验证（检查 `Runtime Control Plane` 遥测、`"maxQuota"` / `Tier-1 Bounce Slots` 准入与 `[GPUParticles Contact]` `published_slots > 8192`，以及关闭 `DepthSort` 时动态 `CpuNativePick` Billboard 渲染）。
+
+---
+
+## 11. 运行期控制面缺口分层收口与演进规划（2026-12-14）
+
+在 `U5`（`1-57-0`）与 `P0~P3`（`1-58-0 ~ 1-62-0`）主干合龙后，对运行期控制面、资产加载、引擎事件适配与外部 API 的现存缺口做分层审计，明确区分**纯局部补丁（含现网 Bug 修复）**、**引擎事件适配层缺口**与**暂缓的结构性重构**，避免在 ROI 最低的环节引入过高复杂度。
+
+### 11.1 缺口性质分层总览
+
+| 缺口项 | 性质分类 | 核心卡点 | 改动半径 | 处置策略 |
+| --- | --- | --- | --- | --- |
+| **标量图集 `R8G8B8A8 → R8_UNORM` + 死成员 `dynamicAtlas` 清理** | 纯局部补丁 | 与动态图集解耦；[GPUParticlesSpritePrep.h](../../CommunityShaders/src/Features/GPUParticlesSpritePrep.h) 硬编码 4 BPP，需末尾抽 R 通道打包 | [GPUParticlesMaterialTexture.h](../../CommunityShaders/src/Features/GPUParticlesMaterialTexture.h)、`LoadMaterialTextures()`、`GPUParticles.h`、[material_inputs_texture_probe.cpp](../../tools/gpuparticles-regression/material_inputs_texture_probe.cpp) | **Batch 1 立即落地**（立省 75% 标量显存） |
+| **控制面 3 处现网 Bug（`ActiveEffectTriple` `nodeName` / `InheritHostRotation` 污染 `Direction` / `HostLost` 姿态弹回）** | 现网 Bug | 判定条件遗漏与 `Local` 消散重置为单位四元数 | [GPUParticlesControlPlane.h](../../CommunityShaders/src/Features/GPUParticlesControlPlane.h) | **Batch 1 立即落地** |
+| **Layer 2 刚体 `worldTransform[16]`** | 纯局部补丁（限刚体） | `GPUParticlesDynamicOverrides` 未追加矩阵字段且 `hasHostRotation` 门控仅认宿主句柄 | [GPUParticlesAPI.h](../../CommunityShaders/src/Features/GPUParticlesAPI.h)、[GPUParticlesRuntimeKernel.h](../../CommunityShaders/src/Features/GPUParticlesRuntimeKernel.h)、[GPUParticlesControlPlane.h](../../CommunityShaders/src/Features/GPUParticlesControlPlane.h) | **Batch 1 立即落地**（带 v1 ABI 兼容） |
+| **`TESEquipEvent` / `Location` / `ActorValue` + `MagicEffect` 追踪表漏洞** | 纯局部补丁 | `ModelForm` 不看装备栏；`Location` 缺 `parentLoc` 遍历；`MagicEffect` 追踪表失败锁死且 `break` | [GPUParticlesBinderCore.h](../../CommunityShaders/src/Features/GPUParticlesBinderCore.h)、[GPUParticlesBinderRuntime.h](../../CommunityShaders/src/Features/GPUParticlesBinderRuntime.h) | **Batch 1 立即落地** |
+| **`submeshFilter` 告警** | 兜底门控 | 动态实例尚未接入 `MeshSceneCapture` 8 槽池，当前配了会静默无效 | `ParseBindingsJson`（[GPUParticlesBinderCore.h](../../CommunityShaders/src/Features/GPUParticlesBinderCore.h)） | **Batch 1 补 Fail-Loud `warn`** |
+| **`MagicEffect`（NPC + 结束校验） / `Projectile` / `Hazard` / `Explosion`** | 引擎适配层缺口 | `RuntimeKernel` 内核够用，缺事件分流与跨版本 `REL::RelocationID` 适配 | 新增 `GPUParticlesEngineHooks.h` + `BindingKind` 扩展 | **Batch 2 独立专题** |
+| **四通道异步动态图集（`dynamicAtlas`）** | 真结构性问题 | 静态全载去重后仅 ~25–35 MB；改造成本涉及异步解码线程、纹理状态机与 Early 消费者 | 4 层全链 | **Deferred（明确暂缓）** |
+| **动态 `submeshFilter` 联邦化** | 真结构性问题 | `MeshSceneCapture` 按静态 `emitterIndex` 建 8 槽表，未受 `RuntimeKernel` 仲裁 | `MeshSceneCapture` + 绘制过滤 | **Deferred（按需再立项）** |
+
+---
+
+### 11.2 第一批：局部补丁与现网 Bug 收口（Batch 1，已落地并完成当前已测环境实机验收，2026-12-15，`1-64-0`）
+
+1. **标量材质图集切 `R8_UNORM` 与清理死成员 `dynamicAtlas`**：
+   - **安全后打包（避免 4 BPP 堆越界）**：保留 [GPUParticlesSpritePrep.h](../../CommunityShaders/src/Features/GPUParticlesSpritePrep.h) 的 `ResampleImage` 与 `BuildMipChain` 在 `DXGI_FORMAT_R8G8B8A8_UNORM` 下完成（`PrepareTexture` 内部源图与中间图校验仍保持 `4` BPP）；在 [GPUParticlesMaterialTexture.h](../../CommunityShaders/src/Features/GPUParticlesMaterialTexture.h) 的 `PrepareTexture` 末尾对每级 Mip 提取 R 通道打包为 `DXGI_FORMAT_R8_UNORM`。
+   - **上传与 HLSL 零改动**：[GPUParticles.cpp](../../CommunityShaders/src/Features/GPUParticles.cpp) 的 `LoadMaterialTextures()` 同步将 `ValidAllocation(..., scalar ? 1 : 4)`、`desc.Format` 与 `view.Format` 切为 `DXGI_FORMAT_R8_UNORM`。`MaterialInputs.hlsli` 与 `TransmittanceDeltaPS.hlsl` 对 `Opacity` / `OpticalDepth`（含 `meshShadowOpticalDepthArray`）均只读取 `.r`，D3D11 下 `R8_UNORM` 绑给 `Texture2DArray<float4>` 自动返回 `(r, 0, 0, 1)`，**HLSL 零改动**。
+   - **回归测试同步**：更新 [material_inputs_texture_probe.cpp](../../tools/gpuparticles-regression/material_inputs_texture_probe.cpp) 中标量 `PrepareTexture` 输出的格式与像素字节断言。
+   - **死成员清理**：从 `GPUParticles.h` 移除 `#include "GPUParticlesDynamicAtlas.h"` 与死成员 `dynamicAtlas`；保留 [GPUParticlesDynamicAtlas.h](../../CommunityShaders/src/Features/GPUParticlesDynamicAtlas.h) 文件并在头部标注 `Deferred`，不破坏历史探针 [dynamic_atlas_warp_probe.cpp](../../tools/gpuparticles-regression/dynamic_atlas_warp_probe.cpp)。
+
+2. **`submeshFilter` Fail-Loud 告警**：
+   - 在 `GPUParticlesBinder::ParseBindingsJson`（[GPUParticlesBinderCore.h](../../CommunityShaders/src/Features/GPUParticlesBinderCore.h)）对非空 `submeshFilter` 输出明确的 `logger::warn` 提示，避免作者配置后静默不生效。
+
+3. **控制面 3 处现网 Bug 修复（[GPUParticlesControlPlane.h](../../CommunityShaders/src/Features/GPUParticlesControlPlane.h)）**：
+   - **`ActiveEffectTriple` 节点名被吞**：`ResolveDynamicHostPosition()` 将节点查找条件由 `a_rec.hostKind == HostKind::ObjectRefNode` 放宽为 `(a_rec.hostKind == HostKind::ObjectRefNode || a_rec.hostKind == HostKind::ActiveEffectTriple) && !a_rec.nodeName.empty()`，避免带 `nodeName` 的法术特效退回角色脚底。
+   - **`InheritHostRotation = On` 污染 `resolvedDirection`**：`resolveInstanceFrame()` 世界空间分支将裸 `if (rotationMatrix)` 改为 `const bool rotateDir = frame.isStatic ? def.attachRotateDirection : frame.useHostRotateDirection; if (rotationMatrix && rotateDir)`，恢复 P2 姿态解耦语义。
+   - **`Local` 空间 `HostLost` 姿态弹回**：`resolveInstanceFrame()` 在 `frame.isLocalSpace && !rotationMatrix && frame.hasPrevHostRot` 时保留 `frame.curHostRot = frame.prevHostRot`，防止宿主卸载消散瞬间局部粒子团扭回世界单位朝向。
+
+4. **Layer 2 `GPUParticlesDynamicOverrides` 追加刚体 `worldTransform[16]`**：
+   - **v1 ABI 向后兼容**：在 [GPUParticlesAPI.h](../../CommunityShaders/src/Features/GPUParticlesAPI.h) 的 `GPUParticlesDynamicOverrides` 尾部追加 `float worldTransform[16]; uint8_t hasWorldTransform; uint8_t reserved2[3];`；`ApiSetDynamicOverrides()` 以 `offsetof(GPUParticlesDynamicOverrides, worldTransform)` 作为最小 `structSize` 下限，仅当 `a_overrides->structSize >= sizeof(GPUParticlesDynamicOverrides)` 时读取新字段。
+   - **矩阵布局与正交化契约**：在 `GPUParticlesAPI.h` 明确钉死 **DirectXMath 行向量布局**——`row0..2`（`m[0..2]`、`m[4..6]`、`m[8..10]`）为局部 X/Y/Z 轴，**平移在 `m[12..14]`**，且仅消费平移与正交旋转（忽略缩放）。C++ 侧转入 `RE::NiMatrix3` 列基时执行 Gram-Schmidt 正交归一化；若检测到 `dot(cross(X, Y), Z) < 0`（镜像负缩放）则翻转一轴或退回单位矩阵，防止 `MatrixToUnitQuat` 失真。
+   - **优先级与门控放行**：`ResolveDynamicHostPosition()` 优先检查 `a_rec.overrides.hasWorldTransform`（高于 `hasWorldPos` 与 `WorldPosition`）；`PrepareAndRunDynamicBatchedUpdate()` 同步放行 `needHostRotation`、`hasHostRotation` 与 `frame.useHostRotateDirection = rec.rotateDirection || rec.overrides.hasWorldTransform`。
+
+5. **`TESEquipEvent` 装备状态对账（`ReconcileActorEquipment`）**：
+   - **线程安全入队 + 状态对账**：新增 `RE::BSTEventSink<RE::TESEquipEvent>`，在 `ProcessEvent` 中仅将 `a_event->actor.get()` 转为 `uint32_t rawHandle` 压入 `binderPendingEquipHandles`（不缓存 `NiPointer`），在 `UpdateBinderForFrame()` 去重后统一调用 `ReconcileActorEquipment(RE::Actor*)` 读取当前真实已装备列表（`GetEquippedObject(false)` 右手、`GetEquippedObject(true)` 左手、已穿戴 `TESObjectARMO`）做集合差集对账，彻底规避双持同名武器误杀与换装事件时序错乱。
+   - **`MakeBindingKey` `tagType` 分槽**：复用 4-bit `tagType`：`2u` = 右手武器（空 `nodeName` 默认 `"Weapon"`）、`3u` = 左手武器/盾牌、`4u` = 穿戴护甲（按 `(actorHandle, ruleIndex, 4u)` 去重）。
+   - **3 处调用入口与距离豁免**：消费 `binderPendingEquipHandles` 时、`TESObjectLoadedEvent(loaded=true)` 发现 Actor 时、以及 `rehydrate` 分支（`ReconcileActorEquipment(player)` 必须放在 `tes->ForEachReference` 的 `2048u` 上限循环之外）；玩家自身装备设 `activateDistance = 0.0f` 免除距离清退，NPC 装备在 `TickSpatialAndAdmission` 前刷新 `b.worldPos`；同步修复 `BindingScheduler::RemoveByBindingKey()` 尊重 `drainOnDeactivate`。
+
+6. **`Location` 与 `ActorValue` 条件扩展**：
+   - **`Location`**：在 `Environment` 轮询中从 `player->GetCurrentLocation()` 沿 `RE::BGSLocation::parentLoc` 向上遍历（限深 `<= 8` 防环），收集每层 `EditorID` 与 `BGSKeyword`（如 `LocTypeDungeon` / `LocTypeCity`）。
+   - **`ActorValue`**：使用 `RE::ActorValueList::LookupActorValueByName(name)`（`static` 方法）与 `AsActorValueOwner()->GetActorValue(av)`，并预留可选 `"actorValuePercent": true`（基于 `GetPermanentActorValue(av)` 且做好 `<= 0` 分母保护）。
+
+7. **`MagicEffect` 追踪表 3 处现网漏洞收口（[GPUParticlesBinderRuntime.h](../../CommunityShaders/src/Features/GPUParticlesBinderRuntime.h)）**：
+   - 将 `binderTrackedEffects` 升级为 `unordered_map<TrackedEffectRuleKey, InstanceToken>`（键为 `(ActiveEffectKey, ruleIndex)`），仅在 `SpawnInstanceSync()` 返回有效令牌时入表（消除池满失败后永久锁死重试）；
+   - 移除命中第一条规则后的 `break`（支持多规则同时附着于同一法术）；
+   - 每轮校验 `runtimeKernel.GetRecord(token) != nullptr`，并同步过滤 `RE::ActiveEffect::Flag::kDispelled`。
+
+---
+
+### 11.3 第二批：引擎事件适配层（Batch 2，已落地并完成当前已测环境实机验收，2026-12-15，`1-65-0`）
+
+将依赖跨版本引擎内部事件/Hook 的生态能力独立收口至 [GPUParticlesEngineHooks.h](../../CommunityShaders/src/Features/GPUParticlesEngineHooks.h)，不污染 `BinderCore` 与 `RuntimeKernel`，每个 Hook 失败时独立降级告警并明确 SE / AE / VR 虚表槽位维护边界（`REL::Module::IsVR()` 运行期分流）：
+
+- **NPC `MagicEffect` 全覆盖与稳健生命周期**：
+  - 触发侧采用标准 `RE::TESMagicEffectApplyEvent`（零 `RelocationID` 维护成本），收到事件后到目标 `GetActiveEffectList()` 核实真实生效的 `ActiveEffect` 拿 `usUniqueID`（过滤免疫/结界/瞬发并分流零时长 OneShot），配合 `kPostLoadGame` 扫 `RE::ProcessLists::highActorHandles`、`TESObjectLoadedEvent` 扫新进视野 NPC `ActiveEffectList` 及 `activateDistance` 距离预筛；
+  - 结束侧**不** Hook 易被子类覆写的 `ActiveEffect::Start/Finish` 虚表或漏掉自然到期的 `Dispel`，而是仅对少量已追踪 `binderTrackedEffects` 集合做轻量存活检查（统一覆盖自然到期、驱散、死亡、卸装与脚本移除）。
+- **`Projectile` / `Hazard` / `Explosion`**：
+  - `BindingKind` 扩展 `Projectile`（含 `phase: "launch" / "impact"` 与 `"ProjectileImpact"` 别名）、`Hazard`、`Explosion`；
+  - 持久宿主（6 类投射物 `Handle3DLoaded` 飞行拖尾、`Hazard::Initialize` 持续危险区，走 `ObjectRefHandle`）与瞬态事件（投射物 `AddImpact` 命中先停飞拖尾再喷射、`Explosion::Initialize` 直接做距离预筛后调用 `SpawnInstanceSync` 走 OneShot/Burst，不进入 `DormantBinding` 距离迟滞表）。
+
+---
+
+### 11.4 明确暂缓 / 裁减项（Deferred）
+
+- **四通道异步动态图集（[GPUParticlesDynamicAtlas.h](../../CommunityShaders/src/Features/GPUParticlesDynamicAtlas.h)）**：当前静态全载去重后仅 ~25–35 MB、加载耗时数十毫秒；为节省该量级显存而剥离启动加载、引入后台转码线程、纹理级异步状态机与改造 `PreparePhysicalInputs()` 等 Early 消费者，工程 ROI 过低。以 Batch 1 的 `R8_UNORM`（立省 75% 标量显存）替代，待真正面临数百张 1K 粒子贴图撑爆显存的场景再评估重启。
+- **动态 `submeshFilter` 联邦化**：当前仅以 Batch 1 的 `ParseBindingsJson` Fail-Loud 告警兜底；待确有“同宿主节点按子网拆发射”的刚需时，再单独立项将 `MeshSceneCapture` 的 8 槽池重构为受 `RuntimeKernel` 仲裁的 `InstanceToken` 联邦子池。
+
+---
+
+### 11.5 阶段总览与验收门禁
+
+| 批次 | 内容 | 当前状态 | 验收门禁要求 |
+| --- | --- | --- | --- |
+| **Batch 1** | `R8_UNORM` 后打包 + `dynamicAtlas` 死成员清理 + `submeshFilter` 告警 + 控制面 3 Bug + `worldTransform[16]` + `TESEquipEvent` / `Location` / `ActorValue` + `MagicEffect` 追踪表加固 | ✅ 已实现并完成当前已测环境实机验收（2026-12-15，`1-64-0`） | 离线门禁全通过（`TASK_BUILD_EXIT=0`、`PREPARE_SHADERS_EXIT=0`、`SHADER_CHECK_MATRIX=2162` `FAILED=0`、`MATERIAL_INPUTS_TEXTURE checks=20 failed=0`、`PHASE_B_API_TESTS=PASS`、`PHASE_C_BINDER_TESTS=PASS`、`RUNTIME_KERNEL_UNIT_TESTS=PASS`）；增量包 `CommunityShaders\build\ALL\GPUParticles-1-64-0-ControlPlaneBatch1-Delta.zip`（`6,056,708 B`，SHA-256 `84879C33EF737029678D82564DF8B7F6F167433D79C93D32EE3E9D832DFB3087`，覆盖于 `1-63-2` 之上）当前已测环境 5 项实机用例（`submeshFilter` 告警、`TESEquipEvent` 武器/盾牌/双持、`Location` 层级与关键字、`ActorValue` 百分比、`ActiveEffectTriple` `nodeName` + 多规则）符合预期；保留未扩验边界：第三方跨 DLL `worldTransform[16]` 实机消费、VR、大规模 NPC 装备压测 |
+| **Batch 2** | `GPUParticlesEngineHooks.h`（NPC `MagicEffect` + `Projectile` / `Hazard` / `Explosion`） | ✅ 已实现并完成当前已测环境实机验收（2026-12-15，`1-65-0`） | 离线门禁全通过（`TASK_BUILD_EXIT=0`、`PREPARE_SHADERS_EXIT=0`、`SHADER_CHECK_MATRIX=2162` `FAILED=0`、`PHASE_C_BINDER_TESTS=PASS`、`PHASE_B_API_TESTS=PASS`、`RUNTIME_KERNEL_UNIT_TESTS=PASS`）；增量包 `CommunityShaders\build\ALL\GPUParticles-1-65-0-EngineHooksBatch2-Delta.zip`（`6,060,059 B`，SHA-256 `27C424B4A4B9728AB10B235B7BDAC7BC2E7C6D9A81E5EB8CDF4687019FAD304D`，覆盖于 `1-64-0` 之上）当前已测环境实机验证（`TESMagicEffectApplyEvent` + 14/14 引擎虚表 Hook、`Projectile` Launch/Impact、`Hazard`、`Explosion`、NPC `MagicEffect` 生命周期）符合预期；保留未扩验边界：VR、未测 SE/AE 其他运行库版本、大规模多人混战压测 |
+| **Deferred** | 四通道异步动态图集、动态 `submeshFilter` 联邦化 | ⏸️ 明确暂缓 | 仅当出现对应显存或子网刚需时再立项 |

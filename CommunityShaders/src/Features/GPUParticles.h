@@ -19,7 +19,6 @@ namespace GPUParticlesSunShadow { struct Runtime; }
 #include "GPUParticlesAPI.h"
 #include "GPUParticlesRuntimeKernel.h"
 #include "GPUParticlesBinderCore.h"
-#include "GPUParticlesDynamicAtlas.h"
 #include "GPUParticlesBatching.h"
 #include "GPUParticlesDepthCollision.h"
 #include "GPUParticlesBufferHelpers.h"
@@ -2181,6 +2180,12 @@ public:
 	void UpdateBinderForFrame(float a_simDt, bool a_paused);
 	void OnBinderClear();
 	void EnqueueBinderObjectLoaded(RE::FormID a_formID, bool a_loaded);
+	void EnqueueBinderEquipActor(uint32_t a_rawHandle);
+	void EnqueueBinderMagicEffectApply(uint32_t a_targetHandle, RE::FormID a_magicEffectId);
+	void EnqueueBinderProjectileLaunch(uint32_t a_projHandle, RE::FormID a_baseFormId, const RE::NiPoint3& a_pos, bool a_isPlayerOwned);
+	void EnqueueBinderProjectileImpact(uint32_t a_projHandle, RE::FormID a_baseFormId, const RE::NiPoint3& a_pos, bool a_isPlayerOwned);
+	void EnqueueBinderHazard(uint32_t a_hazardHandle, RE::FormID a_baseFormId, const RE::NiPoint3& a_pos, bool a_isPlayerOwned);
+	void EnqueueBinderExplosion(RE::FormID a_baseFormId, const RE::NiPoint3& a_pos, bool a_isPlayerOwned);
 	void OnBinderAnimEvent(uint32_t a_rawHandle, std::string_view a_eventTag, bool a_isPlayer);
 	bool IsControlPlaneReady() const noexcept;
 	uint64_t ApiSpawnInstance(const GPUParticlesSpawnDesc* a_desc) noexcept;
@@ -3300,12 +3305,29 @@ private:
 	std::vector<EmitterRenderData> dynamicRenderDataScratch;
 	uint32_t dynamicTotalFastSpawns = 0;
 	GPUParticlesKernel::RuntimeKernel runtimeKernel{ kMaxDynamicInstances };
-	GPUParticlesAtlas::DynamicAtlasAllocator dynamicAtlas;
 	mutable std::mutex binderMutex;
 	std::vector<GPUParticlesBinder::BindingRule> binderRules;
 	void ValidateContactBindingFeasibility() const;
 	GPUParticlesBinder::BindingScheduler binderScheduler;
-	std::unordered_set<GPUParticlesKernel::ActiveEffectKey, GPUParticlesKernel::ActiveEffectKeyHash> binderTrackedEffects;
+	struct TrackedEffectRuleKey
+	{
+		GPUParticlesKernel::ActiveEffectKey effectKey{};
+		uint32_t ruleIndex = 0u;
+		bool operator==(const TrackedEffectRuleKey& a_other) const noexcept
+		{
+			return ruleIndex == a_other.ruleIndex && effectKey == a_other.effectKey;
+		}
+	};
+	struct TrackedEffectRuleKeyHash
+	{
+		size_t operator()(const TrackedEffectRuleKey& a_key) const noexcept
+		{
+			const size_t h1 = GPUParticlesKernel::ActiveEffectKeyHash{}(a_key.effectKey);
+			const size_t h2 = std::hash<uint32_t>{}(a_key.ruleIndex);
+			return h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2));
+		}
+	};
+	std::unordered_map<TrackedEffectRuleKey, GPUParticlesKernel::InstanceToken, TrackedEffectRuleKeyHash> binderTrackedEffects;
 	std::unordered_set<std::string> binderActiveEnvTags;
 	std::unordered_set<std::string> binderActiveQuestTags;
 	struct PendingObjectLoadedEvent
@@ -3313,8 +3335,30 @@ private:
 		RE::FormID formID = 0;
 		bool loaded = false;
 	};
+	struct PendingMagicEffectApplyEvent
+	{
+		uint32_t targetHandle = 0;
+		RE::FormID magicEffectId = 0;
+	};
+	struct PendingWorldFormEvent
+	{
+		uint32_t targetHandle = 0;
+		RE::FormID baseFormId = 0;
+		float worldPos[3] = { 0.0f, 0.0f, 0.0f };
+		bool isPlayerOwned = false;
+	};
 	std::mutex binderPendingEventsMutex;
 	std::vector<PendingObjectLoadedEvent> binderPendingObjectEvents;
+	std::vector<uint32_t> binderPendingEquipHandles;
+	std::vector<PendingMagicEffectApplyEvent> binderPendingMagicApplyEvents;
+	std::vector<PendingWorldFormEvent> binderPendingProjectileLaunches;
+	std::vector<PendingWorldFormEvent> binderPendingProjectileImpacts;
+	std::vector<PendingWorldFormEvent> binderPendingHazards;
+	std::vector<PendingWorldFormEvent> binderPendingExplosions;
+	std::unordered_map<uint32_t, std::vector<GPUParticlesKernel::InstanceToken>> binderActiveProjectileTokens;
+	std::unordered_map<uint32_t, std::vector<GPUParticlesKernel::InstanceToken>> binderActiveHazardTokens;
+	void ReconcileActorEquipment(RE::Actor* a_actor);
+	bool ScanActorMagicEffects(RE::Actor* a_actor, const RE::NiPoint3& a_playerPos, RE::FormID a_filterEffectId = 0u);
 	std::atomic<bool> binderRehydrateRequested{ false };
 	float binderPollAccumulator = 0.0f;
 	bool binderAnimSinkAttached = false;

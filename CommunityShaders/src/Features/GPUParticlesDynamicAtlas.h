@@ -1,5 +1,8 @@
 #pragma once
 
+// Deferred per docs/design/runtime-control-plane.md §11.4:
+// Retained only for historical probe compatibility (dynamic_atlas_warp_probe.cpp).
+
 #include <algorithm>
 #include <array>
 #include <cmath>

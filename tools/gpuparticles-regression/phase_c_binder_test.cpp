@@ -293,6 +293,120 @@ namespace
 		assert(sched.ActiveCount() == 0u);
 		assert(kernel.ActiveOrDrainingCount() == 1u);
 	}
+
+	void TestSubmeshFilterWarningAndLocationActorValue()
+	{
+		const char* json = R"({
+			"rules": [
+				{ "id": "submesh_warn", "kind": "ModelForm", "preset": "fire_pillar", "submeshFilter": "Blade:0" },
+				{ "id": "loc_rule", "kind": "Environment", "preset": "fire_pillar", "locationEditorIds": ["WhiterunLocation"], "locationKeywords": ["LocTypeCity"] },
+				{ "id": "av_rule", "kind": "QuestState", "preset": "fire_pillar", "actorValue": "Health", "actorValuePercent": true, "actorValueMin": 0.0, "actorValueMax": 0.35 }
+			]
+		})";
+		std::vector<BindingRule> rules;
+		std::vector<std::string> warnings;
+		ParseBindingsJson(json, "batch1.json", rules, warnings);
+		assert(warnings.size() == 1u);
+		assert(warnings[0].find("submeshFilter") != std::string::npos);
+		assert(rules.size() == 3u);
+
+		assert(MatchesEnvironment(rules[1], "", false, 12.0f, { "whiterunlocation" }, { "loctypecity" }));
+		assert(!MatchesEnvironment(rules[1], "", false, 12.0f, { "riverwoodlocation" }, { "loctypecity" }));
+		assert(!MatchesEnvironment(rules[1], "", false, 12.0f, { "whiterunlocation" }, { "loctypedungeon" }));
+
+		assert(rules[2].actorValueName == "Health");
+		assert(rules[2].actorValuePercent);
+		assert(MatchesQuestState(rules[2], false, 0, false, 0.0f, true, 0.25f));
+		assert(!MatchesQuestState(rules[2], false, 0, false, 0.0f, true, 0.75f));
+		assert(!MatchesQuestState(rules[2], false, 0, false, 0.0f, false, 0.25f));
+	}
+
+	void TestRemoveByKeyDrainAndEquipReconcile()
+	{
+		RuntimeKernel kernel(16);
+		kernel.ConfigurePool(0u, 4u, 0u);
+		kernel.Archetypes().Replace(std::make_shared<const ArchetypeRegistry>(std::vector<ArchetypeSummary>{
+			ArchetypeSummary{ .name = "fire_pillar", .requestedQuota = 64u, .quantizedQuota = 64u, .lifeMax = 5.0f }
+		}));
+
+		BindingScheduler sched;
+		const uint64_t kModel = (uint64_t(0x10u) << 20) | (uint64_t(1u) << 16) | 0u;
+		const uint64_t kRight = (uint64_t(0x10u) << 20) | (uint64_t(2u) << 16) | 1u;
+		const uint64_t kLeft = (uint64_t(0x10u) << 20) | (uint64_t(3u) << 16) | 2u;
+		const uint64_t kArmor = (uint64_t(0x10u) << 20) | (uint64_t(4u) << 16) | 3u;
+
+		for (auto [key, drain] : std::vector<std::pair<uint64_t, bool>>{
+				{ kModel, false }, { kRight, true }, { kLeft, false }, { kArmor, true } }) {
+			sched.UpsertDormant(DormantBinding{
+				.bindingKey = key,
+				.priority = Priority::NearbyProp,
+				.preset = "fire_pillar",
+				.hostKind = HostKind::WorldPosition,
+				.targetHandle = 0x10u,
+				.worldPos = { 10.0f, 0.0f, 0.0f },
+				.activateDistance = 0.0f,
+				.deactivateDistance = 0.0f,
+				.drainOnDeactivate = drain });
+		}
+
+		const float origin[3] = { 0.0f, 0.0f, 0.0f };
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+		sched.TickSpatialAndAdmission(origin, 8u, kernel);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(sched.ActiveCount() == 4u);
+		assert(kernel.ActiveOrDrainingCount() == 4u);
+
+		// Reconcile keeping kRight only: kLeft (drain=false) evicted, kArmor (drain=true) draining, kModel (tagType=1) untouched.
+		const std::unordered_set<uint64_t> desired{ kRight };
+		sched.ReconcileEquipBindingsForActor(0x10u, desired, kernel);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(sched.ActiveCount() == 2u);
+		assert(kernel.ActiveOrDrainingCount() == 3u); // kModel + kRight (Active) + kArmor (Draining)
+
+		// RemoveByBindingKey on kRight (drain=true) transitions to Draining.
+		sched.RemoveByBindingKey(kRight, kernel);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(sched.ActiveCount() == 1u);
+		assert(kernel.ActiveOrDrainingCount() == 3u); // kModel (Active) + kArmor (Draining) + kRight (Draining)
+	}
+
+	void TestProjectileHazardExplosionParsingAndMatching()
+	{
+		const char* json = R"({
+			"rules": [
+				{ "id": "proj_launch", "kind": "Projectile", "phase": "launch", "preset": "trail_fx", "playerOnly": true, "modelPaths": ["fireball"] },
+				{ "id": "proj_impact", "kind": "ProjectileImpact", "preset": "impact_fx", "burstCount": 16, "durationSeconds": 0.4 },
+				{ "id": "hazard_wild", "kind": "Hazard", "preset": "hazard_fx" },
+				{ "id": "exp_fire", "kind": "Explosion", "preset": "impact_fx", "editorIds": ["ExplosionFireball01"], "burstCount": 24 }
+			]
+		})";
+		std::vector<BindingRule> rules;
+		std::vector<std::string> warnings;
+		ParseBindingsJson(json, "batch2.json", rules, warnings);
+		assert(warnings.empty());
+		assert(rules.size() == 4u);
+
+		assert(rules[0].kind == BindingKind::Projectile && rules[0].projectilePhase == ProjectilePhase::Launch);
+		assert(rules[0].priority == Priority::CombatOneShotPlayer);
+		assert(MatchesProjectile(rules[0], ProjectilePhase::Launch, "meshes\\magic\\fireball01.nif", 0u, "", {}, true));
+		assert(!MatchesProjectile(rules[0], ProjectilePhase::Launch, "meshes\\magic\\fireball01.nif", 0u, "", {}, false)); // playerOnly
+		assert(!MatchesProjectile(rules[0], ProjectilePhase::Impact, "meshes\\magic\\fireball01.nif", 0u, "", {}, true));
+
+		// Wildcard ProjectileImpact matches any projectile on Impact phase.
+		assert(rules[1].kind == BindingKind::Projectile && rules[1].projectilePhase == ProjectilePhase::Impact);
+		assert(MatchesProjectile(rules[1], ProjectilePhase::Impact, "meshes\\weapons\\ironarrow.nif", 0x1397Du, "arrowiron", {}, false));
+		assert(!MatchesProjectile(rules[1], ProjectilePhase::Launch, "meshes\\weapons\\ironarrow.nif", 0x1397Du, "arrowiron", {}, false));
+
+		// Wildcard Hazard defaults to ActiveMagic priority.
+		assert(rules[2].kind == BindingKind::Hazard && rules[2].priority == Priority::ActiveMagic);
+		assert(MatchesHazard(rules[2], "", 0x5555u, "firehazard", {}, false));
+
+		// Filtered Explosion.
+		assert(rules[3].kind == BindingKind::Explosion && rules[3].priority == Priority::CombatOneShotPlayer);
+		assert(MatchesExplosion(rules[3], "", 0u, "explosionfireball01", {}, false));
+		assert(!MatchesExplosion(rules[3], "", 0u, "explosionfrost01", {}, false));
+	}
 }
 
 int main()
@@ -303,6 +417,9 @@ int main()
 	TestHotReloadStopAllAndClearLeavesNoOrphans();
 	TestPerRuleAllowLargeQuota();
 	TestEvictOnDeactivateAndReloadForLongLifePreset();
+	TestSubmeshFilterWarningAndLocationActorValue();
+	TestRemoveByKeyDrainAndEquipReconcile();
+	TestProjectileHazardExplosionParsingAndMatching();
 	std::printf("PHASE_C_BINDER_TESTS=PASS\n");
 	return 0;
 }

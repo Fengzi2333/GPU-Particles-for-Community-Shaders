@@ -18,7 +18,7 @@
 | 文档 | 主题 |
 |---|---|
 | [tech-design.md](./design/tech-design.md) | 总体技术方案：5 阶段流水线 / 两级数据 / 渲染与接驳（原 `PLAN §5` 独立版） |
-| [runtime-control-plane.md](./design/runtime-control-plane.md) | 运行期实例化内核与「一核三层」控制面（`1-36-0` 已实现并完成当前已测环境实机验收；`1-50-0` 新增 Tier-1 稀缺槽位统一准入/空间抢占、四态正交溢出、`maxQuota`、代次防空转与自愈，待实机验证）：两级 Slab 池、动态图集、合批快路径、Layer 1 `Bindings/*.json` / Layer 2 C++ SKSE API / Layer 3 托管 Papyrus 薄触发器 |
+| [runtime-control-plane.md](./design/runtime-control-plane.md) | 运行期实例化内核与「一核三层」控制面（`1-36-0` 已实现并完成当前已测环境实机验收；`1-50-0` 新增 Tier-1 稀缺槽位统一准入/空间抢占、四态正交溢出、`maxQuota`、代次防空转与自愈，待实机验证；**`§11` Batch 1（`1-64-0`）与 Batch 2（`1-65-0`）均已完成当前已测环境实机验收**，Deferred 明确暂缓）：两级 Slab 池、动态图集、合批快路径、Layer 1 `Bindings/*.json` / Layer 2 C++ SKSE API / Layer 3 托管 Papyrus 薄触发器 |
 | [surface-bounce.md](./design/surface-bounce.md) | 世界空间表面反弹：复用原生碰撞查询、有界 opt-in 批次、沿用 GPU 渲染和实机验收 |
 | [mvp-blueprint.md](./design/mvp-blueprint.md) | MVP 骨架蓝图（原 `PLAN §10`） |
 | [emission-pool.md](./design/emission-pool.md) | 发射子系统与全局粒子池设计 D1/D2/D4/D5/D6/D7/D8（原 `particle-emission-pool §0–§11`） |

@@ -25,8 +25,11 @@ int main()
 	}
 	src.format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	check(SUCCEEDED(PrepareTexture(src, true, 2, 2, out)), "scalar resize and mip");
-	const auto* p = out.GetImages()[1].pixels;
-	check(p[0] == 128 && p[1] == 128 && p[2] == 128 && p[3] == 255, "scalar uses R only, no premultiply");
+	check(out.GetMetadata().format == DXGI_FORMAT_R8_UNORM && out.GetImageCount() == 2, "scalar output is R8_UNORM with 2 mips");
+	check(out.GetImages()[0].format == DXGI_FORMAT_R8_UNORM && out.GetImages()[1].format == DXGI_FORMAT_R8_UNORM, "scalar mip formats are R8_UNORM");
+	const auto* p0 = out.GetImages()[0].pixels;
+	const auto* p1 = out.GetImages()[1].pixels;
+	check(p0[0] == 128 && p0[1] == 128 && p0[2] == 128 && p0[3] == 128 && p1[0] == 128, "scalar uses R8 only, no premultiply");
 	DirectX::TexMetadata meta{};
 	meta.width = meta.height = 1;
 	meta.depth = meta.arraySize = meta.mipLevels = 1;

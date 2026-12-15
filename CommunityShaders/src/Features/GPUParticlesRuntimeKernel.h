@@ -870,7 +870,103 @@ namespace GPUParticlesKernel
 		float worldPos[3] = { 0.0f, 0.0f, 0.0f };
 		bool hasWorldPos = false;
 		bool active = true;
+		float worldTransform[16] = {
+			1.0f, 0.0f, 0.0f, 0.0f,
+			0.0f, 1.0f, 0.0f, 0.0f,
+			0.0f, 0.0f, 1.0f, 0.0f,
+			0.0f, 0.0f, 0.0f, 1.0f
+		};
+		bool hasWorldTransform = false;
 	};
+
+	// Extracts world translation and orthonormal right-handed rotation columns (a_outCols[col][row])
+	// from a DirectXMath row-vector 4x4 matrix (rows 0..2 = X/Y/Z axes, m[12..14] = translation).
+	inline bool ExtractRigidBasisFromRowMajor4x4(
+		const float a_m[16],
+		float a_outPos[3],
+		float a_outCols[3][3]) noexcept
+	{
+		if (!a_m || !a_outPos || !a_outCols)
+			return false;
+		if (!std::isfinite(a_m[12]) || !std::isfinite(a_m[13]) || !std::isfinite(a_m[14]))
+			return false;
+		a_outPos[0] = a_m[12];
+		a_outPos[1] = a_m[13];
+		a_outPos[2] = a_m[14];
+
+		auto setIdentityCols = [&]() {
+			for (int c = 0; c < 3; ++c) {
+				for (int r = 0; r < 3; ++r) {
+					a_outCols[c][r] = (c == r) ? 1.0f : 0.0f;
+				}
+			}
+		};
+
+		float x[3] = { a_m[0], a_m[1], a_m[2] };
+		float y[3] = { a_m[4], a_m[5], a_m[6] };
+		float z[3] = { a_m[8], a_m[9], a_m[10] };
+		for (int i = 0; i < 3; ++i) {
+			if (!std::isfinite(x[i]) || !std::isfinite(y[i]) || !std::isfinite(z[i])) {
+				setIdentityCols();
+				return true;
+			}
+		}
+
+		auto dot3 = [](const float a[3], const float b[3]) noexcept {
+			return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+		};
+
+		const float xLenSq = dot3(x, x);
+		if (xLenSq <= 1e-12f) {
+			setIdentityCols();
+			return true;
+		}
+		const float xInvLen = 1.0f / std::sqrt(xLenSq);
+		for (int i = 0; i < 3; ++i)
+			x[i] *= xInvLen;
+
+		const float xyDot = dot3(x, y);
+		for (int i = 0; i < 3; ++i)
+			y[i] -= xyDot * x[i];
+		const float yLenSq = dot3(y, y);
+		if (yLenSq <= 1e-12f) {
+			setIdentityCols();
+			return true;
+		}
+		const float yInvLen = 1.0f / std::sqrt(yLenSq);
+		for (int i = 0; i < 3; ++i)
+			y[i] *= yInvLen;
+
+		const float xzDot = dot3(x, z);
+		const float yzDot = dot3(y, z);
+		for (int i = 0; i < 3; ++i)
+			z[i] -= xzDot * x[i] + yzDot * y[i];
+		const float zLenSq = dot3(z, z);
+		if (zLenSq <= 1e-12f) {
+			setIdentityCols();
+			return true;
+		}
+		const float zInvLen = 1.0f / std::sqrt(zLenSq);
+		for (int i = 0; i < 3; ++i)
+			z[i] *= zInvLen;
+
+		const float crossXY[3] = {
+			x[1] * y[2] - x[2] * y[1],
+			x[2] * y[0] - x[0] * y[2],
+			x[0] * y[1] - x[1] * y[0]
+		};
+		if (dot3(crossXY, z) < 0.0f) {
+			setIdentityCols();
+			return true;
+		}
+
+		for (int r = 0; r < 3; ++r) {
+			a_outCols[0][r] = x[r];
+			a_outCols[1][r] = y[r];
+			a_outCols[2][r] = z[r];
+		}
+		return true;
+	}
 
 	struct SpawnRequest
 	{

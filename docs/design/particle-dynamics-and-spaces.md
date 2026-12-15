@@ -116,6 +116,10 @@
 | **P2** | `[Shape] Rotation` + `VelocityMode`（同步透传或 Fail-Loud） | `InstanceSimData` + `EmitCommon.hlsli` + `dispatchDedicatedEmit` / `BirthInput` | ~4 KB | ✅ 已完成并于 2026-12-13 实机验收落档（`1-60-0`） |
 | **P3** | `SimulationSpace = World \| Local`（前置 `SlabMetaTable` 上传 + `InstancePoseBuffer` + 全消费者升维） | 帧更新前移 + `GPUParticlesStateBackup` + 模拟/排序/渲染/光照着色器 | ~16–32 KB | ✅ 已完成并于 2026-12-14 实机验收落档（`1-61-0`） |
 | **分层碰撞** | 显式 opt-in GPU `Depth` 碰撞（半分辨率 `prevLinearDepth` + 5-tap 法线 + `DowngradeToGpu`） | `SimulateBatched*CS` + `Draw()` 末尾拷贝 + `LoadEmitters` 隔离 | ~1–2 MB（按需） | ✅ 已完成并于 2026-12-14 实机验收落档（`1-62-0`） |
+| **P4a** | 统一 `poseDiscontinuous` 门控（`EvaluateHostMotion` + 加载屏/重置/人工切源 + 静态 Contact & `InstancePoseBuffer` 对齐） | 仅 CPU（`GPUParticles.h/.cpp` / `ControlPlane` / `ContactRuntime`） | 0 B | 📋 已定稿待实施（2026-12-15） |
+| **P4b** | `t_j` 分层子帧抖动（独立派生种子，豁免 Ribbon）+ `Cylinder/Cone` `RadialCenter`（复用 2-bit 枚举值 `3`） | `EmitBatchedCS` / `EmitCS` / `EmitCommon.hlsli` / `ContactCore` / INI | 0 B | 📋 已定稿待实施（2026-12-15） |
+| **P4c** | 爆发点扩散模式（爆发优先分段 `[0, burstSpawnCount)` + 无标志位零值安全编码 + `b6` 独立 CB / `UpdateBindings<8,6,5>` + 清理旧调度死代码） | `GPUParticlesBatching.h` / `ControlPlane` / `UpdateBindings` / `EmitBatchedCS` / `EmitCS` / `ContactCore` | ~2 KB | 📋 已定稿待实施（2026-12-15） |
+| **P4d** | `[Forces] WindScale` + 帧级全局 `worldWind`（`Drag` 为唯一耦合率 + 目标风速指数阻尼 + `Local` 逆旋转 + 双后端对等 + 探针结构统一） | `GPUParticlesBatching.h` / `SimulateBatchedCS` / `ContactCore/Runtime` / 6 个 WARP 探针 | ~4 KB | 📋 已定稿待实施（2026-12-15） |
 
 - **P0a + P0b 实机验收落档（2026-12-13）**：
   - `1-58-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-58-0-P0-Dynamics-Delta.zip`（`4` 文件，`5,985,992 B`，SHA-256 `A7F12AEBED2F7AAC88B63B78511B90C4F33390F5180C35FB4E4EF97C5A98740A`）；
@@ -128,3 +132,95 @@
   - `1-61-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-61-0-P3-LocalSimulationSpace-Delta.zip`（`13` 文件，`6,050,749 B`，SHA-256 `E01D0635BA9354F8F0071BFF827737830528D8012D3476193D5D47CE345FF03F`）；四套 WARP 探针（含 `LocalSimulationSpace` 世界空间 AABB 归约与排序分桶断言）通过，用户实机确认 `SimulationSpace = Local` 下存活粒子刚体跟随右手平移旋转且世界重力保持竖直向下、`[Collision]`/`Ribbon`/`Volume` 显式告警回退 `World` 且不崩溃、以及 `EmitLight`/`LocalAtlas` 点光与代理区实时跟随均符合预期。
 - **分层碰撞与显式 opt-in GPU `Depth` 碰撞实机验收落档（2026-12-14）**：
   - `1-62-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-62-0-TieredDepthCollision-Delta.zip`（`5` 文件，`6,003,800 B`，SHA-256 `5CEC07DDBD54E13255A5719AA12F1D0326309EC375E86C450251F1ECC72F0518`）；四套 WARP 探针（含 `DepthCollisionPrepareCS` 半分辨率线性化、`Bounce` 5-tap 法线、`Kill` 死亡回收与 `Thickness` 穿透防误弹断言）通过，用户实机验证符合预期。
+
+---
+
+## 5. 后续演进规格：控制面连续性、发射细节与全局风场（P4 规划，2026-12-15 审阅定稿）
+
+针对剩余 5 项动力学与发射细节待办，经代码侧审阅拆分为 **1 项高危控制面裂缝 + 2 项纯补丁 + 2 项中度结构性改造**，按 **`P4a → P4b → P4c → P4d`** 顺序分步落地，既守住“唯一真值源”和“GPU/CPU 双后端对等”两条底线，又避免把局部小改拖成大重构。
+
+### 5.1 P4a：统一 `poseDiscontinuous` 门控（纯 CPU）
+
+- **问题根因**：当前空间不连续性判定（`a_nodeIdentity != a_prevNodeIdentity`、`dist > 512.0f`）被私有化在 `GPUParticles.h` 的 `ComputeFilteredNodeDeltaVelocity()` 内；`SpawnRateDistance` 的 `travelDistance`、`InstancePoseBuffer` 的 `prevPos / prevRot`、以及静态 CPU NativeContact 均未消费同一门控信号，导致瞬移/切骨架/近原点切 Cell 时出现距离爆量或运动矢量拖影。
+- **共用纯函数**：在 `GPUParticles.h` 抽离并替换 `ComputeFilteredNodeDeltaVelocity()`：
+  ```cpp
+  struct HostMotionResult
+  {
+  	bool discontinuous = false;
+  	float3 effectivePrevPos{};
+  	float travelDistance = 0.0f;
+  	float3 nextSmoothedNodeVelocity{};
+  };
+
+  static HostMotionResult EvaluateHostMotion(
+  	const float3& a_worldPos,
+  	const float3& a_prevPos,
+  	bool a_hadPrevPos,
+  	float a_dt,
+  	const void* a_nodeIdentity,
+  	const void* a_prevNodeIdentity,
+  	const float3& a_prevSmoothed,
+  	bool a_forceDiscontinuous = false) noexcept;
+  ```
+  - **触发条件**：`a_forceDiscontinuous || !a_hadPrevPos || a_nodeIdentity != a_prevNodeIdentity || !std::isfinite(dist) || dist > 512.0f`。
+  - **统一产出**：触发后强置 `effectivePrevPos = a_worldPos`、`travelDistance = 0.0f`、`nextSmoothedNodeVelocity = float3(0, 0, 0)`；即便极小 `a_dt` 不触发 `discontinuous`，内部计算 `delta / a_dt` 时仍须保留 `a_dt <= 1e-4f` 返回零速度的除零保护。
+- **必须同步补齐的 5 处接缝**：
+  1. **加载屏与场景重置**：在 `GPUParticles.cpp` 的 `EnsureUpdatedForFrame()` 菜单/加载屏/无相机早退分支，以及 `OnSceneReset()` / `OnMainMenuOpened()` 中补 `sourcesWerePaused = true`（重置回调同时置所有静态发射器 `emitterInitialized = false`），封死近原点室内 Cell 互切漏洞且绝不缓存 `TESObjectCELL*` 裸指针。
+  2. **人工源切换**：面板切换 `FollowPlayer`、`sourceOverride`（含 `= Camera` / `= Player` / `= Particle` 三个预设按钮在已开启状态下互相热切时也无条件重置，不能只靠 `hadSourceOverride != sourceOverride`）及 `ApplyAttachments()` 中置对应静态发射器 `emitterInitialized = false`；若命中的是静态 Contact 发射器，须同步调一次 `InvalidateNativeContact(false)`（只取消在途 `pending` 与旧 `ready/building`，不清空存活 `state.particles`），防止 `commitSchedule(readyEntry->schedule)` 把切换前旧坐标倒灌回 `previousWorldPosition`。
+  3. **控制面前置收口（`GPUParticlesControlPlane.h`）**：将 `travelDistance` 计算从调用 `resolveInstanceFrame` 之前收进前置步骤并消费 `EvaluateHostMotion()`；静态 `ParticleChain` Ribbon 若 `def.ribbonSourceRebound` 为真则置 `a_forceDiscontinuous = true`，其余沿用 `ribbonData->previousSource` 语义。
+  4. **运动矢量姿态表**：写入 `instancePoseScratch[id]` 时，`const bool prevValid = frame.hadPrevPos && !a_paused && !frame.poseDiscontinuous;`——同步将 `prevPos` 钳位为 `effectivePrevPos`、`prevPos[3]` 置 `prevValid ? 1.0f : 0.0f`、`prevRot` 在 `!prevValid` 时钳位为 `curHostRot`，防止 `InstancePose.hlsli` 产生整屏拖影。
+  5. **静态 CPU Contact（`GPUParticlesContactRuntime.h`）**：`AdvanceNativeContactEmitter()` 共用 `EvaluateHostMotion()`，将产出的 `travelDistance` 喂给 `AdvanceEmissionSchedule()`，并显式将 `birth.previousOrigin` 覆写为 `ToContact(motion.effectivePrevPos)`（不直接沿用 `emitter.prevPosition`）。
+
+### 5.2 P4b：`t_j` 分层子帧抖动 + `Cylinder / Cone` `RadialCenter`
+
+- **`t_j` 分层子帧抖动**：
+  - 使用独立派生种子 `uint jitterSeed = seed ^ 0xA511E9B3u;`（GPU `GPUParticles_Rand()` 与 CPU `GPUParticlesContactCore.h::detail::Rand()` 均为逐 bit 对等的 PCG RXS-M-XS，不消费主 `seed`，避免污染下游形状/速度/侧车随机流）：
+    ```hlsl
+    uint jitterSeed = seed ^ 0xA511E9B3u;
+    float t = (float(spawnIndex) + GPUParticles_Rand(jitterSeed)) / max(float(spawnCount), 1.0f);
+    ```
+  - **三端同步**：`EmitBatchedCS.hlsl`、`EmitCS.hlsl`（将 `t` 计算移至 `seed` 生成之后，并用 `#ifdef GPUPARTICLES_RIBBON_CHAIN` 显式豁免 `ParticleChain` Ribbon，防止丝带相邻节点塌缩导致 UV 挤压与法线跳变）、`GPUParticlesContactCore.h::Birth()`。
+- **`Cylinder / Cone` 几何中心径向（`RadialCenter`）**：
+  - `GPUParticles.h`：`VelocityLaunchMode` 新增 `RadialCenter = 3`（刚好用满 `shapeParams.y` 高位 2-bit 掩码 `3u`，零布局变动）。
+  - `GPUParticles.cpp`：`LoadEmitterIni()` 解析 `[Velocity] VelocityMode = RadialCenter`；`PointCloud` / `Ribbon` 沿用既有告警，并顺手将 `ShapeType::Mesh` 补入同一条 `VelocityMode` 不支持告警（`Mesh` 走 `EmitCS.hlsl` 且只认 `meshUseSurfaceNormal`）。
+  - **统一中心定义**：核实 `EmitCommon.hlsli` 与 `GPUParticlesContactCore.h` 两端，`Cone` 顶点在局部 `z = 0`、底面在 `z = +height`，`Cylinder` 底面在 `z = 0`、顶面在 `z = +height`。统一取局部包围盒中点 `(0, 0, 0.5 * height)` 变换至世界中心 `worldCenter`；当 `velocityMode == 3u` 时取 `normalize(worldOffset - worldCenter)`（长度平方 `<= 1e-12` 时回退 `direction`），`Sphere` / `Box` 退化为 `Radial`。`EmitBatchedCS.hlsl`、`EmitCommon.hlsli`、`GPUParticlesContactCore.h::Birth()` 同步实现。
+
+### 5.3 P4c：爆发点扩散模式（轻量双段方案）
+
+- **调度统一与死代码清理**：删除 `GPUParticles.cpp` 中已零调用者的 `ComputeSpawnCount()` 与 `UpdateBurst()`，仅保留 `AdvanceEmissionSchedule()` 作为唯一调度真值。
+- **截断优先级与爆发时刻**：
+  - 锁定**爆发优先于连续速率**占满配额：
+    ```cpp
+    const uint32_t effectiveBurst = static_cast<uint32_t>(std::min<uint64_t>(
+        static_cast<uint64_t>(result.autoBurst) + result.manualBurst, a_logicalQuota));
+    const uint32_t effectiveRate = std::min(result.rateCount, a_logicalQuota - effectiveBurst);
+    result.rateCount = effectiveRate;
+    result.burstSpawnCount = effectiveBurst;
+    result.totalSpawnCount = effectiveRate + effectiveBurst;
+    ```
+  - `tAuto` 在 `a_clock.burstTimer -= a_deltaTime` 变为 `<= 0.0f` **之后**、`a_clock.burstTimer += a_definition.burstInterval` **之前**计算 `std::clamp(1.0f + a_clock.burstTimer / a_deltaTime, 0.0f, 1.0f)`；同帧同时触发 `autoBurst` 与 `manualBurst` 时显式约定 `burstTime` 优先级（如存在 `manualBurst` 时取 `1.0f`，否则取 `tAuto`）。
+  - `[Burst] SpreadMode = Path | Point`（默认 `Path` 保持老 `.ini` 零变化；`Ribbon` 配置 `Point` 时 `logger::warn` 回退 `Path`）。
+- **零值安全编码与爆发优先分段（三端传输）**：
+  - **分段顺序统一为“爆发在前、速率在后”**：点爆发占 `[0, burstSpawnCount)`，连续流占 `[burstSpawnCount, totalSpawnCount)`。这样无论 CPU Contact 顺序填槽还是 GPU 首波 warp 抢 freelist，在池近满时都能真正守住爆发优先语义；且可彻底砍掉 `usePointBurst` 标志位——`SpreadMode == Path` 时只需写 `burstSpawnCount = 0`，全零初始化天然安全退化为 `Path`，消除非法标志位组合。速率粒子（`spawnIndex >= burstSpawnCount`）计算局部索引 `spawnIndex - burstSpawnCount`，**分母必须用 `spawnCount - burstSpawnCount`**（不可用总 `spawnCount` 压缩拖尾）；爆发粒子（`spawnIndex < burstSpawnCount`）固定取 `t = burstTime` 且不做 `t` 抖动。
+  - **`EmitBatchedCS`**：`EmitPrefixEntry` 从 16 B 扩至 32 B（`uint32_t burstSpawnCount; float burstTime; uint32_t pad[2];`）。由于 `BatchFrameBuilder::BuildEmitPrefixTable()` 目前只接收 `std::vector<InstanceSimData>`，须传入并行 `span` 或在构表后按 `globalIdToFrameIndex[entry.instanceSlot]` 回填 `burstSpawnCount / burstTime`。
+  - **`EmitCS.hlsl`（`PointCloud` / `Mesh`）**：遵守底线 3，不扩 304 B `EmitterData`；利用空闲的 `b6` 槽位挂载 16 B `EmitSubFrameCB { uint burstSpawnCount; float burstTime; uint2 pad; }`（未绑定时读全零自动退化 `Path`，`dispatchDedicatedEmit` 收尾时须与 `b7` 一并解绑为 `nullptr`）。`GPUParticlesUpdateBindings.h` 当前仅用 `SavedComputeBindings<4, 6, 5>` 备份 `b0..b3`（`b7` 手动单存），启用 `b6` 时须扩为 `<8, 6, 5>`（顺手吸收 `b7` 手动备份），并确认 `Ribbon.hlsli` 只占 `b3` 未占 `b6`。
+  - **`GPUParticlesContactCore.h::Birth()`**：同步传入 `burstSpawnCount` 与 `burstTime`，复用完全相同的分段公式。
+
+### 5.4 P4d：`[Forces] WindScale` + 全局 `worldWind`
+
+- **物理模型（目标风速指数阻尼）**：
+  $$\mathbf{v}_{\text{target}} = \mathbf{v}_{\text{wind,local}} \cdot \text{windScale}, \qquad \mathbf{v}' = \mathbf{v}_{\text{target}} + (\mathbf{v} - \mathbf{v}_{\text{target}}) \cdot e^{-k \cdot \Delta t}$$
+  - `[Forces]` 仅新增 `WindScale`（默认 `0.0`，finite `>= 0`），**保留 `Drag` 作为唯一空气耦合率 $k$**（不引入与 `Drag` 数学等价且易引发静默覆盖冲突的 `WindDrag`）。
+  - **有效空气耦合率 $k$ 解析（`LoadEmitterIni` 一次定死）**：
+    - `WindScale == 0`：`k = Drag`（老 `.ini` 逐 bit 不变）；
+    - `WindScale > 0 && Drag > 0`：`k = Drag`；
+    - `WindScale > 0 && Drag == 0`：**Fail-Loud `logger::warn` 提示缺少 `Drag` 空气耦合率并回退 `k = 1.0f`**（同时在日志与文档中明确：空气耦合阻尼在室内/无风时同样对粒子初速度生效）。
+  - **积分顺序不变**：`gravity → axialAccel → turbulence → wind+drag → pos += vel * dt`。
+- **帧级风场快照（`EnsureUpdatedForFrame()` 每帧采样一次）**：
+  - `paused || Util::IsInterior() || !globals::game::sky || sky->mode.get() != RE::Sky::Mode::kFull` 时 `frameWorldWind = (0, 0, 0)`。
+  - 优先直接读取引擎维护的实时插值风场 `RE::Sky::windSpeed` 与 `RE::Sky::windAngle`（含 `windDirectionRange` 阵风摆动与 `overrideWeather`，做好 `isfinite` 校验，必要时回退 `TESWeather` 2D 矢量线性插值）。动工前须对照 `CSEditor.cpp` 中 `WIND_DIRECTION_OFFSET` 与 `player->GetAngleZ()` 的顺风同向口径，将归一化区间、`sin/cos` 分量符号及固定天际风速基准常数一次写死，并暴露至调试面板。
+- **缓冲扩容、双后端对齐与探针收敛**：
+  - `SimulateBatchedCBData` 从 16 B 扩至 32 B（追加 `float4 worldWind`），迁入 `GPUParticlesBatching.h`，并将 `tools/gpuparticles-regression/` 中 6 个手抄 16 B 结构的 WARP 探针统一改为 `#include "GPUParticlesBatching.h"`。
+  - `InstanceSimData` 从 208 B 扩至 224 B（追加 `float forceParams2[4]`：`x = windScale, y = effectiveAirDrag, z/w = reserved`），并将 `particle_light_proxy_warp_probe.cpp` 的手抄 `InstanceSimDataGpu` 改为复用 `GPUParticlesBatching.h`。
+  - `SimulateBatchedCS.hlsl` 复用已绑定的 `GPUParticles_InstancePoses : register(t4)`：在风场分支中若当前实例为 `Local` 空间，加载一次 `pose`（与后方 `LocalAtlas` 归约复用同一局部变量），用 `curRot` 共轭 `float4(-pose.curRot.xyz, pose.curRot.w)` 逆旋转 `worldWind.xyz`。
+  - `GPUParticlesContact::Forces` 与 `Step()` 同步接入 `worldWind`、`windScale` 与 `airDrag`，并在 `Step()` 入口的 `isfinite` 校验中纳入这三项新增字段（CPU Contact 已在加载期禁止 `Local` 空间，无需逆旋转），保持双后端 100% 对等。

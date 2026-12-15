@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace GPUParticlesBinder
@@ -21,7 +22,16 @@ namespace GPUParticlesBinder
 		MagicEffect = 1,
 		AnimEvent = 2,
 		Environment = 3,
-		QuestState = 4
+		QuestState = 4,
+		Projectile = 5,
+		Hazard = 6,
+		Explosion = 7
+	};
+
+	enum class ProjectilePhase : uint8_t
+	{
+		Launch = 0,
+		Impact = 1
 	};
 
 	enum class Priority : uint8_t
@@ -39,6 +49,7 @@ namespace GPUParticlesBinder
 		std::string nodeName;
 		std::string submeshFilter;
 		BindingKind kind = BindingKind::ModelForm;
+		ProjectilePhase projectilePhase = ProjectilePhase::Launch;
 		Priority priority = Priority::NearbyProp;
 		float activateDistance = 2400.0f;
 		float deactivateDistance = 3000.0f;
@@ -59,6 +70,8 @@ namespace GPUParticlesBinder
 		std::vector<std::string> keywords;
 		std::vector<std::string> animEvents;
 		std::vector<std::string> weatherEditorIds;
+		std::vector<std::string> locationEditorIds;
+		std::vector<std::string> locationKeywords;
 
 		bool interiorOnly = false;
 		bool exteriorOnly = false;
@@ -71,6 +84,10 @@ namespace GPUParticlesBinder
 		std::string globalEditorId;
 		float valueMin = -1e30f;
 		float valueMax = 1e30f;
+		std::string actorValueName;
+		bool actorValuePercent = false;
+		float actorValueMin = -1e30f;
+		float actorValueMax = 1e30f;
 
 		bool hasWorldPos = false;
 		float worldPos[3] = { 0.0f, 0.0f, 0.0f };
@@ -117,6 +134,18 @@ namespace GPUParticlesBinder
 			a_out = BindingKind::QuestState;
 			return true;
 		}
+		if (lower == "projectile" || lower == "proj" || lower == "projectileimpact" || lower == "impact") {
+			a_out = BindingKind::Projectile;
+			return true;
+		}
+		if (lower == "hazard") {
+			a_out = BindingKind::Hazard;
+			return true;
+		}
+		if (lower == "explosion" || lower == "explode") {
+			a_out = BindingKind::Explosion;
+			return true;
+		}
 		return false;
 	}
 
@@ -131,8 +160,8 @@ namespace GPUParticlesBinder
 			return Priority::ActiveMagic;
 		if (lower == "combatoneshotplayer" || lower == "combat" || lower == "player")
 			return Priority::CombatOneShotPlayer;
-		return (a_kind == BindingKind::AnimEvent) ? Priority::CombatOneShotPlayer :
-		       (a_kind == BindingKind::MagicEffect) ? Priority::ActiveMagic :
+		return (a_kind == BindingKind::AnimEvent || a_kind == BindingKind::Projectile || a_kind == BindingKind::Explosion) ? Priority::CombatOneShotPlayer :
+		       (a_kind == BindingKind::MagicEffect || a_kind == BindingKind::Hazard) ? Priority::ActiveMagic :
 		       (a_kind == BindingKind::Environment) ? Priority::DistantAmbient :
 		                                              Priority::NearbyProp;
 	}
@@ -170,14 +199,27 @@ namespace GPUParticlesBinder
 			}
 
 			BindingRule rule{};
-			if (!ParseBindingKind(item["kind"].get<std::string>(), rule.kind)) {
+			const std::string kindStrLower = ToLowerAscii(item["kind"].get<std::string>());
+			if (!ParseBindingKind(kindStrLower, rule.kind)) {
 				a_outWarnings.push_back(std::string(a_sourceLabel) + ": rule[" + std::to_string(idx) + "] unknown 'kind'");
 				continue;
+			}
+			if (kindStrLower == "projectileimpact" || kindStrLower == "impact") {
+				rule.projectilePhase = ProjectilePhase::Impact;
+			} else if (item.contains("phase") && item["phase"].is_string()) {
+				const std::string phaseLower = ToLowerAscii(item["phase"].get<std::string>());
+				if (phaseLower == "impact" || phaseLower == "hit")
+					rule.projectilePhase = ProjectilePhase::Impact;
 			}
 			rule.preset = item["preset"].get<std::string>();
 			rule.id = item.value("id", std::string(a_sourceLabel) + "#" + std::to_string(idx));
 			rule.nodeName = item.value("nodeName", std::string{});
 			rule.submeshFilter = item.value("submeshFilter", std::string{});
+			if (!rule.submeshFilter.empty()) {
+				a_outWarnings.push_back(
+					std::string(a_sourceLabel) + ": rule '" + rule.id + "' specifies 'submeshFilter' ('" +
+					rule.submeshFilter + "'), which is not yet supported for dynamic bindings and will be ignored");
+			}
 			rule.priority = ParsePriority(item.value("priority", std::string{}), rule.kind);
 			rule.activateDistance = std::max(0.0f, item.value("activateDistance", 2400.0f));
 			rule.deactivateDistance = std::max(rule.activateDistance + 100.0f, item.value("deactivateDistance", 3000.0f));
@@ -214,6 +256,10 @@ namespace GPUParticlesBinder
 			rule.globalEditorId = item.value("globalEditorId", std::string{});
 			rule.valueMin = item.value("valueMin", -1e30f);
 			rule.valueMax = item.value("valueMax", 1e30f);
+			rule.actorValueName = item.value("actorValue", std::string{});
+			rule.actorValuePercent = item.value("actorValuePercent", false);
+			rule.actorValueMin = item.value("actorValueMin", rule.valueMin);
+			rule.actorValueMax = item.value("actorValueMax", rule.valueMax);
 
 			bool unsafePath = false;
 			if (item.contains("modelPaths") && item["modelPaths"].is_array()) {
@@ -267,6 +313,18 @@ namespace GPUParticlesBinder
 				for (const auto& w : item["weatherEditorIds"]) {
 					if (w.is_string() && !w.get<std::string>().empty())
 						rule.weatherEditorIds.push_back(ToLowerAscii(w.get<std::string>()));
+				}
+			}
+			if (item.contains("locationEditorIds") && item["locationEditorIds"].is_array()) {
+				for (const auto& loc : item["locationEditorIds"]) {
+					if (loc.is_string() && !loc.get<std::string>().empty())
+						rule.locationEditorIds.push_back(ToLowerAscii(loc.get<std::string>()));
+				}
+			}
+			if (item.contains("locationKeywords") && item["locationKeywords"].is_array()) {
+				for (const auto& kw : item["locationKeywords"]) {
+					if (kw.is_string() && !kw.get<std::string>().empty())
+						rule.locationKeywords.push_back(ToLowerAscii(kw.get<std::string>()));
 				}
 			}
 			if (item.contains("worldPos") && item["worldPos"].is_array() && item["worldPos"].size() == 3) {
@@ -360,7 +418,9 @@ namespace GPUParticlesBinder
 		const BindingRule& a_rule,
 		std::string_view a_weatherEditorIdLower,
 		bool a_isInterior,
-		float a_gameHour)
+		float a_gameHour,
+		const std::vector<std::string>& a_locationEditorIdsLower = {},
+		const std::vector<std::string>& a_locationKeywordsLower = {})
 	{
 		if (a_rule.kind != BindingKind::Environment)
 			return false;
@@ -386,6 +446,10 @@ namespace GPUParticlesBinder
 			if (!matched)
 				return false;
 		}
+		if (!a_rule.locationEditorIds.empty() && !ContainsAnyKeyword(a_rule.locationEditorIds, a_locationEditorIdsLower))
+			return false;
+		if (!a_rule.locationKeywords.empty() && !ContainsAnyKeyword(a_rule.locationKeywords, a_locationKeywordsLower))
+			return false;
 		return true;
 	}
 
@@ -394,7 +458,9 @@ namespace GPUParticlesBinder
 		bool a_hasQuest,
 		int32_t a_questStage,
 		bool a_hasGlobal,
-		float a_globalValue)
+		float a_globalValue,
+		bool a_hasActorValue = false,
+		float a_actorValue = 0.0f)
 	{
 		if (a_rule.kind != BindingKind::QuestState)
 			return false;
@@ -406,7 +472,87 @@ namespace GPUParticlesBinder
 			if (!a_hasGlobal || a_globalValue < a_rule.valueMin || a_globalValue > a_rule.valueMax)
 				return false;
 		}
-		return !a_rule.questEditorId.empty() || !a_rule.globalEditorId.empty();
+		if (!a_rule.actorValueName.empty()) {
+			if (!a_hasActorValue || a_actorValue < a_rule.actorValueMin || a_actorValue > a_rule.actorValueMax)
+				return false;
+		}
+		return !a_rule.questEditorId.empty() || !a_rule.globalEditorId.empty() || !a_rule.actorValueName.empty();
+	}
+
+	inline bool MatchesFormCriteriaOrWildcard(
+		const BindingRule& a_rule,
+		std::string_view a_modelPathLower,
+		uint32_t a_formId,
+		std::string_view a_editorIdLower,
+		const std::vector<std::string>& a_keywordsLower)
+	{
+		const bool hasFilters = !a_rule.formIds.empty() || !a_rule.editorIds.empty() ||
+			!a_rule.modelPathSubstrings.empty() || !a_rule.keywords.empty();
+		if (!hasFilters)
+			return true;
+		if (!a_rule.formIds.empty() && std::find(a_rule.formIds.begin(), a_rule.formIds.end(), a_formId) != a_rule.formIds.end())
+			return true;
+		if (!a_rule.editorIds.empty() && !a_editorIdLower.empty()) {
+			for (const auto& eid : a_rule.editorIds) {
+				if (eid == a_editorIdLower)
+					return true;
+			}
+		}
+		if (!a_rule.modelPathSubstrings.empty() && !a_modelPathLower.empty()) {
+			for (const auto& sub : a_rule.modelPathSubstrings) {
+				if (a_modelPathLower.find(sub) != std::string_view::npos)
+					return true;
+			}
+		}
+		if (!a_rule.keywords.empty() && ContainsAnyKeyword(a_rule.keywords, a_keywordsLower))
+			return true;
+		return false;
+	}
+
+	inline bool MatchesProjectile(
+		const BindingRule& a_rule,
+		ProjectilePhase a_phase,
+		std::string_view a_modelPathLower,
+		uint32_t a_formId,
+		std::string_view a_editorIdLower,
+		const std::vector<std::string>& a_keywordsLower,
+		bool a_isPlayerOwned)
+	{
+		if (a_rule.kind != BindingKind::Projectile || a_rule.projectilePhase != a_phase)
+			return false;
+		if (a_rule.playerOnly && !a_isPlayerOwned)
+			return false;
+		return MatchesFormCriteriaOrWildcard(a_rule, a_modelPathLower, a_formId, a_editorIdLower, a_keywordsLower);
+	}
+
+	inline bool MatchesHazard(
+		const BindingRule& a_rule,
+		std::string_view a_modelPathLower,
+		uint32_t a_formId,
+		std::string_view a_editorIdLower,
+		const std::vector<std::string>& a_keywordsLower,
+		bool a_isPlayerOwned)
+	{
+		if (a_rule.kind != BindingKind::Hazard)
+			return false;
+		if (a_rule.playerOnly && !a_isPlayerOwned)
+			return false;
+		return MatchesFormCriteriaOrWildcard(a_rule, a_modelPathLower, a_formId, a_editorIdLower, a_keywordsLower);
+	}
+
+	inline bool MatchesExplosion(
+		const BindingRule& a_rule,
+		std::string_view a_modelPathLower,
+		uint32_t a_formId,
+		std::string_view a_editorIdLower,
+		const std::vector<std::string>& a_keywordsLower,
+		bool a_isPlayerOwned)
+	{
+		if (a_rule.kind != BindingKind::Explosion)
+			return false;
+		if (a_rule.playerOnly && !a_isPlayerOwned)
+			return false;
+		return MatchesFormCriteriaOrWildcard(a_rule, a_modelPathLower, a_formId, a_editorIdLower, a_keywordsLower);
 	}
 
 	struct DormantBinding
@@ -490,9 +636,46 @@ namespace GPUParticlesBinder
 			if (const auto it = keyToIndex_.find(a_bindingKey); it != keyToIndex_.end()) {
 				const size_t idx = it->second;
 				if (bindings_[idx].activeToken != GPUParticlesKernel::kInvalidToken) {
-					a_kernel.EnqueueEvict(bindings_[idx].activeToken);
+					if (bindings_[idx].drainOnDeactivate)
+						a_kernel.EnqueueStop(bindings_[idx].activeToken, true);
+					else
+						a_kernel.EnqueueEvict(bindings_[idx].activeToken);
 				}
 				EraseAt(idx);
+			}
+		}
+
+		void ReconcileEquipBindingsForActor(
+			uint32_t a_actorHandle,
+			const std::unordered_set<uint64_t>& a_desiredKeys,
+			GPUParticlesKernel::RuntimeKernel& a_kernel)
+		{
+			for (size_t i = 0; i < bindings_.size();) {
+				const uint8_t tagType = static_cast<uint8_t>((bindings_[i].bindingKey >> 16) & 0xFu);
+				if (bindings_[i].targetHandle == a_actorHandle &&
+					(tagType == 2u || tagType == 3u || tagType == 4u) &&
+					!a_desiredKeys.contains(bindings_[i].bindingKey)) {
+					if (bindings_[i].activeToken != GPUParticlesKernel::kInvalidToken) {
+						if (bindings_[i].drainOnDeactivate)
+							a_kernel.EnqueueStop(bindings_[i].activeToken, true);
+						else
+							a_kernel.EnqueueEvict(bindings_[i].activeToken);
+					}
+					EraseAt(i);
+				} else {
+					++i;
+				}
+			}
+		}
+
+		template <typename Fn>
+		void UpdateEquipTargetPositions(Fn&& a_posResolver)
+		{
+			for (auto& b : bindings_) {
+				const uint8_t tagType = static_cast<uint8_t>((b.bindingKey >> 16) & 0xFu);
+				if ((tagType == 2u || tagType == 3u || tagType == 4u) && b.activateDistance > 0.0f) {
+					a_posResolver(b.targetHandle, b.worldPos);
+				}
 			}
 		}
 

@@ -90,6 +90,33 @@ namespace GPUParticlesMaterial
 		if (FAILED(hr))
 			return hr;
 		GPUParticlesSpritePrep::ResampleImage(target, resized.GetImages()[0]);
-		return GPUParticlesSpritePrep::BuildMipChain(resized.GetImages()[0], output);
+		if (!scalar)
+			return GPUParticlesSpritePrep::BuildMipChain(resized.GetImages()[0], output);
+
+		DirectX::ScratchImage rgbaMips;
+		hr = GPUParticlesSpritePrep::BuildMipChain(resized.GetImages()[0], rgbaMips);
+		if (FAILED(hr))
+			return hr;
+
+		const size_t mipCount = rgbaMips.GetImageCount();
+		DirectX::ScratchImage r8Mips;
+		hr = r8Mips.Initialize2D(DXGI_FORMAT_R8_UNORM, width, height, 1, mipCount);
+		if (FAILED(hr))
+			return hr;
+
+		const auto* srcImages = rgbaMips.GetImages();
+		const auto* dstImages = r8Mips.GetImages();
+		for (size_t mip = 0; mip < mipCount; ++mip) {
+			const auto& srcMip = srcImages[mip];
+			const auto& dstMip = dstImages[mip];
+			for (size_t y = 0; y < srcMip.height; ++y) {
+				const uint8_t* srcRow = srcMip.pixels + y * srcMip.rowPitch;
+				uint8_t* dstRow = dstMip.pixels + y * dstMip.rowPitch;
+				for (size_t x = 0; x < srcMip.width; ++x)
+					dstRow[x] = srcRow[x * 4];
+			}
+		}
+		output = std::move(r8Mips);
+		return S_OK;
 	}
 }
