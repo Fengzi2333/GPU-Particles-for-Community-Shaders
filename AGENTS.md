@@ -132,7 +132,7 @@ tools\cs-fetch-submodules.bat rem 按固定 commit 钉住拉取 extern/Streamlin
 
 代码：`src/Features/GPUParticles.{h,cpp}`（C++ 侧约 90KB + 240KB）
 Shader：`features/GPUParticles/Shaders/GPUParticles/` —— `EmitCS.hlsl` / `SimulateCS.hlsl` / `CullCS.hlsl` / `RenderVS.hlsl` / `RenderPS.hlsl` / `GPUParticles.hlsli` / `Sort{Build,Histogram,Scan,Scatter}CS.hlsl` + `SortCommon.hlsli`
-配置：`package/SKSE/Plugins/GPUParticles/Emitters/*.ini`（内容接口，**配置优先**；Papyrus 仅开发者层，对普通用户屏蔽）
+配置：`package/SKSE/Plugins/GPUParticles/Emitters/*.ini`（内容接口，**配置优先**；Papyrus 仅开发者层，对普通用户屏蔽）。注意：INI 中 `[Appearance]` 的 `Color0..3` / `ColorStart` / `ColorEnd` 使用 **0–255 RGBA**（如 `255, 200, 120, 255`），**不是 0–1**；只有 `[Material]` 的 `BaseColor` / `EmissionColor` 才是 0–1 线性 RGB。
 
 **5 阶段流水线**：① 发射 → ② 模拟(+死亡回收) → ③ 剔除（已停用）→ ④ 排序（**alpha / premultiplied 需要**，additive 跳过）→ ⑤ 渲染。
 ①~③ 是 compute，④ 可选，⑤ 是 draw。

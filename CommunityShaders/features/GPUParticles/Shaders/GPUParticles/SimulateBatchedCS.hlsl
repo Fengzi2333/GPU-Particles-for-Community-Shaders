@@ -42,6 +42,7 @@ cbuffer SimulateBatchedCB : register(b0)
 	uint activeChunkCount;
 	uint localAtlasActiveSlots;
 	float totalTime;
+	float4 worldWind;
 };
 
 cbuffer DepthCollisionCB : register(b1)
@@ -233,8 +234,24 @@ float3 GPUParticles_ReconstructDepthNormal5Tap(int2 px, int2 maxPx, float dC)
 					float3 curl = GPUParticles_CurlNoise3D(particle.position * inst.forceParams.w, totalTime);
 					particle.velocity += curl * (inst.forceParams.z * deltaTime);
 				}
-				if (inst.forceParams.x > 0.0f) {
-					particle.velocity *= exp(-inst.forceParams.x * deltaTime);
+				float airDrag = inst.forceParams2.y > 0.0f ? inst.forceParams2.y : inst.forceParams.x;
+				float windScale = inst.forceParams2.x;
+				GPUParticles_InstancePose localPose = (GPUParticles_InstancePose)0;
+				bool hasLocalPose = false;
+				if ((windScale > 0.0f && airDrag > 0.0f) || atlasSlotPlusOne > 0u)
+					hasLocalPose = GPUParticles_LoadLocalPose(chunk.instanceSlot, GPUParticles_InstancePoses, localPose);
+				if (airDrag > 0.0f) {
+					float3 targetWind = 0.0f.xxx;
+					if (windScale > 0.0f) {
+						float3 windVec = worldWind.xyz * windScale;
+						if (hasLocalPose) {
+							float4 invRot = float4(-localPose.curRot.xyz, localPose.curRot.w);
+							windVec = GPUParticles_PoseQuatRotate(invRot, windVec);
+						}
+						targetWind = windVec;
+					}
+					float decay = exp(-airDrag * deltaTime);
+					particle.velocity = targetWind + (particle.velocity - targetWind) * decay;
 				}
 				float3 prevPos = particle.position;
 				particle.position += particle.velocity * deltaTime;
@@ -340,9 +357,8 @@ float3 GPUParticles_ReconstructDepthNormal5Tap(int2 px, int2 maxPx, float dC)
 				if (atlasSlotPlusOne > 0u) {
 					float extent = max(particle.size, 0.0f);
 					float3 worldPos = particle.position;
-					GPUParticles_InstancePose pose;
-					if (GPUParticles_LoadLocalPose(chunk.instanceSlot, GPUParticles_InstancePoses, pose))
-						worldPos = GPUParticles_TransformPointToWorld(worldPos, pose);
+					if (hasLocalPose)
+						worldPos = GPUParticles_TransformPointToWorld(worldPos, localPose);
 					pMin = worldPos - extent;
 					pMax = worldPos + extent;
 					aliveForBounds = true;

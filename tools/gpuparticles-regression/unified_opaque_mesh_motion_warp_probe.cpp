@@ -94,12 +94,7 @@ namespace
 		uint32_t pad = 0;
 	};
 
-	struct alignas(16) SimulateBatchedCBData
-	{
-		float deltaTime = 0.0f;
-		uint32_t activeChunkCount = 0;
-		uint32_t pad[2]{};
-	};
+	using SimulateBatchedCBData = GPUParticlesBatch::SimulateBatchedCBData;
 
 	struct alignas(16) MeshMotionHistory
 	{
@@ -422,7 +417,7 @@ int main(int argc, char** argv)
 	auto pubCB = CreateCB(device.Get(), 16u, &expPub);
 	EmitBatchedCBData emitCbData{ 2u, 2u, 10u, 0u };
 	auto emitCB = CreateCB(device.Get(), sizeof(emitCbData), &emitCbData);
-	SimulateBatchedCBData simCbData{ 0.05f, 2u, { 0u, 0u } };
+	SimulateBatchedCBData simCbData{ 0.05f, 2u, 0u, 0.0f };
 	auto simCB = CreateCB(device.Get(), sizeof(simCbData), &simCbData);
 	MeshCaptureConstants capCbData{
 		{ static_cast<uint32_t>(kMeshGen & 0xFFFFFFFFull), static_cast<uint32_t>(kMeshGen >> 32), 10u, kMainToken },

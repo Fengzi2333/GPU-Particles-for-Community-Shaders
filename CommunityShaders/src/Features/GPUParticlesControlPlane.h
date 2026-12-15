@@ -524,6 +524,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		const void* prevNodeIdentity = nullptr;
 		const void* currentNodeIdentity = nullptr;
 		bool hadPrevPos = false;
+		bool poseDiscontinuous = false;
+		bool forceDiscontinuous = false;
 		bool isNamedBoneHost = false;
 		bool useHostRotateDirection = false;
 		bool isLocalSpace = false;
@@ -534,6 +536,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		bool useShapeOrientation = false;
 		GPUParticlesKernel::EmissionClockState nextClock{};
 		uint32_t spawnCount = 0;
+		uint32_t pointBurstCount = 0;
+		float burstTime = 1.0f;
 		uint64_t uncappedRequested = 0;
 		float conservativeRadius = 32.0f;
 		uint32_t ribbonDense = UINT32_MAX;
@@ -553,10 +557,18 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		float litAmount = 0.0f;
 	};
 
-	auto resolveInstanceFrame = [&](ResolvedInstanceFrame& frame, bool canEmit, float travelDistance, float surfaceArea,
+	auto resolveInstanceFrame = [&](ResolvedInstanceFrame& frame, bool canEmit, float surfaceArea,
 									const RE::ObjectRefHandle& nativeSource, uint64_t existingParticleBursts, bool blockSceneEventBursts,
 									const RE::NiMatrix3* rotationMatrix, uint32_t simEmitterId) {
 		const auto& def = *frame.def;
+		const float motionDt = (!a_paused && a_simDt > 0.0f) ? a_simDt : 0.0f;
+		const HostMotionResult motion = EvaluateHostMotion(
+			frame.worldPos, frame.prevWorldPos, frame.hadPrevPos, motionDt,
+			frame.currentNodeIdentity, frame.prevNodeIdentity, frame.prevSmoothedNodeVelocity,
+			frame.forceDiscontinuous);
+		frame.poseDiscontinuous = motion.discontinuous;
+		frame.prevWorldPos = motion.effectivePrevPos;
+		const float travelDistance = motion.travelDistance;
 		if (canEmit) {
 			if (def.triggerEvent.kind == GPUParticlesNativeInputs::TriggerEvent::AnimEvent && nativeSource)
 				EnsureActorAnimEventSink(nativeSource);
@@ -570,6 +582,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 				def, frame.nextClock, a_simDt, travelDistance, surfaceArea,
 				frame.rateScale, frame.logicalQuota, manualBurst);
 			frame.spawnCount = sched.totalSpawnCount;
+			frame.pointBurstCount = sched.pointBurstCount;
+			frame.burstTime = sched.burstTime;
 			frame.uncappedRequested = sched.uncappedRateCount + sched.autoBurst + sched.manualBurst;
 		}
 		frame.isLocalSpace = (def.simulationSpace == EmitterDefinition::SimulationSpace::Local);
@@ -590,11 +604,12 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			pose.curRot[1] = frame.curHostRot.y;
 			pose.curRot[2] = frame.curHostRot.z;
 			pose.curRot[3] = frame.curHostRot.w;
+			const bool prevValid = frame.hadPrevPos && !a_paused && !frame.poseDiscontinuous;
 			pose.prevPos[0] = frame.prevWorldPos.x;
 			pose.prevPos[1] = frame.prevWorldPos.y;
 			pose.prevPos[2] = frame.prevWorldPos.z;
-			pose.prevPos[3] = (frame.hadPrevPos && !a_paused) ? 1.0f : 0.0f;
-			const float4 pRot = frame.hasPrevHostRot ? frame.prevHostRot : frame.curHostRot;
+			pose.prevPos[3] = prevValid ? 1.0f : 0.0f;
+			const float4 pRot = (prevValid && frame.hasPrevHostRot) ? frame.prevHostRot : frame.curHostRot;
 			pose.prevRot[0] = pRot.x;
 			pose.prevRot[1] = pRot.y;
 			pose.prevRot[2] = pRot.z;
@@ -620,8 +635,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 				frame.resolvedDirection = directionLength > 1e-6f ? rotatedDirection / directionLength : def.direction;
 			}
 			frame.nextSmoothedNodeVelocity = (!a_paused && a_simDt > 0.0f) ?
-				ComputeFilteredNodeDeltaVelocity(frame.worldPos, frame.prevWorldPos, frame.hadPrevPos, a_simDt,
-					frame.currentNodeIdentity, frame.prevNodeIdentity, frame.prevSmoothedNodeVelocity) :
+				motion.nextSmoothedNodeVelocity :
 				float3(0.0f, 0.0f, 0.0f);
 			if (def.sourceVelocityScale != 0.0f) {
 				const bool useNodeDelta = (def.velocitySource == EmitterDefinition::VelocitySourceMode::NodeDelta) ||
@@ -709,6 +723,10 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			sim.collisionParams[2] = 0.0f;
 			sim.collisionParams[3] = 0.0f;
 		}
+		sim.forceParams2[0] = def.windScale;
+		sim.forceParams2[1] = def.effectiveAirDrag;
+		sim.forceParams2[2] = 0.0f;
+		sim.forceParams2[3] = 0.0f;
 	};
 
 	std::vector<ResolvedInstanceFrame> resolvedFrames;
@@ -731,7 +749,6 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 				float3(ribbonData->previousSource.x, ribbonData->previousSource.y, ribbonData->previousSource.z) :
 				(def.emitterInitialized ? def.previousWorldPosition : worldPos);
 			staticCurrentWorldPos[ei] = worldPos;
-			const float travelDistance = (worldPos - prevPos).Length();
 			const float surfaceArea = def.spawnRateArea > 0.0f ? ResolveEmissionSurfaceArea(def, ei) : 0.0f;
 			const auto source = (def.sourceVelocityScale != 0.0f ||
 				(def.burstCount && static_cast<bool>(def.triggerEvent))) ?
@@ -756,6 +773,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			frame.prevWorldPos = prevPos;
 			frame.nextClock = GPUParticlesKernel::EmissionClockState{ def.emissionAccumulator, def.burstTimer, def.burstsFired };
 			frame.hadPrevPos = def.emitterInitialized;
+			frame.forceDiscontinuous = isRibbonChain && def.ribbonSourceRebound;
 			frame.prevHostRot = def.previousHostRotation;
 			frame.hasPrevHostRot = def.hasPreviousHostRotation;
 			frame.isNamedBoneHost = (def.attachNode != nullptr);
@@ -774,7 +792,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 				frame.ribbonSlotQuota = ribbonData->ranges.w;
 			}
 			resolveInstanceFrame(
-				frame, true, travelDistance, surfaceArea, source,
+				frame, true, surfaceArea, source,
 				static_cast<uint64_t>(def.pendingManualBursts) * static_cast<uint64_t>(def.burstCount),
 				isRibbonChain && def.ribbonSourceRebound, rotPtr, ei);
 			resolvedFrames.push_back(frame);
@@ -853,7 +871,6 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		const bool isDrainOnly = (rec.simBackend == GPUParticlesKernel::SimBackend::DrainOnly);
 		const bool canEmit = !isCpuNativeContact && !isDrainOnly &&
 			rec.state == GPUParticlesKernel::InstanceState::Active && rec.overrides.active && !a_paused && a_simDt > 0.0f;
-		const float travelDistance = hadPrevPos ? (worldPos - prevPos).Length() : 0.0f;
 		const float surfaceArea = def->spawnRateArea > 0.0f ? ResolveEmissionSurfaceArea(*def, presetIndex) : 0.0f;
 		const uint32_t globalInstanceId = DynamicInstanceBase() + slot;
 		const float maxExt = std::max({ def->shape.halfExtents.x, def->shape.halfExtents.y, def->shape.halfExtents.z, def->radius });
@@ -893,7 +910,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		frame.useHostRotateDirection = rec.rotateDirection || rec.overrides.hasWorldTransform;
 
 		resolveInstanceFrame(
-			frame, canEmit, travelDistance, surfaceArea, dynSource,
+			frame, canEmit, surfaceArea, dynSource,
 			static_cast<uint64_t>(rec.pendingBurstCount), false,
 			hasHostRotation ? &hostRotation : nullptr, globalInstanceId);
 
@@ -1107,6 +1124,20 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		if (gid < simTableCapacity)
 			globalIdToFrameIndex[gid] = fi;
 	}
+	auto backfillEmitPrefixBurst = [&](std::vector<GPUParticlesBatch::EmitPrefixEntry>& prefixTable) {
+		for (auto& entry : prefixTable) {
+			if (entry.instanceSlot < globalIdToFrameIndex.size()) {
+				const size_t fi = globalIdToFrameIndex[entry.instanceSlot];
+				if (fi < resolvedFrames.size()) {
+					entry.burstSpawnCount = resolvedFrames[fi].pointBurstCount;
+					entry.burstTime = resolvedFrames[fi].burstTime;
+				}
+			}
+		}
+	};
+	backfillEmitPrefixBurst(dynamicEmitPrefixScratch);
+	backfillEmitPrefixBurst(dynamicCrossEmitPrefixScratch);
+	backfillEmitPrefixBurst(dynamicMeshEmitPrefixScratch);
 
 	if (dynamicActiveSlabsScratch.empty() && dynamicCrossActiveSlabsScratch.empty() && dynamicMeshActiveSlabsScratch.empty() && ribbonPlan.claimedFrameIndices.empty())
 		return;
@@ -1240,7 +1271,23 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 				nativeBirthVelocityBuffer.reset();
 			}
 		}
-		a_context->CSSetConstantBuffers(7, 1, &nativeVelocityCb);
+		ID3D11Buffer* subFrameCb = nullptr;
+		if (frame.pointBurstCount > 0u) {
+			try {
+				if (!emitSubFrameAttempted) {
+					emitSubFrameAttempted = true;
+					emitSubFrameBuffer = std::make_unique<ConstantBuffer>(ConstantBufferDesc<EmitSubFrameCBData>(), "GPUParticles::EmitSubFrame");
+				}
+				if (emitSubFrameBuffer) {
+					emitSubFrameBuffer->Update(EmitSubFrameCBData{ frame.pointBurstCount, frame.burstTime, {} });
+					subFrameCb = emitSubFrameBuffer->CB();
+				}
+			} catch (...) {
+				emitSubFrameBuffer.reset();
+			}
+		}
+		ID3D11Buffer* subAndVelCbs[2] = { subFrameCb, nativeVelocityCb };
+		a_context->CSSetConstantBuffers(6, 2, subAndVelCbs);
 
 		ID3D11ShaderResourceView* cloudViews[1] = { def.shape.pointCloud ? def.shape.pointCloud->srv.get() : nullptr };
 		a_context->CSSetShaderResources(0, 1, cloudViews);
@@ -1334,8 +1381,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 					meshEmission.UnbindForEmit(a_context);
 				ID3D11ShaderResourceView* nullCloud[1] = { nullptr };
 				a_context->CSSetShaderResources(0, 1, nullCloud);
-				ID3D11Buffer* nullVel = nullptr;
-				a_context->CSSetConstantBuffers(7, 1, &nullVel);
+				ID3D11Buffer* nullSubAndVel[2] = { nullptr, nullptr };
+				a_context->CSSetConstantBuffers(6, 2, nullSubAndVel);
 				ID3D11Buffer* nullCbs[2] = { nullptr, nullptr };
 				a_context->CSSetConstantBuffers(0, 2, nullCbs);
 				logger::error("[GPU Particles] Cross dedicated emitter upload failed: {}", error.what());
@@ -1352,8 +1399,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 					meshEmission.UnbindForEmit(a_context);
 				ID3D11ShaderResourceView* nullCloud[1] = { nullptr };
 				a_context->CSSetShaderResources(0, 1, nullCloud);
-				ID3D11Buffer* nullVel = nullptr;
-				a_context->CSSetConstantBuffers(7, 1, &nullVel);
+				ID3D11Buffer* nullSubAndVel[2] = { nullptr, nullptr };
+				a_context->CSSetConstantBuffers(6, 2, nullSubAndVel);
 				ID3D11Buffer* nullCbs[2] = { nullptr, nullptr };
 				a_context->CSSetConstantBuffers(0, 2, nullCbs);
 				return false;
@@ -1367,8 +1414,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 			meshEmission.UnbindForEmit(a_context);
 		ID3D11ShaderResourceView* nullCloud[1] = { nullptr };
 		a_context->CSSetShaderResources(0, 1, nullCloud);
-		ID3D11Buffer* nullVel = nullptr;
-		a_context->CSSetConstantBuffers(7, 1, &nullVel);
+		ID3D11Buffer* nullSubAndVel[2] = { nullptr, nullptr };
+		a_context->CSSetConstantBuffers(6, 2, nullSubAndVel);
 		ID3D11Buffer* nullCbs[2] = { nullptr, nullptr };
 		a_context->CSSetConstantBuffers(0, 2, nullCbs);
 		if (bindCrossSidecar) {
@@ -1440,7 +1487,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		depthCollision.UpdateSimCB(a_paused);
 
 	if (billboardPlan.ready) {
-		SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), localAtlasSlotCountForSim, static_cast<float>(simTimeSeconds) };
+		SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicActiveSlabsScratch.size()), localAtlasSlotCountForSim, static_cast<float>(simTimeSeconds),
+			{ frameWorldWind.x, frameWorldWind.y, frameWorldWind.z, 0.0f } };
 		simulateBatchedCB->Update(simCb);
 		ID3D11Buffer* cbs[2] = { simulateBatchedCB->CB(), depthCollision.SimCB() };
 		ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->srv.get(), dynamicActiveSlabsBuffer->srv.get() };
@@ -1503,7 +1551,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		}
 
 		if (simulateBatchedCrossCS && simulateBatchedCB && dynamicCrossActiveSlabsBuffer && dynamicCrossActiveSlabsBuffer->srv) {
-			SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicCrossActiveSlabsScratch.size()), localAtlasSlotCountForSim, static_cast<float>(simTimeSeconds) };
+			SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicCrossActiveSlabsScratch.size()), localAtlasSlotCountForSim, static_cast<float>(simTimeSeconds),
+				{ frameWorldWind.x, frameWorldWind.y, frameWorldWind.z, 0.0f } };
 			simulateBatchedCB->Update(simCb);
 			ID3D11Buffer* cbs[2] = { simulateBatchedCB->CB(), depthCollision.SimCB() };
 			ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->srv.get(), dynamicCrossActiveSlabsBuffer->srv.get() };
@@ -1577,7 +1626,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		}
 
 		if (simulateBatchedMeshCS && simulateBatchedCB && dynamicMeshActiveSlabsBuffer && dynamicMeshActiveSlabsBuffer->srv) {
-			SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicMeshActiveSlabsScratch.size()), 0u, static_cast<float>(simTimeSeconds) };
+			SimulateBatchedCBData simCb{ a_simDt, static_cast<uint32_t>(dynamicMeshActiveSlabsScratch.size()), 0u, static_cast<float>(simTimeSeconds),
+				{ frameWorldWind.x, frameWorldWind.y, frameWorldWind.z, 0.0f } };
 			simulateBatchedCB->Update(simCb);
 			ID3D11Buffer* cbs[2] = { simulateBatchedCB->CB(), depthCollision.SimCB() };
 			ID3D11ShaderResourceView* srvs[2] = { dynamicSimDataBuffer->srv.get(), dynamicMeshActiveSlabsBuffer->srv.get() };

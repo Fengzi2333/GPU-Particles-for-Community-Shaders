@@ -45,6 +45,9 @@ namespace GPUParticlesContact
 		float axialAccel = 0.0f;
 		float turbulenceStrength = 0.0f;
 		float turbulenceFreq = 0.02f;
+		Vec3 worldWind{};
+		float windScale = 0.0f;
+		float airDrag = 0.0f;
 	};
 
 	struct Particle
@@ -487,11 +490,20 @@ namespace GPUParticlesContact
 	 * Invalid input or non-finite output returns a zero (dead) row. Sampled point data is read only during this call.
 	 */
 	[[nodiscard]] inline Row Birth(const BirthInput& input, uint32_t emitterIndex, uint32_t globalSlot, uint32_t seedFrame,
-		uint32_t spawnIndex, uint32_t requested, float dt) noexcept
+		uint32_t spawnIndex, uint32_t requested, float dt, uint32_t pointBurstCount = 0u, float burstTime = 1.0f) noexcept
 	{
 		if (spawnIndex >= requested || !std::isfinite(dt) || dt < 0.0f || !detail::ValidBirthInput(input)) return {};
-		const float fraction = (static_cast<float>(spawnIndex) + 0.5f) / static_cast<float>(requested);
 		const uint32_t birthSeed = globalSlot * 1973u + seedFrame * 9277u + spawnIndex * 6151u + 26699u;
+		float fraction = 0.0f;
+		const uint32_t pointBursts = std::min(pointBurstCount, requested);
+		if (spawnIndex < pointBursts) {
+			fraction = std::clamp(burstTime, 0.0f, 1.0f);
+		} else {
+			const uint32_t rateIdx = spawnIndex - pointBursts;
+			const uint32_t rateCount = std::max(requested - pointBursts, 1u);
+			uint32_t jitterSeed = birthSeed ^ 0xA511E9B3u;
+			fraction = (static_cast<float>(rateIdx) + detail::Rand(jitterSeed)) / static_cast<float>(rateCount);
+		}
 		uint32_t seed = birthSeed;
 		Particle particle;
 		// The shape sampler takes a copy of the seed, separate from the motion/appearance stream.
@@ -506,6 +518,13 @@ namespace GPUParticlesContact
 		} else if (input.velocityMode == 2u) {
 			if (detail::Dot(shapeNormalWS, shapeNormalWS) > 1e-12)
 				launchAxis = detail::Normalize(shapeNormalWS, 1e-12);
+		} else if (input.velocityMode == 3u) {
+			Vec3 worldCenter{ 0.0f, 0.0f, 0.0f };
+			if (input.shape == Shape::Cone || input.shape == Shape::Cylinder)
+				worldCenter = detail::ToShapeWorld({ 0.0f, 0.0f, 0.5f * input.height }, input.direction, input.shapeOrientation);
+			const Vec3 radial{ worldOffset.x - worldCenter.x, worldOffset.y - worldCenter.y, worldOffset.z - worldCenter.z };
+			if (detail::Dot(radial, radial) > 1e-12)
+				launchAxis = detail::Normalize(radial, 1e-12);
 		}
 		const Vec3 direction = detail::RandomConeDirection(seed, launchAxis, input.spread);
 		particle.velocity = detail::Scale(direction, std::lerp(input.speedMin, input.speedMax, detail::Rand(seed)));
@@ -617,6 +636,7 @@ namespace GPUParticlesContact
 			!std::isfinite(dt) || dt < 0.0f || !std::isfinite(totalTime) || !detail::Finite(forces.gravity) ||
 			!std::isfinite(forces.drag) || !std::isfinite(forces.axialAccel) ||
 			!std::isfinite(forces.turbulenceStrength) || !std::isfinite(forces.turbulenceFreq) ||
+			!detail::Finite(forces.worldWind) || !std::isfinite(forces.windScale) || !std::isfinite(forces.airDrag) ||
 			(config.mode != Mode::Off && config.mode != Mode::Bounce && config.mode != Mode::Kill) ||
 			!detail::UnitInterval(config.restitution) || !detail::UnitInterval(config.tangentialDamping))
 			return dead(StepResult::Dead);
@@ -637,8 +657,11 @@ namespace GPUParticlesContact
 			const Vec3 curl = detail::CurlNoise3D(q, totalTime);
 			next.velocity = detail::Add(next.velocity, detail::Scale(curl, forces.turbulenceStrength * dt));
 		}
-		if (forces.drag > 0.0f) {
-			next.velocity = detail::Scale(next.velocity, std::exp(-forces.drag * dt));
+		const float airDrag = forces.airDrag > 0.0f ? forces.airDrag : forces.drag;
+		if (airDrag > 0.0f) {
+			const Vec3 targetWind = (forces.windScale > 0.0f) ? detail::Scale(forces.worldWind, forces.windScale) : Vec3{};
+			const float decay = std::exp(-airDrag * dt);
+			next.velocity = detail::Add(targetWind, detail::Scale(detail::Add(next.velocity, detail::Scale(targetWind, -1.0f)), decay));
 		}
 		next.position = detail::Add(particle.position, detail::Scale(next.velocity, dt));
 		next.life = particle.life + dt;

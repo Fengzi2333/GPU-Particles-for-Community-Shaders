@@ -22,6 +22,7 @@
 #define GPUPARTICLES_VELOCITY_DIRECTION 0u
 #define GPUPARTICLES_VELOCITY_RADIAL 1u
 #define GPUPARTICLES_VELOCITY_SHAPE_NORMAL 2u
+#define GPUPARTICLES_VELOCITY_RADIAL_CENTER 3u
 
 struct GPUParticles_AnalyticShapeParams
 {
@@ -133,6 +134,13 @@ float3 GPUParticles_ToShapeWorld(float3 a_local, float3 direction, float4 shapeQ
 	if (dot(shapeQuat, shapeQuat) > 0.5f)
 		return GPUParticles_QuatRotate(shapeQuat, a_local);
 	return GPUParticles_ToWorldOffset(a_local, direction);
+}
+
+float3 GPUParticles_ShapeRadialCenterWS(GPUParticles_AnalyticShapeParams shape)
+{
+	if (shape.shapeType == GPUPARTICLES_SHAPE_CONE || shape.shapeType == GPUPARTICLES_SHAPE_CYLINDER)
+		return GPUParticles_ToShapeWorld(float3(0.0f, 0.0f, 0.5f * shape.shapeHeight), shape.direction, shape.shapeOrientation);
+	return float3(0.0f, 0.0f, 0.0f);
 }
 
 // --- Sphere -------------------------------------------------------------------------

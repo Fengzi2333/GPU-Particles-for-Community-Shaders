@@ -16,6 +16,7 @@ struct InstanceSimData
 	float4 forceParams;           // x = drag, y = axialAccel, z = turbulenceStrength, w = turbulenceFreq
 	float4 shapeOrientation;      // unit quaternion (x,y,z,w); lengthSq == 0 => legacy Direction-derived frame
 	float4 collisionParams;       // x = mode (0=Off,1=Bounce,2=Kill), y = restitution, z = tangentialDamping, w = thickness
+	float4 forceParams2;          // x = windScale, y = effectiveAirDrag, z/w = reserved
 };
 
 struct EmitPrefixEntry
@@ -24,6 +25,10 @@ struct EmitPrefixEntry
 	uint prefixStart;
 	uint instanceSlot;
 	uint spawnCount;
+	uint burstSpawnCount;
+	float burstTime;
+	uint pad0;
+	uint pad1;
 };
 
 struct ActiveSlabChunk

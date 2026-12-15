@@ -75,13 +75,7 @@ namespace
 	};
 	static_assert(sizeof(BatchPublishCBData) == 16);
 
-	struct alignas(16) SimulateBatchedCBData
-	{
-		float deltaTime = 0.0f;
-		uint32_t activeChunkCount = 0;
-		uint32_t pad[2]{};
-	};
-	static_assert(sizeof(SimulateBatchedCBData) == 16);
+	using SimulateBatchedCBData = GPUParticlesBatch::SimulateBatchedCBData;
 
 	struct alignas(16) PerFrameHeaderCB
 	{

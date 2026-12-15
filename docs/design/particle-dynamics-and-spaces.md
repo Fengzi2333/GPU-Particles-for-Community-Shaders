@@ -116,10 +116,10 @@
 | **P2** | `[Shape] Rotation` + `VelocityMode`（同步透传或 Fail-Loud） | `InstanceSimData` + `EmitCommon.hlsli` + `dispatchDedicatedEmit` / `BirthInput` | ~4 KB | ✅ 已完成并于 2026-12-13 实机验收落档（`1-60-0`） |
 | **P3** | `SimulationSpace = World \| Local`（前置 `SlabMetaTable` 上传 + `InstancePoseBuffer` + 全消费者升维） | 帧更新前移 + `GPUParticlesStateBackup` + 模拟/排序/渲染/光照着色器 | ~16–32 KB | ✅ 已完成并于 2026-12-14 实机验收落档（`1-61-0`） |
 | **分层碰撞** | 显式 opt-in GPU `Depth` 碰撞（半分辨率 `prevLinearDepth` + 5-tap 法线 + `DowngradeToGpu`） | `SimulateBatched*CS` + `Draw()` 末尾拷贝 + `LoadEmitters` 隔离 | ~1–2 MB（按需） | ✅ 已完成并于 2026-12-14 实机验收落档（`1-62-0`） |
-| **P4a** | 统一 `poseDiscontinuous` 门控（`EvaluateHostMotion` + 加载屏/重置/人工切源 + 静态 Contact & `InstancePoseBuffer` 对齐） | 仅 CPU（`GPUParticles.h/.cpp` / `ControlPlane` / `ContactRuntime`） | 0 B | 📋 已定稿待实施（2026-12-15） |
-| **P4b** | `t_j` 分层子帧抖动（独立派生种子，豁免 Ribbon）+ `Cylinder/Cone` `RadialCenter`（复用 2-bit 枚举值 `3`） | `EmitBatchedCS` / `EmitCS` / `EmitCommon.hlsli` / `ContactCore` / INI | 0 B | 📋 已定稿待实施（2026-12-15） |
-| **P4c** | 爆发点扩散模式（爆发优先分段 `[0, burstSpawnCount)` + 无标志位零值安全编码 + `b6` 独立 CB / `UpdateBindings<8,6,5>` + 清理旧调度死代码） | `GPUParticlesBatching.h` / `ControlPlane` / `UpdateBindings` / `EmitBatchedCS` / `EmitCS` / `ContactCore` | ~2 KB | 📋 已定稿待实施（2026-12-15） |
-| **P4d** | `[Forces] WindScale` + 帧级全局 `worldWind`（`Drag` 为唯一耦合率 + 目标风速指数阻尼 + `Local` 逆旋转 + 双后端对等 + 探针结构统一） | `GPUParticlesBatching.h` / `SimulateBatchedCS` / `ContactCore/Runtime` / 6 个 WARP 探针 | ~4 KB | 📋 已定稿待实施（2026-12-15） |
+| **P4a** | 统一 `poseDiscontinuous` 门控（`EvaluateHostMotion` + 加载屏/重置/人工切源 + 静态 Contact & `InstancePoseBuffer` 对齐） | 仅 CPU（`GPUParticles.h/.cpp` / `ControlPlane` / `ContactRuntime`） | 0 B | ✅ 已完成并于 2026-12-15 实机验收落档（`1-66-0`） |
+| **P4b** | `t_j` 分层子帧抖动（独立派生种子，豁免 Ribbon）+ `Cylinder/Cone` `RadialCenter`（复用 2-bit 枚举值 `3`） | `EmitBatchedCS` / `EmitCS` / `EmitCommon.hlsli` / `ContactCore` / INI | 0 B | ✅ 已完成并于 2026-12-15 实机验收落档（`1-67-0`） |
+| **P4c** | 爆发点扩散模式（爆发优先分段 `[0, burstSpawnCount)` + 无标志位零值安全编码 + `b6` 独立 CB / `UpdateBindings<8,6,5>` + 清理旧调度死代码） | `GPUParticlesBatching.h` / `ControlPlane` / `UpdateBindings` / `EmitBatchedCS` / `EmitCS` / `ContactCore` | ~2 KB | ✅ 已完成并于 2026-12-15 实机验收落档（`1-68-0`） |
+| **P4d** | `[Forces] WindScale` + 帧级全局 `worldWind`（`Drag` 为唯一耦合率 + 目标风速指数阻尼 + `Local` 逆旋转 + 双后端对等 + 探针结构统一） | `GPUParticlesBatching.h` / `SimulateBatchedCS` / `ContactCore/Runtime` / 6 个 WARP 探针 | ~4 KB | ✅ 已完成并于 2026-12-15 实机验收落档（`1-69-0`） |
 
 - **P0a + P0b 实机验收落档（2026-12-13）**：
   - `1-58-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-58-0-P0-Dynamics-Delta.zip`（`4` 文件，`5,985,992 B`，SHA-256 `A7F12AEBED2F7AAC88B63B78511B90C4F33390F5180C35FB4E4EF97C5A98740A`）；
@@ -132,6 +132,14 @@
   - `1-61-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-61-0-P3-LocalSimulationSpace-Delta.zip`（`13` 文件，`6,050,749 B`，SHA-256 `E01D0635BA9354F8F0071BFF827737830528D8012D3476193D5D47CE345FF03F`）；四套 WARP 探针（含 `LocalSimulationSpace` 世界空间 AABB 归约与排序分桶断言）通过，用户实机确认 `SimulationSpace = Local` 下存活粒子刚体跟随右手平移旋转且世界重力保持竖直向下、`[Collision]`/`Ribbon`/`Volume` 显式告警回退 `World` 且不崩溃、以及 `EmitLight`/`LocalAtlas` 点光与代理区实时跟随均符合预期。
 - **分层碰撞与显式 opt-in GPU `Depth` 碰撞实机验收落档（2026-12-14）**：
   - `1-62-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-62-0-TieredDepthCollision-Delta.zip`（`5` 文件，`6,003,800 B`，SHA-256 `5CEC07DDBD54E13255A5719AA12F1D0326309EC375E86C450251F1ECC72F0518`）；四套 WARP 探针（含 `DepthCollisionPrepareCS` 半分辨率线性化、`Bounce` 5-tap 法线、`Kill` 死亡回收与 `Thickness` 穿透防误弹断言）通过，用户实机验证符合预期。
+- **P4a 实机验收落档（2026-12-15）**：
+  - `1-66-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-66-0-P4a-PoseDiscontinuity-Delta.zip`（`3` 文件，`6,031,070 B`，SHA-256 `853757572880D66023F81C441A29EF55385958A216E56D99FF768C27EFF6F573`，随包测试预设 `p4a_discontinuity_test.ini`）；离线回归 `RUNTIME_KERNEL_UNIT_TESTS=PASS`、`UNIFIED_DYNAMIC_CONTACT_WARP_PROBE=PASS`。用户实机验证用例 1–4（静止/跑动基准、`Follow Player` 切换、`Override Emission Source` 预设 `< 512` 热切、`coc`/读条切场景）均符合预期；用例 5（1P/3P 骨骼差异，`NPC R Hand [RHnd]` 仅存在于 3P 骨架）暂不处理。
+- **P4b 实机验收落档（2026-12-15）**：
+  - `1-67-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-67-0-P4b-SubFrameJitter-RadialCenter-Delta.zip`（`6` 文件，`6,050,872 B`，SHA-256 `E4423C3F2F2401EE4FC3E7C6BA31AAFBAEB8FF2EDF461C4194A349F60335D712`，随包测试预设 `p4b_radial_center_test.ini`）；离线回归 `RUNTIME_KERNEL_UNIT_TESTS=PASS`、`UNIFIED_DYNAMIC_CONTACT_WARP_PROBE=PASS`、`BATCHED_FASTPATH_WARP_PROBE=PASS`，用户实机验收通过。
+- **P4c 实机验收落档（2026-12-15）**：
+  - `1-68-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-68-0-P4c-BurstPointSpread-Delta.zip`（`6` 文件，`6,040,012 B`，SHA-256 `0907634F62821D610FBB723DAFB3B733B162B72CC3D4B8C1067E25C3DC27C7CB`，随包测试预设 `p4c_burst_point_test.ini`）；离线回归 `RUNTIME_KERNEL_UNIT_TESTS=PASS`、`UNIFIED_DYNAMIC_CONTACT_WARP_PROBE=PASS`、`BATCHED_FASTPATH_WARP_PROBE=PASS`、`UNIFIED_INSTANCE_U3A_WARP_PROBE=PASS`，用户实机验收符合预期。
+- **P4d 实机验收落档（2026-12-15）**：
+  - `1-69-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-69-0-P4d-WorldWind-Delta.zip`（`5` 文件，`6,044,632 B`，SHA-256 `EF407CB96FBF2F9B4D354AD4CE42FEA9C5C5DD9EE815B0A6AE82C15A04410924`，随包测试预设 `p4d_world_wind_test.ini`）；6 项离线回归（`RUNTIME_KERNEL_UNIT_TESTS=PASS`、`UNIFIED_DYNAMIC_CONTACT_WARP_PROBE=PASS`、`BATCHED_FASTPATH_WARP_PROBE=PASS`、`UNIFIED_INSTANCE_U3A_WARP_PROBE=PASS`、`UNIFIED_OPAQUE_MESH_MOTION_WARP_PROBE=PASS`、`PROXY_WARP_CHECKS=23 PROXY_WARP_FAILED=0 DEBUG_WARNINGS_ERRORS=0`）全部通过。用户实机验证室外天气风向/风速响应、室内归零、以及 `SimulationSpace = Local` 世界风向逆旋转（已存活局部粒子随宿主刚体转向后以 $e^{-k \Delta t}$ 收敛回真实世界风向；`Drag = 0` 且 `WindScale > 0` 时告警回退 $k = 1.0$）均符合预期。
 
 ---
 

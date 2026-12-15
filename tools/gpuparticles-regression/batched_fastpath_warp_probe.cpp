@@ -37,13 +37,7 @@ struct alignas(16) EmitBatchedCB
 	uint32_t padding;
 };
 
-struct alignas(16) SimulateBatchedCB
-{
-	float deltaTime;
-	uint32_t activeChunkCount;
-	uint32_t localAtlasActiveSlots;
-	float totalTime;
-};
+using SimulateBatchedCB = GPUParticlesBatch::SimulateBatchedCBData;
 
 static void CheckHR(HRESULT hr, const char* what)
 {

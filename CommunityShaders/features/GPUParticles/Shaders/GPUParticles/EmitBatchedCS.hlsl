@@ -71,7 +71,16 @@ cbuffer EmitBatchedCB : register(b0)
 		return;
 
 	uint seed = slotIndex * 1973u + frameIndex * 9277u + localSpawnIdx * 6151u + 26699u;
-	float t = (localSpawnIdx + 0.5) / max(entry.spawnCount, 1u);
+	float t = 0.0f;
+	uint pointBursts = min(entry.burstSpawnCount, entry.spawnCount);
+	if (localSpawnIdx < pointBursts) {
+		t = saturate(entry.burstTime);
+	} else {
+		uint rateIdx = localSpawnIdx - pointBursts;
+		uint rateCount = max(entry.spawnCount - pointBursts, 1u);
+		uint jitterSeed = seed ^ 0xA511E9B3u;
+		t = (float(rateIdx) + GPUParticles_Rand(jitterSeed)) / float(rateCount);
+	}
 	float3 origin = lerp(inst.prevPositionAndSpread.xyz, inst.positionAndRadius.xyz, t);
 
 	GPUParticles_AnalyticShapeParams shape;
@@ -96,6 +105,11 @@ cbuffer EmitBatchedCB : register(b0)
 		float lenSq = dot(shapeNormalWS, shapeNormalWS);
 		if (lenSq > 1e-12f)
 			launchAxis = shapeNormalWS * rsqrt(lenSq);
+	} else if (velMode == GPUPARTICLES_VELOCITY_RADIAL_CENTER) {
+		float3 radial = worldOffset - GPUParticles_ShapeRadialCenterWS(shape);
+		float lenSq = dot(radial, radial);
+		if (lenSq > 1e-12f)
+			launchAxis = radial * rsqrt(lenSq);
 	}
 
 	GPUParticles_BirthParams birth;

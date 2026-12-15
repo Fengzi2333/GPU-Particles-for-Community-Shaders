@@ -85,8 +85,19 @@ namespace GPUParticlesBatch
 		float forceParams[4]{};             // x = drag, y = axialAccel, z = turbulenceStrength, w = turbulenceFreq
 		float shapeOrientation[4]{};        // unit quaternion (x,y,z,w); w=0 && xyz=0 => legacy Direction-derived frame
 		float collisionParams[4]{};         // x = mode (0=Off,1=Bounce,2=Kill), y = restitution, z = tangentialDamping, w = thickness
+		float forceParams2[4]{};            // x = windScale, y = effectiveAirDrag, z/w = reserved
 	};
-	static_assert(sizeof(InstanceSimData) == 208);
+	static_assert(sizeof(InstanceSimData) == 224);
+
+	struct alignas(16) SimulateBatchedCBData
+	{
+		float deltaTime = 0.0f;
+		uint32_t activeChunkCount = 0;
+		uint32_t localAtlasActiveSlots = 0;
+		float totalTime = 0.0f;
+		float worldWind[4]{};               // xyz = world wind velocity (units/s), w = reserved
+	};
+	static_assert(sizeof(SimulateBatchedCBData) == 32);
 
 	struct alignas(16) EmitPrefixEntry
 	{
@@ -94,8 +105,12 @@ namespace GPUParticlesBatch
 		uint32_t prefixStart = 0;
 		uint32_t instanceSlot = 0;
 		uint32_t spawnCount = 0;
+		uint32_t burstSpawnCount = 0; // Point-spread bursts occupy [0, burstSpawnCount); 0 => all Path
+		float burstTime = 1.0f;
+		uint32_t pad0 = 0;
+		uint32_t pad1 = 0;
 	};
-	static_assert(sizeof(EmitPrefixEntry) == 16);
+	static_assert(sizeof(EmitPrefixEntry) == 32);
 
 	struct ActiveSlabChunk
 	{

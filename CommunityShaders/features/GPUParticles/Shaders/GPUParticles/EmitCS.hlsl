@@ -52,6 +52,13 @@ cbuffer EmitterNativeVelocityCB : register(b7)
 	float4 GPUParticles_NativeBirthVelocity;
 };
 
+cbuffer EmitSubFrameCB : register(b6)
+{
+	uint GPUParticles_BurstSpawnCount;
+	float GPUParticles_BurstTime;
+	uint2 GPUParticles_EmitSubFramePad;
+};
+
 // Optional Mesh surface emission data (t1/t2/t3/t4/b5; null when Shape != Mesh).
 cbuffer MeshEmissionCB : register(b5)
 {
@@ -365,11 +372,6 @@ ParticleData GPUParticles_Spawn(uint seed, float3 worldOrigin, uint spawnIndex, 
 	if (spawnIndex >= emitter.spawnCount)
 		return;
 
-	// Fraction of the frame this particle is born at. Spreading the spawns across the
-	// frame instead of stacking them on one instant is what keeps a fast moving
-	// emitter from leaving a string of identical points behind (section 5.3).
-	float t = (spawnIndex + 0.5) / max(emitter.spawnCount, 1u);
-
 	uint slotIndex = GPUParticles_AcquireSlot();
 #ifdef GPUPARTICLES_RIBBON_CHAIN
 	RibbonBirthReceipt receipt;
@@ -384,6 +386,22 @@ ParticleData GPUParticles_Spawn(uint seed, float3 worldOrigin, uint spawnIndex, 
 	// Depends on the slot, the frame and the spawn index, so a recycled slot still
 	// gets fresh random values every time while staying deterministic.
 	uint seed = slotIndex * 1973u + GPUParticles_FrameIndex * 9277u + spawnIndex * 6151u + 26699u;
+	// Fraction of the frame this particle is born at (section 5.3). Keep Ribbon chains
+	// uniform so adjacent chain nodes never collapse onto each other.
+#ifdef GPUPARTICLES_RIBBON_CHAIN
+	float t = (spawnIndex + 0.5) / max(emitter.spawnCount, 1u);
+#else
+	float t = 0.0f;
+	uint pointBursts = min(GPUParticles_BurstSpawnCount, emitter.spawnCount);
+	if (spawnIndex < pointBursts) {
+		t = saturate(GPUParticles_BurstTime);
+	} else {
+		uint rateIdx = spawnIndex - pointBursts;
+		uint rateCount = max(emitter.spawnCount - pointBursts, 1u);
+		uint jitterSeed = seed ^ 0xA511E9B3u;
+		t = (float(rateIdx) + GPUParticles_Rand(jitterSeed)) / float(rateCount);
+	}
+#endif
 
 	// Interpolated in world space: the camera relative origin moves every frame the
 	// camera does, so interpolating there would drag the particles along with the

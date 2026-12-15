@@ -330,14 +330,7 @@ public:
 	};
 	static_assert(sizeof(EmitBatchedCBData) == 16);
 
-	struct alignas(16) SimulateBatchedCBData
-	{
-		float deltaTime = 0.0f;
-		uint32_t activeChunkCount = 0;
-		uint32_t localAtlasActiveSlots = 0;
-		float totalTime = 0.0f;
-	};
-	static_assert(sizeof(SimulateBatchedCBData) == 16);
+	using SimulateBatchedCBData = GPUParticlesBatch::SimulateBatchedCBData;
 
 	/** @brief Per frame constants. Mirrors the PerFrameCB block in SimulateCS.hlsl. */
 	struct PerFrameData
@@ -1015,6 +1008,8 @@ public:
 		float axialAccel = 0.0f;
 		float turbulenceStrength = 0.0f;
 		float turbulenceFreq = 0.02f;
+		float windScale = 0.0f;
+		float effectiveAirDrag = 0.0f;
 		float speedMin = 0.0f;
 		float speedMax = 0.0f;
 		/**
@@ -1062,7 +1057,8 @@ public:
 	{
 		Direction = 0,
 		Radial = 1,
-		ShapeNormal = 2
+		ShapeNormal = 2,
+		RadialCenter = 3
 	};
 
 	enum class SimulationSpace : uint32_t
@@ -1084,6 +1080,12 @@ public:
 	float burstInterval = 1.0f;
 	/** @brief Burst mode: how many bursts may fire, -1 fires forever. */
 	int32_t burstCycles = -1;
+	enum class BurstSpreadMode : uint8_t
+	{
+		Path = 0,
+		Point = 1
+	};
+	BurstSpreadMode burstSpreadMode = BurstSpreadMode::Path;
 	/**
 	 * @brief Remainder accumulator, carries the fractional particle count over.
 	 * @details A rate below one particle per frame would otherwise round down to
@@ -2210,6 +2212,7 @@ private:
 	void CreateUpdateShaders();
 	bool updateShaderCompilationAttempted = false;
 	void SynchronizePausedSources();
+	void MarkStaticSourcesDiscontinuous(bool a_cancelInFlightContact = true) noexcept;
 	GPUParticlesFrame::Lifecycle frameLifecycle;
 	std::optional<uint32_t> earlyConsumersFrame;
 	std::shared_ptr<GPUParticlesSunShadow::Runtime> meshSunShadow;
@@ -2217,6 +2220,9 @@ private:
 	uint32_t updatedSlotCount = 0;
 	bool sourcesWerePaused = false;
 	bool updatePanelVisible = false;
+	static constexpr float kWorldWindBaseSpeed = 350.0f;
+	float3 frameWorldWind = float3(0.0f, 0.0f, 0.0f);
+	float3 SampleFrameWorldWind(bool a_paused) const noexcept;
 
 	/** @brief Recreates the structured buffer holding all particle state. */
 	void CreateParticleBuffer();
@@ -2375,6 +2381,9 @@ private:
 		uint64_t uncappedRateCount = 0;
 		uint32_t autoBurst = 0;
 		uint64_t manualBurst = 0;
+		uint32_t burstSpawnCount = 0;
+		uint32_t pointBurstCount = 0;
+		float burstTime = 1.0f;
 		uint32_t totalSpawnCount = 0;
 	};
 	static EmissionScheduleResult AdvanceEmissionSchedule(
@@ -2414,32 +2423,7 @@ private:
 	 * measurement: the last reading stays until then (docs/issues/performance.md).
 	 */
 	void InvalidateParticleProbes();
-	/**
-	 * @brief Particles the rate modes (rate over time, rate over distance) owe this frame.
-	 * @details Step 2 of docs/particle-emission-pool.md section 10, i.e. the accumulator
-	 * of section 5.1: both rates add into one persistent remainder on the definition,
-	 * the integer part is what gets emitted and the fraction carries over to the next
-	 * frame - which is what lets a rate below one particle per frame still emit instead
-	 * of rounding away to nothing every frame. The per frame cap clips the integer part
-	 * only (section 5.4).
-	 *
-	 * @param a_definition     Emitter state, updated in place.
-	 * @param a_deltaTime      Seconds since the previous frame.
-	 * @param a_travelDistance World units the emission origin moved since the previous
-	 *                         frame: the distance mode's input.
-	 * @param a_totalSlots     The emitter's quota, the hard ceiling on what it may spawn.
-	 */
-	uint32_t ComputeSpawnCount(EmitterDefinition& a_definition, float a_deltaTime, float a_travelDistance, uint32_t a_totalSlots, float a_surfaceArea = 0.0f) const;
 	float ResolveEmissionSurfaceArea(const EmitterDefinition& a_definition, size_t a_emitterIndex) const;
-	/**
-	 * @brief Particles a burst owes this frame, 0 when no burst is due.
-	 * @details Step 2 of docs/particle-emission-pool.md section 10, burst mode (section
-	 * 7.2). A burst is a discrete event - a muzzle flash, an eruption, a footfall - so
-	 * the result is deliberately NOT subject to maxSpawnPerFrame, which exists to tame
-	 * the continuous rates; the caller clamps the frame's total to the emitter's quota,
-	 * which is the real ceiling.
-	 */
-	uint32_t UpdateBurst(EmitterDefinition& a_definition, float a_deltaTime) const;
 	/**
 	 * @brief Slot count of the pool the loaded emitters occupy.
 	 * @details Step 3 of docs/particle-emission-pool.md section 10: the sum of every
@@ -2613,8 +2597,17 @@ private:
 		GPUParticlesNativeInputs::Velocity inheritedVelocity, GPUParticlesNativeInputs::SourceTicket nativeSource);
 	/** @brief Uses the same resolved emitter owner as the live source, never a new target selection. */
 	RE::ObjectRefHandle NativeEmitterSource(const EmitterDefinition& definition) const;
+	struct alignas(16) EmitSubFrameCBData
+	{
+		uint32_t burstSpawnCount = 0;
+		float burstTime = 1.0f;
+		uint32_t pad[2]{};
+	};
+	static_assert(sizeof(EmitSubFrameCBData) == 16);
 	std::unique_ptr<ConstantBuffer> nativeBirthVelocityBuffer;
 	bool nativeBirthVelocityAttempted = false;
+	std::unique_ptr<ConstantBuffer> emitSubFrameBuffer;
+	bool emitSubFrameAttempted = false;
 
 	struct RibbonFlow
 	{
@@ -3450,32 +3443,58 @@ private:
 		return float4(q.x * invLen, q.y * invLen, q.z * invLen, q.w * invLen);
 	}
 
-	static float3 ComputeFilteredNodeDeltaVelocity(
+	struct HostMotionResult
+	{
+		bool discontinuous = false;
+		float3 effectivePrevPos{};
+		float travelDistance = 0.0f;
+		float3 nextSmoothedNodeVelocity{};
+	};
+
+	static HostMotionResult EvaluateHostMotion(
 		const float3& a_worldPos,
 		const float3& a_prevPos,
 		bool a_hadPrevPos,
 		float a_dt,
 		const void* a_nodeIdentity,
 		const void* a_prevNodeIdentity,
-		const float3& a_prevSmoothed) noexcept
+		const float3& a_prevSmoothed,
+		bool a_forceDiscontinuous = false) noexcept
 	{
-		if (!a_hadPrevPos || !std::isfinite(a_dt) || a_dt <= 1e-4f || a_nodeIdentity != a_prevNodeIdentity)
-			return float3(0.0f, 0.0f, 0.0f);
+		HostMotionResult result{};
 		const float3 delta = a_worldPos - a_prevPos;
 		const float dist = delta.Length();
-		if (!std::isfinite(dist) || dist > 512.0f)
-			return float3(0.0f, 0.0f, 0.0f);
+		if (a_forceDiscontinuous || !a_hadPrevPos || a_nodeIdentity != a_prevNodeIdentity ||
+			!std::isfinite(dist) || dist > 512.0f) {
+			result.discontinuous = true;
+			result.effectivePrevPos = a_worldPos;
+			result.travelDistance = 0.0f;
+			result.nextSmoothedNodeVelocity = float3(0.0f, 0.0f, 0.0f);
+			return result;
+		}
+		result.discontinuous = false;
+		result.effectivePrevPos = a_prevPos;
+		result.travelDistance = dist;
+		if (!std::isfinite(a_dt) || a_dt <= 1e-4f) {
+			result.nextSmoothedNodeVelocity = float3(0.0f, 0.0f, 0.0f);
+			return result;
+		}
 		float3 rawVel = delta / a_dt;
 		const float rawSpeed = rawVel.Length();
-		if (!std::isfinite(rawSpeed))
-			return float3(0.0f, 0.0f, 0.0f);
+		if (!std::isfinite(rawSpeed)) {
+			result.nextSmoothedNodeVelocity = float3(0.0f, 0.0f, 0.0f);
+			return result;
+		}
 		if (rawSpeed > 2000.0f)
 			rawVel *= (2000.0f / rawSpeed);
 		const float alpha = 1.0f - std::exp(-a_dt * 20.0f);
 		const float3 next = a_prevSmoothed + (rawVel - a_prevSmoothed) * alpha;
-		if (!std::isfinite(next.x) || !std::isfinite(next.y) || !std::isfinite(next.z))
-			return float3(0.0f, 0.0f, 0.0f);
-		return next;
+		if (!std::isfinite(next.x) || !std::isfinite(next.y) || !std::isfinite(next.z)) {
+			result.nextSmoothedNodeVelocity = float3(0.0f, 0.0f, 0.0f);
+			return result;
+		}
+		result.nextSmoothedNodeVelocity = next;
+		return result;
 	}
 	void PrepareAndRunDynamicBatchedUpdate(ID3D11DeviceContext* a_context, float a_simDt, bool a_paused, const std::vector<GPUParticlesKernel::PendingSlabClear>& a_clears, bool a_fullWipe, const GPUParticlesNativeInputs::Inputs::Update* a_nativeUpdate = nullptr);
 	void DrawDynamicUnsortedFallback(ID3D11DeviceContext* a_context);

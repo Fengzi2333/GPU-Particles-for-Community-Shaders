@@ -2256,6 +2256,20 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 			logger::warn("[GPU Particles] Emitter '{}': invalid [Forces] TurbulenceFreq='{}' (expected finite >= 0); keeping {}", parsed.fileName, value, parsed.turbulenceFreq);
 		}
 	}
+	if (const char* value = ini.GetValue("Forces", "WindScale")) {
+		const float v = GetIniFloat(ini, "Forces", "WindScale", parsed.windScale);
+		if (std::isfinite(v) && v >= 0.0f) {
+			parsed.windScale = v;
+		} else {
+			logger::warn("[GPU Particles] Emitter '{}': invalid [Forces] WindScale='{}' (expected finite >= 0); keeping {}", parsed.fileName, value, parsed.windScale);
+		}
+	}
+	if (parsed.windScale > 0.0f && parsed.drag == 0.0f) {
+		logger::warn("[GPU Particles] Emitter '{}': [Forces] WindScale={} with Drag=0; defaulting air coupling drag to 1.0 (applies in still/indoor air too).", parsed.name, parsed.windScale);
+		parsed.effectiveAirDrag = 1.0f;
+	} else {
+		parsed.effectiveAirDrag = parsed.drag;
+	}
 	GPUParticlesMaterial::ColorCurve colorCurve{};
 	for (size_t index = 0; index < colorCurve.size(); ++index) {
 		const auto& color = parsed.colorKeys[index];
@@ -2292,6 +2306,19 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 		parsed.triggerEvent = *trigger;
 	else
 		logger::warn("[GPU Particles] Emitter '{}': invalid [Burst] TriggerEvent (expected None|SpellCast|HitDealt|HitReceived|Anim:<Tag>|Mod:<EventName>); using None", parsed.name);
+	if (const char* bsmRaw = ini.GetValue("Burst", "SpreadMode")) {
+		const std::string bsm = stripInlineCommentAndTrim(bsmRaw);
+		if (!bsm.empty()) {
+			if (EqualsIgnoreCase(bsm.c_str(), "Path")) {
+				parsed.burstSpreadMode = EmitterDefinition::BurstSpreadMode::Path;
+			} else if (EqualsIgnoreCase(bsm.c_str(), "Point")) {
+				parsed.burstSpreadMode = EmitterDefinition::BurstSpreadMode::Point;
+			} else {
+				logger::warn("[GPU Particles] Emitter '{}': invalid [Burst] SpreadMode='{}' (expected Path|Point); using Path", parsed.name, bsmRaw);
+				parsed.burstSpreadMode = EmitterDefinition::BurstSpreadMode::Path;
+			}
+		}
+	}
 	if (const auto* value = ini.GetValue("Velocity", "SourceVelocityScale")) {
 		double scale = 0.0;
 		if (GPUParticlesCross::Number(value, scale) && scale >= 0.0 && scale <= 4.0)
@@ -2338,8 +2365,10 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 				parsed.velocityMode = EmitterDefinition::VelocityLaunchMode::Radial;
 			} else if (EqualsIgnoreCase(vm.c_str(), "ShapeNormal")) {
 				parsed.velocityMode = EmitterDefinition::VelocityLaunchMode::ShapeNormal;
+			} else if (EqualsIgnoreCase(vm.c_str(), "RadialCenter")) {
+				parsed.velocityMode = EmitterDefinition::VelocityLaunchMode::RadialCenter;
 			} else {
-				logger::warn("[GPU Particles] Emitter '{}': invalid [Velocity] VelocityMode='{}' (expected Direction|Radial|ShapeNormal); using Direction", parsed.name, vmRaw);
+				logger::warn("[GPU Particles] Emitter '{}': invalid [Velocity] VelocityMode='{}' (expected Direction|Radial|ShapeNormal|RadialCenter); using Direction", parsed.name, vmRaw);
 				parsed.velocityMode = EmitterDefinition::VelocityLaunchMode::Direction;
 			}
 		}
@@ -2347,6 +2376,12 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 	if ((parsed.shape.type == ShapeType::PointCloud || parsed.renderMode == RenderMode::Ribbon) &&
 		(parsed.shape.hasRotation || parsed.velocityMode != EmitterDefinition::VelocityLaunchMode::Direction)) {
 		logger::warn("[GPU Particles] Emitter '{}': [Shape] Rotation and [Velocity] VelocityMode are currently unsupported on PointCloud/Ribbon (EmitCS uses Direction frame); using Direction.", parsed.name);
+	} else if (parsed.shape.type == ShapeType::Mesh && parsed.velocityMode != EmitterDefinition::VelocityLaunchMode::Direction) {
+		logger::warn("[GPU Particles] Emitter '{}': [Velocity] VelocityMode is currently unsupported on Shape Type = Mesh (EmitCS uses Direction or [Shape] UseSurfaceNormal); using Direction.", parsed.name);
+	}
+	if (parsed.renderMode == RenderMode::Ribbon && parsed.burstSpreadMode == EmitterDefinition::BurstSpreadMode::Point) {
+		logger::warn("[GPU Particles] Emitter '{}': [Burst] SpreadMode = Point is unsupported on RenderMode = Ribbon; falling back to Path.", parsed.name);
+		parsed.burstSpreadMode = EmitterDefinition::BurstSpreadMode::Path;
 	}
 	if (parsed.simulationSpace == EmitterDefinition::SimulationSpace::Local) {
 		if (parsed.contact.mode != GPUParticlesContact::Mode::Off) {
@@ -2478,6 +2513,7 @@ RE::NiAVObject* GPUParticles::FollowNodePath(RE::NiAVObject* a_root, const std::
 void GPUParticles::ApplyAttachments()
 {
 	GPUParticlesNativeInputs::Inputs::Get().Invalidate();
+	MarkStaticSourcesDiscontinuous(true);
 	// Every emitter is cleared first, so an emitter can never keep a node it was attached
 	// to in an earlier frame - the only way an emitter that was not selected could follow
 	// a node is a leftover from a previous attachment.
@@ -2851,10 +2887,12 @@ GPUParticles::EmissionScheduleResult GPUParticles::AdvanceEmissionSchedule(
 	const uint32_t capped = static_cast<uint32_t>(std::min(whole, static_cast<float>(a_definition.maxSpawnPerFrame)));
 	result.rateCount = std::min(capped, a_logicalQuota);
 
+	float tAuto = 1.0f;
 	if (a_definition.burstCount > 0 && a_deltaTime > 0.0f &&
 		(a_definition.burstCycles < 0 || a_clock.burstsFired < a_definition.burstCycles)) {
 		a_clock.burstTimer -= a_deltaTime;
 		if (a_clock.burstTimer <= 0.0f) {
+			tAuto = std::clamp(1.0f + a_clock.burstTimer / a_deltaTime, 0.0f, 1.0f);
 			a_clock.burstTimer += a_definition.burstInterval;
 			if (a_clock.burstTimer <= 0.0f)
 				a_clock.burstTimer = a_definition.burstInterval;
@@ -2864,35 +2902,15 @@ GPUParticles::EmissionScheduleResult GPUParticles::AdvanceEmissionSchedule(
 	}
 
 	result.manualBurst = a_manualBurstParticles;
-	const uint64_t requested = static_cast<uint64_t>(result.rateCount) + static_cast<uint64_t>(result.autoBurst) + result.manualBurst;
-	result.totalSpawnCount = static_cast<uint32_t>(std::min<uint64_t>(requested, a_logicalQuota));
+	const uint32_t effectiveBurst = static_cast<uint32_t>(std::min<uint64_t>(
+		static_cast<uint64_t>(result.autoBurst) + result.manualBurst, a_logicalQuota));
+	const uint32_t effectiveRate = std::min(result.rateCount, a_logicalQuota - effectiveBurst);
+	result.rateCount = effectiveRate;
+	result.burstSpawnCount = effectiveBurst;
+	result.totalSpawnCount = effectiveRate + effectiveBurst;
+	result.pointBurstCount = (a_definition.burstSpreadMode == EmitterDefinition::BurstSpreadMode::Point) ? effectiveBurst : 0u;
+	result.burstTime = (result.manualBurst > 0u) ? 1.0f : tAuto;
 	return result;
-}
-
-uint32_t GPUParticles::ComputeSpawnCount(EmitterDefinition& a_definition, float a_deltaTime, float a_travelDistance, uint32_t a_totalSlots, float a_surfaceArea) const
-{
-	if (a_totalSlots == 0)
-		return 0;
-
-	float& accumulator = a_definition.emissionAccumulator;
-
-	// A zero or negative delta time (a paused menu, the first frame) must not drain the
-	// accumulator, so each term is skipped rather than evaluated to zero.
-	if (a_deltaTime > 0.0f)
-		accumulator += std::max(a_definition.spawnRate, 0.0f) * a_deltaTime;
-	if (a_deltaTime > 0.0f && a_surfaceArea > 0.0f && a_definition.spawnRateArea > 0.0f)
-		accumulator += a_definition.spawnRateArea * a_surfaceArea * a_deltaTime;
-	if (a_travelDistance > 0.0f)
-		accumulator += std::max(a_definition.spawnRateDistance, 0.0f) * a_travelDistance;
-
-	// Split the whole particles from the fraction *before* the cap, so the cap can only
-	// ever drop a backlog and never the remainder that is still being earned.
-	const float whole = std::floor(accumulator);
-	accumulator -= whole;
-
-	const uint32_t capped = static_cast<uint32_t>(std::min(whole, static_cast<float>(a_definition.maxSpawnPerFrame)));
-	// The quota is the hard ceiling: more than the emitter owns cannot be spawned.
-	return std::min(capped, a_totalSlots);
 }
 
 float GPUParticles::ResolveEmissionSurfaceArea(const EmitterDefinition& a_definition, size_t a_emitterIndex) const
@@ -2934,45 +2952,6 @@ float GPUParticles::ResolveEmissionSurfaceArea(const EmitterDefinition& a_defini
 	default:
 		return 0.0f;
 	}
-}
-
-/**
- * @brief Particles a burst owes this frame, 0 when no burst is due.
- * @details Step 2 of docs/particle-emission-pool.md section 10, burst mode (section
- * 7.2). A burst is a discrete event - a muzzle flash, an eruption, a footfall - which is
- * why its count is deliberately NOT subject to maxSpawnPerFrame: that cap exists to tame
- * the continuous rates, and applying it here would silently cut an eruption short. The
- * caller clamps the frame's total to the emitter's quota, which is the real ceiling.
- *
- * burstTimer starts at 0 (runtime state, never INI content), so a freshly loaded or
- * reloaded emitter fires its first burst on the first frame it is simulated rather than
- * after one silent interval. That is the game intuitive reading for a burst source: the
- * muzzle flash happens when the emitter appears, not a second later.
- */
-uint32_t GPUParticles::UpdateBurst(EmitterDefinition& a_definition, float a_deltaTime) const
-{
-	if (a_definition.burstCount == 0 || a_deltaTime <= 0.0f)
-		return 0;
-
-	// Cycles < 0 fires forever; anything else stops once that many bursts have gone out.
-	if (a_definition.burstCycles >= 0 && a_definition.burstsFired >= a_definition.burstCycles)
-		return 0;
-
-	a_definition.burstTimer -= a_deltaTime;
-	if (a_definition.burstTimer > 0.0f)
-		return 0;
-
-	// Fired. Adding the interval instead of assigning it keeps the long run cadence on
-	// the interval even though frames land off it. A single frame longer than a whole
-	// interval would leave the timer negative and fire again next frame, so it is
-	// snapped back to the interval: one stalled frame (a load, a breakpoint) owes one
-	// burst, not a run of them that the quota could not absorb anyway.
-	a_definition.burstTimer += a_definition.burstInterval;
-	if (a_definition.burstTimer <= 0.0f)
-		a_definition.burstTimer = a_definition.burstInterval;
-
-	a_definition.burstsFired++;
-	return a_definition.burstCount;
 }
 
 /**
@@ -3930,8 +3909,10 @@ void GPUParticles::DrawSettings()
 
 	ImGui::SeparatorText(T(TKEY("section_placement"), "Placement & Emitters"));
 
-	if (ImGui::Checkbox("Follow Player", &settings.FollowPlayer))
+	if (ImGui::Checkbox("Follow Player", &settings.FollowPlayer)) {
 		GPUParticlesNativeInputs::Inputs::Get().Invalidate();
+		MarkStaticSourcesDiscontinuous(true);
+	}
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Move the emission origin with the player.\n\nThis is a GLOBAL switch: every emitter that is not attached to a node is spawned from the same player position and the same offset. An emitter attached to a node ignores it.");
 
@@ -3949,6 +3930,8 @@ void GPUParticles::DrawSettings()
 	ImGui::Separator();
 
 	ImGui::Text("Emitters loaded: %d", static_cast<int>(emitters.size()));
+	ImGui::SameLine();
+	ImGui::Text("| World Wind: (%.1f, %.1f, %.1f) u/s", frameWorldWind.x, frameWorldWind.y, frameWorldWind.z);
 	if (emitters.empty())
 		ImGui::TextWrapped("No emitter INI was found under Data\\SKSE\\Plugins\\GPUParticles\\Emitters.");
 
@@ -4480,6 +4463,7 @@ void GPUParticles::DrawSettings()
 		settings.MatrixSourceProbe = std::clamp(settings.MatrixSourceProbe, 0, static_cast<int>(MatrixSource::TerrainViewProj));
 
 		const bool hadSourceOverride = sourceOverride;
+		bool sourceOriginChanged = false;
 		ImGui::Checkbox("Override Emission Source", &sourceOverride);
 
 		ImGui::DragFloat("Inject X", &settings.InjectX, 1.0f, -1.0e7f, 1.0e7f, "%.1f");
@@ -4491,6 +4475,7 @@ void GPUParticles::DrawSettings()
 			settings.InjectY = lastCameraPos.y;
 			settings.InjectZ = lastCameraPos.z;
 			sourceOverride = true;
+			sourceOriginChanged = true;
 		}
 		ImGui::SameLine();
 		if (ImGui::Button("= Player")) {
@@ -4500,6 +4485,7 @@ void GPUParticles::DrawSettings()
 				settings.InjectY = position.y;
 				settings.InjectZ = position.z;
 				sourceOverride = true;
+				sourceOriginChanged = true;
 			}
 		}
 		ImGui::SameLine();
@@ -4510,13 +4496,18 @@ void GPUParticles::DrawSettings()
 			settings.InjectY = emitters[probeIndex].probeParticlePosition.y;
 			settings.InjectZ = emitters[probeIndex].probeParticlePosition.z;
 			sourceOverride = true;
+			sourceOriginChanged = true;
 		}
 		ImGui::EndDisabled();
 		ImGui::SameLine();
 		if (ImGui::Button("= INI (clear)"))
 			sourceOverride = false;
-		if (hadSourceOverride != sourceOverride)
+		if (hadSourceOverride != sourceOverride) {
 			GPUParticlesNativeInputs::Inputs::Get().Invalidate();
+			sourceOriginChanged = true;
+		}
+		if (sourceOriginChanged)
+			MarkStaticSourcesDiscontinuous(true);
 
 		ImGui::Checkbox("Debug: tint particles magenta", &settings.DebugTintMagenta);
 		ImGui::Checkbox("Clip Probe (GPU position readout)", &clipProbeRequested);
@@ -6147,6 +6138,8 @@ void GPUParticles::SetupResources()
 {
 	nativeBirthVelocityBuffer.reset();
 	nativeBirthVelocityAttempted = false;
+	emitSubFrameBuffer.reset();
+	emitSubFrameAttempted = false;
 	sceneMotionBlends = {};
 	ResetTransmittance();
 	physicalInputs = {}; physicalMaterialBuffer = nullptr; physicalMaterialCapacity = 0;
@@ -7644,6 +7637,18 @@ bool GPUParticles::PrepareParticleUpdate()
 	return simulateBatchedCS && emitBatchedCS && emitCS && clearSlabCS;
 }
 
+void GPUParticles::MarkStaticSourcesDiscontinuous(bool a_cancelInFlightContact) noexcept
+{
+	for (auto& definition : emitters) {
+		definition.emitterInitialized = false;
+		definition.hasPreviousHostRotation = false;
+		definition.smoothedNodeVelocity = float3(0.0f, 0.0f, 0.0f);
+		definition.lastNodeIdentity = nullptr;
+	}
+	if (a_cancelInFlightContact && nativeContact)
+		InvalidateNativeContact(false);
+}
+
 void GPUParticles::SynchronizePausedSources()
 {
 	for (auto& definition : emitters) {
@@ -8317,6 +8322,44 @@ void GPUParticles::EarlyPrepass()
 	RunMeshSunShadowProducerAudit();
 }
 
+float3 GPUParticles::SampleFrameWorldWind(bool a_paused) const noexcept
+{
+	if (a_paused || Util::IsInterior())
+		return float3(0.0f, 0.0f, 0.0f);
+	auto* sky = globals::game::sky;
+	if (!sky || sky->mode.get() != RE::Sky::Mode::kFull)
+		return float3(0.0f, 0.0f, 0.0f);
+
+	if (std::isfinite(sky->windSpeed) && std::isfinite(sky->windAngle) && sky->windSpeed > 0.0f) {
+		const float speedNorm = std::clamp(sky->windSpeed, 0.0f, 4.0f);
+		const float3 wind(std::sin(sky->windAngle) * speedNorm * kWorldWindBaseSpeed,
+			std::cos(sky->windAngle) * speedNorm * kWorldWindBaseSpeed,
+			0.0f);
+		if (std::isfinite(wind.x) && std::isfinite(wind.y))
+			return wind;
+	}
+
+	auto weatherToVec = [](const RE::TESWeather* w) noexcept -> float2 {
+		if (!w || w->data.windSpeed == 0u)
+			return float2(0.0f, 0.0f);
+		const float speedNorm = Util::Units::WindRawToNormalized(w->data.windSpeed);
+		const float deg = Util::Units::DirectionRawToDegrees(w->data.windDirection) - 30.5f;
+		const float rad = deg * (DirectX::XM_PI / 180.0f);
+		return float2(std::sin(rad) * speedNorm, std::cos(rad) * speedNorm);
+	};
+
+	const float2 curVec = weatherToVec(sky->currentWeather);
+	const float2 lastVec = weatherToVec(sky->lastWeather);
+	const float pct = std::isfinite(sky->currentWeatherPct) ? std::clamp(sky->currentWeatherPct, 0.0f, 1.0f) : 1.0f;
+	const float2 blended(
+		lastVec.x + (curVec.x - lastVec.x) * pct,
+		lastVec.y + (curVec.y - lastVec.y) * pct);
+	const float3 wind(blended.x * kWorldWindBaseSpeed, blended.y * kWorldWindBaseSpeed, 0.0f);
+	if (!std::isfinite(wind.x) || !std::isfinite(wind.y))
+		return float3(0.0f, 0.0f, 0.0f);
+	return wind;
+}
+
 void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 {
 	auto* state = globals::state;
@@ -8335,17 +8378,20 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 		if (!loaded || !settings.Enabled || !globals::d3d::context || state->IsMainOrLoadingMenuOpen() || !RE::Main::WorldRootCamera()) {
 			if (nativeContact && !nativeContactSuspended) InvalidateNativeContact(true);
 			nativeContactSuspended = true;
+			sourcesWerePaused = true;
 			GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 			frameLifecycle.Fail();
 			return;
 		}
 		nativeContactSuspended = false;
 		if (!PrepareParticleUpdate()) {
+			sourcesWerePaused = true;
 			GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 			frameLifecycle.Fail();
 			return;
 		}
 		const bool paused = globals::game::ui && globals::game::ui->GameIsPaused();
+		frameWorldWind = SampleFrameWorldWind(paused);
 		if (paused) GPUParticlesNativeInputs::Inputs::Get().Invalidate();
 		if (nativeContact) ObserveNativeContactPause(paused);
 		const float simDt = (paused || !globals::game::deltaTime || !std::isfinite(*globals::game::deltaTime) || *globals::game::deltaTime <= 0.0f) ?
@@ -8498,6 +8544,8 @@ void GPUParticles::OnSceneReset()
 {
 	depthCollision.Invalidate();
 	OnBinderClear();
+	sourcesWerePaused = true;
+	MarkStaticSourcesDiscontinuous(true);
 	runtimeKernel.OnSceneReset();
 }
 
@@ -8505,6 +8553,8 @@ void GPUParticles::OnMainMenuOpened()
 {
 	depthCollision.Invalidate();
 	OnBinderClear();
+	sourcesWerePaused = true;
+	MarkStaticSourcesDiscontinuous(true);
 	runtimeKernel.OnMainMenuOpened();
 }
 

@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "../../CommunityShaders/src/Features/GPUParticlesBatching.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -135,35 +136,9 @@ namespace
 	};
 	static_assert(sizeof(LocalAtlasResolvedBoundsGpu) == 32);
 
-	struct alignas(16) InstanceSimDataGpu
-	{
-		F4 positionAndRadius;
-		F4 prevPositionAndSpread;
-		F4 directionAndSpeedMin;
-		F4 gravityAndSpeedMax;
-		F4 lifeAndShapeBias;
-		F4 halfExtentsAndJitter;
-		F4 nativeBirthVelocity;
-		U4 slotParams;
-		U4 shapeParams;
-		F4 overrides;
-		F4 forceParams;
-		F4 shapeOrientation;
-		F4 collisionParams;
-	};
-	static_assert(sizeof(InstanceSimDataGpu) == 208);
-
-	struct ActiveSlabChunkGpu { uint32_t chunkBase, instanceSlot; };
-	static_assert(sizeof(ActiveSlabChunkGpu) == 8);
-
-	struct alignas(16) SimulateBatchedCBGpu
-	{
-		float deltaTime{};
-		uint32_t activeChunkCount{};
-		uint32_t localAtlasActiveSlots{};
-		float totalTime{};
-	};
-	static_assert(sizeof(SimulateBatchedCBGpu) == 16);
+	using InstanceSimDataGpu = GPUParticlesBatch::InstanceSimData;
+	using ActiveSlabChunkGpu = GPUParticlesBatch::ActiveSlabChunk;
+	using SimulateBatchedCBGpu = GPUParticlesBatch::SimulateBatchedCBData;
 
 	struct LightGpu
 	{
@@ -696,8 +671,8 @@ try {
 	}
 
 	std::array<InstanceSimDataGpu, 2> simInstances{};
-	simInstances[0].slotParams = { 0u, 1u, 0u, 0u };
-	simInstances[1].slotParams = { 1u, 1u, 1u, 1u };
+	simInstances[0].slotParams[0] = 0u; simInstances[0].slotParams[1] = 1u; simInstances[0].slotParams[2] = 0u; simInstances[0].slotParams[3] = 0u;
+	simInstances[1].slotParams[0] = 1u; simInstances[1].slotParams[1] = 1u; simInstances[1].slotParams[2] = 1u; simInstances[1].slotParams[3] = 1u;
 	std::array<ActiveSlabChunkGpu, 2> simChunks{ { {0u, 0u}, {1u, 1u} } };
 	std::array<uint32_t, 2> atlasInstanceMap{ 1u, 2u }; // 1-based slots
 	ComPtr<ID3D11ShaderResourceView> srvSimInst, srvSimChunks, srvAtlasInstMap;

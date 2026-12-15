@@ -12,7 +12,7 @@ description: 阶段性成果增量打包规范。凡完成阶段性开发成果�
 ## 核心规则：只打包已变更文件
 1. **严格增量**：ZIP 内**只包含本阶段实际修改或新增的运行期文件**（例如变更后的 `CommunityShaders.dll`、本阶段新增或修改的 `.hlsl` / `.hlsli`、`GPUParticles.ini`、更新过的 `en.json` 或新增示例 `.ini`）。
    - **禁止**把未变更的旧基线 shader、贴图、其他未改动 INI 全部塞进阶段性增量包。
-2. **新 Feature 必配测试用例**：若本阶段写了新的 feature，增量包内必须随包配上针对该新 feature 的最小可运行测试用例（例如独立的测试发射器 `.ini`，放于 `SKSE/Plugins/GPUParticles/Emitters/<feature>_test.ini`，优先零外部贴图依赖），确保用户装包后可直接进游戏验证效果。
+2. **新 Feature 必配测试用例**：若本阶段写了新的 feature，增量包内必须随包配上针对该新 feature 的最小可运行测试用例（例如独立的测试发射器 `.ini`，放于 `SKSE/Plugins/GPUParticles/Emitters/<feature>_test.ini`，优先零外部贴图依赖），确保用户装包后可直接进游戏验证效果。编写测试 `.ini` 时注意 `[Appearance]` 的 `Color0..3` 为 **0–255 RGBA**（不是 0–1），只有 `[Material]` 的 `BaseColor` / `EmissionColor` 才是 0–1。
 2. **保持游戏 `Data/` 目录布局**：
    - `SKSE/Plugins/CommunityShaders.dll`
    - `Shaders/Features/GPUParticles.ini`

@@ -8,9 +8,8 @@ namespace GPUParticlesFrame
 	class UpdateBindings
 	{
 		ID3D11DeviceContext* context;
-		Util::D3D11Bindings::SavedComputeBindings<4, 6, 5> compute;
+		Util::D3D11Bindings::SavedComputeBindings<8, 6, 5> compute;
 		Util::D3D11Bindings::SavedShaderResourceSlots views;
-		Microsoft::WRL::ComPtr<ID3D11Buffer> nativeVelocity;
 
 	public:
 		/** @brief Captures CS slots and aliases without proactively unbinding the reads. */
@@ -18,9 +17,8 @@ namespace GPUParticlesFrame
 			context(a_context), compute(a_context)
 		{
 			views.Capture(context, outputs);
-			context->CSGetConstantBuffers(7, 1, nativeVelocity.GetAddressOf());
-			ID3D11Buffer* empty = nullptr;
-			context->CSSetConstantBuffers(7, 1, &empty);
+			ID3D11Buffer* empty[2] = { nullptr, nullptr };
+			context->CSSetConstantBuffers(6, 2, empty);
 		}
 
 		UpdateBindings(const UpdateBindings&) = delete;
@@ -32,8 +30,6 @@ namespace GPUParticlesFrame
 			compute.UnbindOutputs(context);
 			compute.UnbindInputs(context);
 			compute.Restore(context);
-			auto* saved = nativeVelocity.Get();
-			context->CSSetConstantBuffers(7, 1, &saved);
 			views.Restore(context);
 		}
 	};

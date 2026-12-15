@@ -404,7 +404,11 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 
 	if (!state.building) return;
 	const float stepDt = state.building->dt;
-	const float travel = (origin - definition.previousWorldPosition).Length();
+	const void* curNodeId = static_cast<const void*>(definition.attachNode.get());
+	const HostMotionResult motion = EvaluateHostMotion(
+		origin, definition.previousWorldPosition, hadPrevPos, stepDt,
+		curNodeId, definition.lastNodeIdentity, definition.smoothedNodeVelocity);
+	const float travel = motion.travelDistance;
 	if (!std::isfinite(travel) || !std::isfinite(definition.emissionAccumulator +
 		std::max(definition.spawnRate, 0.0f) * stepDt + std::max(definition.spawnRateDistance, 0.0f) * travel)) return;
 	const float emissionArea = definition.spawnRateArea > 0.0f ? ResolveEmissionSurfaceArea(definition, emitterIndex) : 0.0f;
@@ -440,10 +444,7 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 		variant >= 2u ? meshRuntime->frameMetadata[emitterIndex].frameOrientation : GPUParticlesCross::Quaternion{};
 	schedule.birthOrientation = { saved.x, saved.y, saved.z, saved.w };
 	const uint32_t requested = sched.totalSpawnCount;
-	const void* curNodeId = static_cast<const void*>(definition.attachNode.get());
-	const float3 nextSmoothed = ComputeFilteredNodeDeltaVelocity(
-		origin, definition.previousWorldPosition, hadPrevPos, stepDt,
-		curNodeId, definition.lastNodeIdentity, definition.smoothedNodeVelocity);
+	const float3 nextSmoothed = motion.nextSmoothedNodeVelocity;
 	schedule.smoothedNodeVelocity = ToContact(nextSmoothed);
 	schedule.nodeIdentity = curNodeId;
 
@@ -466,7 +467,7 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 		(definition.shape.inheritHostRotation == ShapeDefinition::HostRotationMode::On);
 	const RE::NiMatrix3* rotPtr = (definition.attachNode && needHostRot) ? &definition.attachNode->world.rotate : nullptr;
 	const float4 shapeQuat = ResolveShapeOrientationQuat(definition.shape, definition.attachRotateDirection, rotPtr, hasShapeQuat);
-	const BirthInput birth{ .previousOrigin = ToContact(emitter.prevPosition), .origin = ToContact(emitter.position),
+	const BirthInput birth{ .previousOrigin = ToContact(motion.effectivePrevPos), .origin = ToContact(emitter.position),
 		.direction = ToContact(emitter.direction), .halfExtents = ToContact(emitter.halfExtents),
 		.shape = static_cast<Shape>(emitter.shapeType), .shapeMode = emitter.shapeMode,
 		.radius = emitter.radius, .height = emitter.shapeHeight, .scale = ToContact(emitter.shapeScale), .jitter = emitter.shapeJitter, .surfaceBias = emitter.surfaceBias,
@@ -481,7 +482,10 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 		definition.drag,
 		definition.axialAccel,
 		definition.turbulenceStrength,
-		definition.turbulenceFreq
+		definition.turbulenceFreq,
+		ToContact(frameWorldWind),
+		definition.windScale,
+		definition.effectiveAirDrag
 	};
 	uint32_t birthIndex = 0;
 	for (uint32_t i = 0; i < quota; ++i) {
@@ -489,7 +493,7 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 		auto& row = state.building->rows[n];
 		row = { .particle = state.particles[n] };
 		if (row.particle.maxLife <= 0.0f && birthIndex < requested)
-			row = Birth(birth, emitterIndex, definition.slotBase + i, updateTiming.frameIndex, birthIndex++, requested, stepDt);
+			row = Birth(birth, emitterIndex, definition.slotBase + i, updateTiming.frameIndex, birthIndex++, requested, stepDt, sched.pointBurstCount, sched.burstTime);
 		input.active |= row.particle.maxLife > 0;
 	}
 	if (input.active)
@@ -671,12 +675,17 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 		const auto prevClock = rec.emissionClock;
 		uint32_t manualBursts = 0u;
 		uint32_t requested = 0u;
+		uint32_t pointBurstCount = 0u;
+		float burstTime = 1.0f;
 		if (rec.state == GPUParticlesKernel::InstanceState::Active && rec.overrides.active) {
 			manualBursts = rec.pendingBurstCount;
 			const uint64_t manualCount = static_cast<uint64_t>(manualBursts);
-			requested = AdvanceEmissionSchedule(
+			const auto sched = AdvanceEmissionSchedule(
 				*def, rec.emissionClock, stepDt, travelDistance, surfaceArea,
-				rec.overrides.rateScale, quota, manualCount).totalSpawnCount;
+				rec.overrides.rateScale, quota, manualCount);
+			requested = sched.totalSpawnCount;
+			pointBurstCount = sched.pointBurstCount;
+			burstTime = sched.burstTime;
 		}
 		const auto nextClock = rec.emissionClock;
 		rec.emissionClock = prevClock;
@@ -695,7 +704,10 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 			def->drag,
 			def->axialAccel,
 			def->turbulenceStrength,
-			def->turbulenceFreq
+			def->turbulenceFreq,
+			ToContact(frameWorldWind),
+			def->windScale,
+			def->effectiveAirDrag
 		};
 		input.schedule.accumulator = nextClock.accumulator;
 		input.schedule.timer = nextClock.burstTimer;
@@ -745,7 +757,7 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 			auto& row = state.building->rows[n];
 			row = { .particle = state.particles[n] };
 			if (row.particle.maxLife <= 0.0f && birthIndex < requested)
-				row = Birth(birth, globalInstanceId, rec.slab.slotBase + i, updateTiming.frameIndex, birthIndex++, requested, stepDt);
+				row = Birth(birth, globalInstanceId, rec.slab.slotBase + i, updateTiming.frameIndex, birthIndex++, requested, stepDt, pointBurstCount, burstTime);
 			input.active |= row.particle.maxLife > 0.0f;
 		}
 		if (input.active)

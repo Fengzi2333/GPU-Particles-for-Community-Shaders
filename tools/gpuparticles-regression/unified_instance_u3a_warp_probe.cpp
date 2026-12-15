@@ -75,13 +75,7 @@ namespace
 	};
 	static_assert(sizeof(EmitBatchedCBData) == 16);
 
-	struct alignas(16) SimulateBatchedCBData
-	{
-		float deltaTime = 0.0f;
-		uint32_t activeChunkCount = 0;
-		uint32_t pad[2]{};
-	};
-	static_assert(sizeof(SimulateBatchedCBData) == 16);
+	using SimulateBatchedCBData = GPUParticlesBatch::SimulateBatchedCBData;
 
 	struct alignas(16) SortBatchedCBData
 	{
@@ -386,7 +380,7 @@ int wmain(int argc, wchar_t** argv)
 	assert(validAfterEmit == 4u);
 
 	// 2. Dispatch SimulateBatchedCS (GPUPARTICLES_MESH=1) for dt=0.1s -> rotation must advance
-	SimulateBatchedCBData simCb{ 0.1f, 1u, { 0u, 0u } };
+	SimulateBatchedCBData simCb{ 0.1f, 1u, 0u, 0.0f };
 	auto simCB = CreateCB(device.Get(), sizeof(SimulateBatchedCBData), &simCb);
 	{
 		ID3D11UnorderedAccessView* uavs[4] = { particleUAV.Get(), deadListUAV.Get(), deadCountUAV.Get(), meshStateUAV.Get() };
