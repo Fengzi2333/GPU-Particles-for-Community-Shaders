@@ -526,6 +526,8 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		bool hadPrevPos = false;
 		bool poseDiscontinuous = false;
 		bool forceDiscontinuous = false;
+		float3 safeFollowDelta{};
+		float effectiveFollowWeight = 0.0f;
 		bool isNamedBoneHost = false;
 		bool useHostRotateDirection = false;
 		bool isLocalSpace = false;
@@ -594,26 +596,49 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		} else {
 			frame.curHostRot = float4(0.0f, 0.0f, 0.0f, 1.0f);
 		}
+		frame.safeFollowDelta = float3(0.0f, 0.0f, 0.0f);
+		frame.effectiveFollowWeight = 0.0f;
+		if (!frame.isLocalSpace && def.hostFollowWeight > 0.0f &&
+			!a_paused && a_simDt > 1e-4f && frame.hadPrevPos && !frame.poseDiscontinuous) {
+			const float3 rawDelta = frame.worldPos - frame.prevWorldPos;
+			const float lenSq = rawDelta.LengthSquared();
+			if (std::isfinite(lenSq) && lenSq <= def.hostFollowMaxStep * def.hostFollowMaxStep) {
+				frame.safeFollowDelta = rawDelta;
+				frame.effectiveFollowWeight = def.hostFollowWeight;
+			}
+		}
 		{
 			auto& pose = instancePoseScratch[frame.globalInstanceId];
 			pose.curPos[0] = frame.worldPos.x;
 			pose.curPos[1] = frame.worldPos.y;
 			pose.curPos[2] = frame.worldPos.z;
-			pose.curPos[3] = frame.isLocalSpace ? 1.0f : 0.0f;
-			pose.curRot[0] = frame.curHostRot.x;
-			pose.curRot[1] = frame.curHostRot.y;
-			pose.curRot[2] = frame.curHostRot.z;
-			pose.curRot[3] = frame.curHostRot.w;
 			const bool prevValid = frame.hadPrevPos && !a_paused && !frame.poseDiscontinuous;
 			pose.prevPos[0] = frame.prevWorldPos.x;
 			pose.prevPos[1] = frame.prevWorldPos.y;
 			pose.prevPos[2] = frame.prevWorldPos.z;
 			pose.prevPos[3] = prevValid ? 1.0f : 0.0f;
-			const float4 pRot = (prevValid && frame.hasPrevHostRot) ? frame.prevHostRot : frame.curHostRot;
-			pose.prevRot[0] = pRot.x;
-			pose.prevRot[1] = pRot.y;
-			pose.prevRot[2] = pRot.z;
-			pose.prevRot[3] = pRot.w;
+			if (!frame.isLocalSpace && frame.effectiveFollowWeight > 0.0f) {
+				pose.curPos[3] = -1.0f;
+				pose.curRot[0] = frame.safeFollowDelta.x / a_simDt;
+				pose.curRot[1] = frame.safeFollowDelta.y / a_simDt;
+				pose.curRot[2] = frame.safeFollowDelta.z / a_simDt;
+				pose.curRot[3] = frame.effectiveFollowWeight;
+				pose.prevRot[0] = def.hostFollowFalloff;
+				pose.prevRot[1] = a_simDt;
+				pose.prevRot[2] = 0.0f;
+				pose.prevRot[3] = 0.0f;
+			} else {
+				pose.curPos[3] = frame.isLocalSpace ? 1.0f : 0.0f;
+				pose.curRot[0] = frame.curHostRot.x;
+				pose.curRot[1] = frame.curHostRot.y;
+				pose.curRot[2] = frame.curHostRot.z;
+				pose.curRot[3] = frame.curHostRot.w;
+				const float4 pRot = (prevValid && frame.hasPrevHostRot) ? frame.prevHostRot : frame.curHostRot;
+				pose.prevRot[0] = pRot.x;
+				pose.prevRot[1] = pRot.y;
+				pose.prevRot[2] = pRot.z;
+				pose.prevRot[3] = pRot.w;
+			}
 		}
 		if (frame.isLocalSpace) {
 			frame.resolvedDirection = def.direction;
@@ -725,8 +750,12 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		}
 		sim.forceParams2[0] = def.windScale;
 		sim.forceParams2[1] = def.effectiveAirDrag;
-		sim.forceParams2[2] = 0.0f;
+		sim.forceParams2[2] = def.hostFollowFalloff;
 		sim.forceParams2[3] = 0.0f;
+		sim.hostFollowDeltaAndWeight[0] = frame.safeFollowDelta.x;
+		sim.hostFollowDeltaAndWeight[1] = frame.safeFollowDelta.y;
+		sim.hostFollowDeltaAndWeight[2] = frame.safeFollowDelta.z;
+		sim.hostFollowDeltaAndWeight[3] = frame.effectiveFollowWeight;
 	};
 
 	std::vector<ResolvedInstanceFrame> resolvedFrames;
@@ -1189,6 +1218,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		if (GPUParticlesBatch::EnsureDynamicStructuredBuffer<GPUParticlesBatch::InstancePoseEntry>(instancePoseBuffer, instancePoseCapacity, simTableCapacity, "GPUParticles::InstancePoses")) {
 			GPUParticlesBatch::UploadDynamicStructuredBuffer<GPUParticlesBatch::InstancePoseEntry>(
 				*instancePoseBuffer, std::span<const GPUParticlesBatch::InstancePoseEntry>(instancePoseScratch), GPUParticlesBatch::DynamicTailPolicy::ZeroUnused);
+			poseTableUploadedThisFrame = true;
 		}
 		if (meshTotalSpawns > 0 && !dynamicMeshEmitPrefixScratch.empty()) {
 			if (GPUParticlesBatch::EnsureDynamicStructuredBuffer<GPUParticlesBatch::EmitPrefixEntry>(dynamicMeshEmitPrefixBuffer, dynamicMeshEmitPrefixCapacity, static_cast<uint32_t>(dynamicMeshEmitPrefixScratch.size()), "GPUParticles::DynamicMeshEmitPrefix")) {
@@ -1238,7 +1268,13 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 		if (!shader || spawnCount == 0u || !emitterCB || !perFrameCB)
 			return false;
 		const auto& def = *frame.def;
-		const float3 emitOrigin = frame.isLocalSpace ? float3(0.0f, 0.0f, 0.0f) : frame.worldPos;
+		const float3 emitOrigin = frame.isLocalSpace ? float3(0.0f, 0.0f, 0.0f) :
+			(frame.effectiveFollowWeight > 0.0f ?
+				float3(
+					std::lerp(frame.prevWorldPos.x, frame.worldPos.x, 1.0f - frame.effectiveFollowWeight),
+					std::lerp(frame.prevWorldPos.y, frame.worldPos.y, 1.0f - frame.effectiveFollowWeight),
+					std::lerp(frame.prevWorldPos.z, frame.worldPos.z, 1.0f - frame.effectiveFollowWeight)) :
+				frame.worldPos);
 		EmitterData emitterData = BuildEmitterData(def, emitOrigin, frame.globalInstanceId, frame.slotBase, spawnCount);
 		emitterData.prevPosition = frame.isLocalSpace ? float3(0.0f, 0.0f, 0.0f) : frame.prevWorldPos;
 		emitterData.direction = frame.resolvedDirection;
@@ -1354,7 +1390,7 @@ void GPUParticles::PrepareAndRunDynamicBatchedUpdate(
 						}
 					}
 					const float3 sc = def.shape.scale;
-					const float3 meshOrigin = frame.isLocalSpace ? float3(0.0f, 0.0f, 0.0f) : frame.worldPos;
+					const float3 meshOrigin = emitOrigin;
 					DirectX::XMFLOAT4X4 meshTransform{
 						tangent.x * sc.x, bitangent.x * sc.y, axis.x * sc.z, meshOrigin.x,
 						tangent.y * sc.x, bitangent.y * sc.y, axis.y * sc.z, meshOrigin.y,

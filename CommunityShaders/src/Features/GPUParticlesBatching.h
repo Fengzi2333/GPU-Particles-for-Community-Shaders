@@ -85,9 +85,10 @@ namespace GPUParticlesBatch
 		float forceParams[4]{};             // x = drag, y = axialAccel, z = turbulenceStrength, w = turbulenceFreq
 		float shapeOrientation[4]{};        // unit quaternion (x,y,z,w); w=0 && xyz=0 => legacy Direction-derived frame
 		float collisionParams[4]{};         // x = mode (0=Off,1=Bounce,2=Kill), y = restitution, z = tangentialDamping, w = thickness
-		float forceParams2[4]{};            // x = windScale, y = effectiveAirDrag, z/w = reserved
+		float forceParams2[4]{};            // x = windScale, y = effectiveAirDrag, z = hostFollowFalloff, w = reserved
+		float hostFollowDeltaAndWeight[4]{}; // xyz = safeFollowDelta, w = effectiveFollowWeight
 	};
-	static_assert(sizeof(InstanceSimData) == 224);
+	static_assert(sizeof(InstanceSimData) == 240);
 
 	struct alignas(16) SimulateBatchedCBData
 	{

@@ -81,7 +81,9 @@ cbuffer EmitBatchedCB : register(b0)
 		uint jitterSeed = seed ^ 0xA511E9B3u;
 		t = (float(rateIdx) + GPUParticles_Rand(jitterSeed)) / float(rateCount);
 	}
-	float3 origin = lerp(inst.prevPositionAndSpread.xyz, inst.positionAndRadius.xyz, t);
+	float w0 = saturate(inst.hostFollowDeltaAndWeight.w);
+	float3 emitEndPos = lerp(inst.prevPositionAndSpread.xyz, inst.positionAndRadius.xyz, 1.0f - w0);
+	float3 origin = lerp(inst.prevPositionAndSpread.xyz, emitEndPos, t);
 
 	GPUParticles_AnalyticShapeParams shape;
 	shape.shapeType = inst.shapeParams.x;

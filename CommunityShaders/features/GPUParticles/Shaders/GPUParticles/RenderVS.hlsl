@@ -68,6 +68,21 @@ float3 GPUParticles_CrossVertexOffset(GPUParticles_CrossEmitterData geometry, GP
 	float theta = geometry.layoutAngles.x + plane * (geometry.modeParams.w == 0u ? 3.14159265359 / geometry.modeParams.z : geometry.layoutAngles.y);
 	return GPUParticles_CrossRotate(state.baseOrientation, GPUParticles_CrossOffset(geometry.axisScale.xyz, size, theta, state.angleRadians, corner));
 }
+
+float4 GPUParticles_CrossSurfaceNormal(GPUParticles_CrossEmitterData geometry, GPUParticles_CrossState state, uint plane)
+{
+	float theta = geometry.layoutAngles.x + plane * (geometry.modeParams.w == 0u ? 3.14159265359 / geometry.modeParams.z : geometry.layoutAngles.y);
+	float3 nPre = float3(geometry.axisScale.y * sin(theta), -geometry.axisScale.x * cos(theta), 0.0f);
+	float lenSq = dot(nPre, nPre);
+	if (!all(isfinite(nPre)) || lenSq <= 1e-12f)
+		return float4(0.0f, 0.0f, 0.0f, -1.0f);
+	nPre *= rsqrt(lenSq);
+	float s = 0.0f, c = 1.0f;
+	sincos(state.angleRadians, s, c);
+	float3 nPhased = float3(nPre.x * c - nPre.y * s, nPre.x * s + nPre.y * c, nPre.z);
+	float3 nWorld = GPUParticles_CrossRotate(state.baseOrientation, nPhased);
+	return all(isfinite(nWorld)) ? float4(nWorld, 1.0f) : float4(0.0f, 0.0f, 0.0f, -1.0f);
+}
 #endif
 
 #ifndef GPUPARTICLES_TRANSMITTANCE_SURFACE_VS
@@ -168,6 +183,7 @@ struct VSOutput
 #else
 	nointerpolation float3 pointLighting : TEXCOORD7;
 #endif
+	float4 surfaceNormalWS : TEXCOORD15;
 	float3 motionVelocityWS : TEXCOORD14;
 };
 
@@ -388,13 +404,18 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 			if (state.valid == 0u) return empty;
 			float2 crossCorner = GPUParticles_QuadCorner(vertexID);
 			float3 offset = GPUParticles_CrossVertexOffset(geometry, state, plane, size, crossCorner);
+			float4 crossNormalWS = GPUParticles_CrossSurfaceNormal(geometry, state, plane);
 			GPUParticles_InstancePose crossPose;
 			float3 crossCenterWS = particle.position;
 			float3 crossMotionVelWS = particle.velocity;
 			if (GPUParticles_LoadLocalPose(particle.emitterIndex, GPUParticles_InstancePoses, crossPose)) {
 				crossCenterWS = GPUParticles_TransformPointToWorld(particle.position, crossPose);
 				offset = GPUParticles_TransformVectorToWorld(offset, crossPose);
+				if (crossNormalWS.w > 0.5f)
+					crossNormalWS.xyz = GPUParticles_TransformVectorToWorld(crossNormalWS.xyz, crossPose);
 				crossMotionVelWS = GPUParticles_LocalMotionVelocityWS(particle.position, particle.velocity, crossPose, GPUParticles_DeltaTimeAndTime.x);
+			} else {
+				crossMotionVelWS += GPUParticles_WorldFollowMotionVelocityWS(particle.life, particle.maxLife, particle.emitterIndex, GPUParticles_InstancePoses);
 			}
 			float3 absolute = crossCenterWS + offset;
 			float3 relative = absolute - GPUParticles_CameraPosAdjust.xyz;
@@ -412,6 +433,7 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 			crossOutput.emitterIndex = particleEmitterIndex;
 			crossOutput.particleCenterWS = crossCenterWS;
 			crossOutput.motionVelocityWS = crossMotionVelWS;
+			crossOutput.surfaceNormalWS = crossNormalWS;
 			uint crossPointCount, crossPointStride;
 			GPUParticles_PointResults.GetDimensions(crossPointCount, crossPointStride);
 			float crossLit = 0.0f, crossLightCtrl = 0.0f;
@@ -456,6 +478,8 @@ VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	if (GPUParticles_LoadLocalPose(particleEmitterIndex, GPUParticles_InstancePoses, bbPose)) {
 		particleCenterWS = GPUParticles_TransformPointToWorld(particle.position, bbPose);
 		bbMotionVelWS = GPUParticles_LocalMotionVelocityWS(particle.position, particle.velocity, bbPose, GPUParticles_DeltaTimeAndTime.x);
+	} else {
+		bbMotionVelWS += GPUParticles_WorldFollowMotionVelocityWS(particle.life, particle.maxLife, particleEmitterIndex, GPUParticles_InstancePoses);
 	}
 	float3 worldPosition = particleCenterWS;
 	const uint projectionProbe = (GPUParticles_Flags >> GPUPARTICLES_PROJECTION_SHIFT) & GPUPARTICLES_PROJECTION_MASK;

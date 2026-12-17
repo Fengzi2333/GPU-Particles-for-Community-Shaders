@@ -18,7 +18,7 @@ static void HR(HRESULT value){if(FAILED(value))throw std::runtime_error("D3D HRE
 static std::vector<char> Bytes(const char* path){std::ifstream f(path,std::ios::binary);Require(bool(f),"shader file missing");return {std::istreambuf_iterator<char>(f),{}};}
 static const char* vertexSource=R"(
 cbuffer TestCB:register(b0){float4 test;}
-struct Output{float4 position:SV_POSITION;float2 uv:TEXCOORD0;float4 color:COLOR0;float2 screen:TEXCOORD1;float3 world:TEXCOORD2;float3 camera:TEXCOORD3;float3 view:TEXCOORD4;nointerpolation uint emitter:TEXCOORD5;float3 center:TEXCOORD6;float3 pointLight:TEXCOORD7;nointerpolation uint tile:TEXCOORD8;};
+struct Output{float4 position:SV_POSITION;float2 uv:TEXCOORD0;float4 color:COLOR0;float2 screen:TEXCOORD1;float3 world:TEXCOORD2;float3 camera:TEXCOORD3;float3 view:TEXCOORD4;nointerpolation uint emitter:TEXCOORD5;float3 center:TEXCOORD6;float3 pointLight:TEXCOORD7;nointerpolation uint tile:TEXCOORD8;float4 surfaceNormal:TEXCOORD15;};
 Output main(uint id:SV_VertexID){Output o=(Output)0;float2 corner=float2(id&1,(id>>1)&1);o.position=float4(corner*float2(2,-2)+float2(-1,1),.5,1);o.uv=float2(test.x+corner.x*test.y,corner.y);o.color=1;o.world=float3(corner.x,0,10);o.center=o.world;o.camera=float3(0,0,0);o.view=o.world;o.pointLight=float3(.1+.8*corner.x,0,0);o.tile=(uint)test.z;return o;}
 )";
 struct Pixel{float r,g,b,a;};

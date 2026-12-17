@@ -28,7 +28,7 @@
 | [depth-sorting.md](./design/depth-sorting.md) | 深度排序与 `Alpha` 混合：按相机径向距离分桶的 D3D11 计数排序，每 blend×depth 渲染组共享列表与直方图、跨发射器交错；[Ribbon 段](./design/ribbon.md#7-材质受光与透明组)与旧粒子/Cross 同组排序 |
 | [unified-blend-sorting.md](./design/unified-blend-sorting.md) | 跨混合模式统一深度排序（**阶段 1 `1-37-0` 与阶段 2 `1-38-0` 均已于 2026-12-03 完成当前已测环境实机视觉验收并落档**）：单 `ONE/INV_SRC_ALPHA` 混合态 + 连续 `additivity ∈ [0,1]`、`VisiblePrimitive` 逐平面入池（零 `planeBudget` 膨胀与同粒子邻桶防互闪），同步修复 `OnSceneMeshDrawIndexed` 误清排序着色器；保留动态实例入组、`Cross+Ribbon+Mesh` 同组画面、TAA 矩阵、密集爆炸热桶性能、L4 实机对照、`0 < additivity < 1` 与 VR 未扩验 |
 | [unified-instance-pipeline.md](./design/unified-instance-pipeline.md) | 统一实例数据接口与表驱动合批主干（**U1 `1-39-0` ~ U5 `1-57-0` 已全部完成并于 2026-12-13 实机验收落档**）：统一 `instanceId`、64 槽页粒度 `SlabMetaTable`、全局四相位合批、`ResolvedInstanceFrame` + `BackendPlan` 三段式事务、独立同级 CPU Contact 后端、`dedicatedSlots` 特化发射及彻底退役 `AdvanceParticles()` |
-| [particle-dynamics-and-spaces.md](./design/particle-dynamics-and-spaces.md) | 粒子动力学、运动学与坐标空间演进设计（**`P0a ~ P3` 及显式 GPU `Depth` 分层碰撞（`1-58-0 ~ 1-62-0`）均已于 2026-12-13 ~ 2026-12-14 实机验收落档**）：三层物理归属（世界环境场 / 发射器喷嘴 / 粒子个体）、解除 `Gravity` 旋转、`Drag` / `AxialAccel` / 解析五次 Curl Noise `Turbulence`（GPU & CPU Contact 对等）、`NodeDelta` 运动学速度源、`[Shape]` 姿态解耦、`SimulationSpace = World \| Local` 与按需半分辨率 GPU `Depth` 碰撞 |
+| [particle-dynamics-and-spaces.md](./design/particle-dynamics-and-spaces.md) | 粒子动力学、运动学与坐标空间演进设计（**`P0a ~ P5`（`1-58-0 ~ 1-70-0`）均已完成当前已测环境实机验收落档**）：三层物理归属（世界环境场 / 发射器喷嘴 / 粒子个体）、解除 `Gravity` 旋转、`Drag` / `AxialAccel` / 解析五次 Curl Noise `Turbulence`、`NodeDelta` 运动学速度源、`[Shape]` 姿态解耦、`SimulationSpace = World \| Local`、按需半分辨率 GPU `Depth` 碰撞、统一 `poseDiscontinuous` 门控、爆发点扩散、全局风场与 P5 世界空间差分跟随（`HostFollow`） |
 | [cross-billboard.md](./design/cross-billboard.md) | Cross-billboard 候选已实现：可配置平面/完整姿态/旋转、32B Cross 辅助状态、保持64B主粒子与共享径向排序；2026-11-11 离线门禁及独立审查通过，实机/性能/VR待用户 |
 | [ribbon.md](./design/ribbon.md) | Ribbon 1-19-0 候选已实现：源历史/模拟粒子连带、可靠身份/断带、共享端点、Tile/曲线、统一段排序与局部受光；64B主粒子不变，不参与L4密度生产。2026-11-12 离线门禁和独立审查完成；实机/性能/VR待用户 |
 | [mesh-particles.md](./design/mesh-particles.md) | Mesh `1-21-1` 已于2026-11-22完成当前用户已测环境实机视觉验收并落档，见[实机记录](./issues/mesh-particles.md)；NIF＋OBJ、PBR＋Unlit，Opaque接入Lighting／八MRT／主深度与CS后续消费，预算及旧透明保留。各版本离线门禁／交付身份分别保留，不冒称本次重跑；完整G0／G6矩阵、真实引擎寿命、GPU性能及VR不扩验 |
@@ -40,7 +40,7 @@
 | [l3-lighting.md](./design/l3-lighting.md) | L3a IBL 已于 2026-10-30 用户实机验收完成；L3b 于 2026-11-03 在当前已测环境验收完成 |
 | [l3b-point-lighting.md](./design/l3b-point-lighting.md) | L3b 集群点光及局部阴影已于 2026-11-03 实机验收落档；合同、历史离线证据与覆盖边界 |
 | [particle-scene-lighting.md](./design/particle-scene-lighting.md) | F3 粒子照亮环境（`1-26-0`/`1-26-1` 注入 + `1-51-0`/`1-52-0` 全 6 形态接收收编与 3D 代理 Phase 1 均已实机验收落档） |
-| [particle-light-proxy-architecture.md](./design/particle-light-proxy-architecture.md) | F3 扩展四层架构（**Phase 1 `1-52-0` 与 Step C `1-53-0` ~ `1-53-2` 均已实机验收落档**）：光源通道掩码契约、数据面解耦 `PrepareFrozenPointInputs`、双桶视锥 3D 代理、时域重投影平滑、`LocalLightAtlas3D` 与单通道隔离调试视图 |
+| [particle-light-proxy-architecture.md](./design/particle-light-proxy-architecture.md) | F3 扩展四层架构（**Phase 1 `1-52-0`、Step C `1-53-0` ~ `1-53-2` 与 `§6` 补丁 A/B（`1-71-0`）均已完成当前已测环境实机验收落档**）：光源通道掩码契约、数据面解耦 `PrepareFrozenPointInputs`、双桶视锥 3D 代理、时域重投影平滑、`LocalLightAtlas3D` 与单通道隔离调试视图 |
 | [particle-lighting-architecture.md](./design/particle-lighting-architecture.md) | 整个粒子受光五层架构；真实 include 后端与失败重试门禁已补齐，修复包随 L3b 在当前已测环境实机验收闭合 |
 | [lighting-parameter-audit.md](./design/lighting-parameter-audit.md) | 光照 / 阴影参数审计与诊断历史；当前以末尾 1-13-4 阴影采样稳定合同为准，相关能力已实机验收 |
 

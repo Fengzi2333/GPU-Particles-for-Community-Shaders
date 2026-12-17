@@ -14,6 +14,7 @@ PSInput MeshLegacyPixelInput(MeshRenderOutput value)
     result.screenUV=value.screenUV; result.positionWS=value.positionWS; result.cameraWS=value.cameraWS;
     result.viewPos=value.viewPos; result.emitterIndex=value.emitterIndex; result.particleCenterWS=value.particleCenterWS;
     result.pointLighting=value.pointLighting;
+    result.surfaceNormalWS=value.surfaceNormalWS;
 #ifdef GPUPARTICLES_RIBBON_RENDER
     result.ribbonTile=value.ribbonTile;
 #endif

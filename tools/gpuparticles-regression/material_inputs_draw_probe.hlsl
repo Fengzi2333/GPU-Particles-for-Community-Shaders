@@ -20,6 +20,7 @@ struct Output
 	nointerpolation uint emitterIndex: TEXCOORD5;
 	float3 particleCenterWS: TEXCOORD6;
 	nointerpolation float3 pointLighting: TEXCOORD7;
+	float4 surfaceNormalWS: TEXCOORD15;
 };
 Output main(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
 {

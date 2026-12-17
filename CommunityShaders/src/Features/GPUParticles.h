@@ -1072,6 +1072,9 @@ public:
 	VelocitySourceMode velocitySource = VelocitySourceMode::Auto;
 	VelocityLaunchMode velocityMode = VelocityLaunchMode::Direction;
 	SimulationSpace simulationSpace = SimulationSpace::World;
+	float hostFollowWeight = 0.0f;
+	float hostFollowFalloff = 0.0f;
+	float hostFollowMaxStep = 256.0f;
 	float4 previousHostRotation = float4(0.0f, 0.0f, 0.0f, 1.0f);
 	bool hasPreviousHostRotation = false;
 	float3 smoothedNodeVelocity = float3(0.0f, 0.0f, 0.0f);
@@ -2576,6 +2579,18 @@ private:
 		uint32_t chunksCapacity = 0;
 		std::array<std::vector<GPUParticlesContact::ContactPublishSpan>, 3> pendingPublishSpans;
 		std::vector<uint64_t> dynamicContactInitializedTokens;
+		struct DynamicContactMotionState
+		{
+			uint64_t token = 0;
+			float3 prevOrigin{};
+			const void* nodeIdentity = nullptr;
+			bool initialized = false;
+		};
+		std::vector<DynamicContactMotionState> dynamicContactMotion;
+		bool contactPoseDirty = false;
+		bool contactPosePublishedLastFrame = false;
+		std::vector<uint32_t> publishedContactFollowIds;
+		std::vector<uint32_t> lastPublishedContactFollowIds;
 		float accumulatedDt = 0.0f;
 		std::array<winrt::com_ptr<ID3D11ComputeShader>, 4> publishShaders;
 	};
@@ -3506,6 +3521,7 @@ private:
 	eastl::unique_ptr<Buffer> instancePoseBuffer;
 	uint32_t instancePoseCapacity = 0;
 	std::vector<GPUParticlesBatch::InstancePoseEntry> instancePoseScratch;
+	bool poseTableUploadedThisFrame = false;
 	GPUParticlesDepthCollision::State depthCollision;
 	bool depthCollisionDemand = false;
 	std::vector<GPUParticlesBatch::DynamicRenderParticipant> dynamicRenderParticipants;

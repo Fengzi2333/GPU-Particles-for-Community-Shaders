@@ -3,10 +3,10 @@
 
 struct GPUParticles_InstancePose
 {
-	float4 curPos;   // xyz = world origin, w = 1.0 if LocalSpace else 0.0
-	float4 curRot;   // unit quaternion (x, y, z, w)
+	float4 curPos;   // xyz = world origin, w = 1.0 (Local), 0.0 (Plain World), -1.0 (World + HostFollow)
+	float4 curRot;   // unit quaternion (Local), or (hostFollowVelWS.xyz, effectiveWeight) (HostFollow)
 	float4 prevPos;  // xyz = previous world origin, w = 1.0 if prev valid else 0.0
-	float4 prevRot;  // unit quaternion (x, y, z, w)
+	float4 prevRot;  // unit quaternion (Local), or (hostFollowFalloff, followStepDt, 0, 0) (HostFollow)
 };
 
 float3 GPUParticles_PoseQuatRotate(float4 q, float3 v)
@@ -66,6 +66,26 @@ float3 GPUParticles_LocalMotionVelocityWS(
 		worldVel += (curWorld - prevWorld) / dt;
 	}
 	return worldVel;
+}
+
+float3 GPUParticles_WorldFollowMotionVelocityWS(
+	float life,
+	float maxLife,
+	uint instanceIndex,
+	StructuredBuffer<GPUParticles_InstancePose> poses)
+{
+	uint count = 0u, stride = 0u;
+	poses.GetDimensions(count, stride);
+	if (instanceIndex >= count || maxLife <= 1e-5f)
+		return float3(0.0f, 0.0f, 0.0f);
+	GPUParticles_InstancePose p = poses[instanceIndex];
+	if (p.curPos.w > -0.5f || p.curRot.w <= 0.0f)
+		return float3(0.0f, 0.0f, 0.0f);
+	float prevLife = max(life - p.prevRot.y, 0.0f);
+	float u = saturate(prevLife / maxLife);
+	float k = p.prevRot.x;
+	float w = (k > 0.0f) ? (p.curRot.w * pow(max(1.0f - u, 0.0f), k)) : p.curRot.w;
+	return p.curRot.xyz * w;
 }
 
 #endif

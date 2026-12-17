@@ -21,6 +21,13 @@ void GPUParticles::InvalidateNativeContact(bool clearRanges) noexcept
 		state.resetRanges |= state.published;
 		std::fill(state.particles.begin(), state.particles.end(), GPUParticlesContact::Particle{});
 		std::fill(state.dynamicContactInitializedTokens.begin(), state.dynamicContactInitializedTokens.end(), 0ull);
+		for (auto& motion : state.dynamicContactMotion) {
+			motion = {};
+		}
+		state.publishedContactFollowIds.clear();
+		state.lastPublishedContactFollowIds.clear();
+		state.contactPoseDirty = false;
+		state.contactPosePublishedLastFrame = false;
 	}
 }
 
@@ -400,6 +407,34 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 		state.published = true;
 		state.publishedSlots += quota;
 		definition.lastSpawnCount = births;
+		if (readyEntry->schedule.hostFollowWeight > 0.0f) {
+			const uint32_t simTableCapacity = static_cast<uint32_t>(emitters.size()) + kMaxDynamicInstances;
+			if (instancePoseScratch.size() < simTableCapacity) {
+				GPUParticlesBatch::InstancePoseEntry defaultPose{};
+				defaultPose.curRot[3] = 1.0f;
+				defaultPose.prevRot[3] = 1.0f;
+				instancePoseScratch.resize(simTableCapacity, defaultPose);
+			}
+			auto& pose = instancePoseScratch[emitterIndex];
+			pose.curPos[0] = readyEntry->schedule.origin.x;
+			pose.curPos[1] = readyEntry->schedule.origin.y;
+			pose.curPos[2] = readyEntry->schedule.origin.z;
+			pose.curPos[3] = -1.0f;
+			pose.curRot[0] = readyEntry->schedule.hostFollowVelWS.x;
+			pose.curRot[1] = readyEntry->schedule.hostFollowVelWS.y;
+			pose.curRot[2] = readyEntry->schedule.hostFollowVelWS.z;
+			pose.curRot[3] = readyEntry->schedule.hostFollowWeight;
+			pose.prevPos[0] = readyEntry->schedule.origin.x;
+			pose.prevPos[1] = readyEntry->schedule.origin.y;
+			pose.prevPos[2] = readyEntry->schedule.origin.z;
+			pose.prevPos[3] = 1.0f;
+			pose.prevRot[0] = readyEntry->schedule.hostFollowFalloff;
+			pose.prevRot[1] = state.ready->dt;
+			pose.prevRot[2] = 0.0f;
+			pose.prevRot[3] = 0.0f;
+			state.publishedContactFollowIds.push_back(emitterIndex);
+			state.contactPoseDirty = true;
+		}
 	}
 
 	if (!state.building) return;
@@ -476,7 +511,24 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 		.inheritedVelocity = resolvedInheritedVel,
 		.sizeJitter = definition.sizeJitter, .sizeJitterRange = definition.sizeJitterRange,
 		.shapeOrientation = { shapeQuat.x, shapeQuat.y, shapeQuat.z, shapeQuat.w },
-		.velocityMode = static_cast<uint32_t>(definition.velocityMode) };
+		.velocityMode = static_cast<uint32_t>(definition.velocityMode),
+		.hostFollowWeight = 0.0f };
+	float3 safeFollowDelta{};
+	float effectiveFollowWeight = 0.0f;
+	if (definition.hostFollowWeight > 0.0f && stepDt > 1e-4f && hadPrevPos && !motion.discontinuous) {
+		const float3 rawDelta = origin - motion.effectivePrevPos;
+		const float lenSq = rawDelta.LengthSquared();
+		if (std::isfinite(lenSq) && lenSq <= definition.hostFollowMaxStep * definition.hostFollowMaxStep) {
+			safeFollowDelta = rawDelta;
+			effectiveFollowWeight = definition.hostFollowWeight;
+		}
+	}
+	const_cast<BirthInput&>(birth).hostFollowWeight = effectiveFollowWeight;
+	schedule.hostFollowVelWS = (stepDt > 1e-4f && effectiveFollowWeight > 0.0f) ?
+		Vec3{ safeFollowDelta.x / stepDt, safeFollowDelta.y / stepDt, safeFollowDelta.z / stepDt } :
+		Vec3{};
+	schedule.hostFollowWeight = effectiveFollowWeight;
+	schedule.hostFollowFalloff = definition.hostFollowFalloff;
 	input.forces = {
 		ToContact(emitter.gravity),
 		definition.drag,
@@ -485,7 +537,10 @@ void GPUParticles::AdvanceNativeContactEmitter(EmitterDefinition& definition, ui
 		definition.turbulenceFreq,
 		ToContact(frameWorldWind),
 		definition.windScale,
-		definition.effectiveAirDrag
+		definition.effectiveAirDrag,
+		ToContact(safeFollowDelta),
+		effectiveFollowWeight,
+		definition.hostFollowFalloff
 	};
 	uint32_t birthIndex = 0;
 	for (uint32_t i = 0; i < quota; ++i) {
@@ -592,6 +647,43 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 			rec.pendingBurstCount -= std::min(rec.pendingBurstCount, entry.schedule.manual);
 			state.published = true;
 			state.publishedSlots += quota;
+			if (state.dynamicContactMotion.size() < kMaxDynamicInstances)
+				state.dynamicContactMotion.resize(kMaxDynamicInstances);
+			if (slot < state.dynamicContactMotion.size()) {
+				state.dynamicContactMotion[slot].token = rec.token;
+				state.dynamicContactMotion[slot].prevOrigin = float3(entry.schedule.origin.x, entry.schedule.origin.y, entry.schedule.origin.z);
+				state.dynamicContactMotion[slot].nodeIdentity = entry.schedule.nodeIdentity;
+				state.dynamicContactMotion[slot].initialized = true;
+			}
+			if (entry.schedule.hostFollowWeight > 0.0f) {
+				const uint32_t simTableCapacity = staticCount + kMaxDynamicInstances;
+				if (instancePoseScratch.size() < simTableCapacity) {
+					GPUParticlesBatch::InstancePoseEntry defaultPose{};
+					defaultPose.curRot[3] = 1.0f;
+					defaultPose.prevRot[3] = 1.0f;
+					instancePoseScratch.resize(simTableCapacity, defaultPose);
+				}
+				const uint32_t gid = DynamicInstanceBase() + slot;
+				auto& pose = instancePoseScratch[gid];
+				pose.curPos[0] = entry.schedule.origin.x;
+				pose.curPos[1] = entry.schedule.origin.y;
+				pose.curPos[2] = entry.schedule.origin.z;
+				pose.curPos[3] = -1.0f;
+				pose.curRot[0] = entry.schedule.hostFollowVelWS.x;
+				pose.curRot[1] = entry.schedule.hostFollowVelWS.y;
+				pose.curRot[2] = entry.schedule.hostFollowVelWS.z;
+				pose.curRot[3] = entry.schedule.hostFollowWeight;
+				pose.prevPos[0] = entry.schedule.origin.x;
+				pose.prevPos[1] = entry.schedule.origin.y;
+				pose.prevPos[2] = entry.schedule.origin.z;
+				pose.prevPos[3] = 1.0f;
+				pose.prevRot[0] = entry.schedule.hostFollowFalloff;
+				pose.prevRot[1] = state.ready->dt;
+				pose.prevRot[2] = 0.0f;
+				pose.prevRot[3] = 0.0f;
+				state.publishedContactFollowIds.push_back(gid);
+				state.contactPoseDirty = true;
+			}
 		}
 	}
 
@@ -657,20 +749,31 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 		float3 resolvedDirection = def->direction;
 		float3 resolvedGravity = def->gravity;
 		GPUParticlesContact::Vec3 inheritedVelocity{};
+		const void* curNodeId = nullptr;
+		if (!ResolveDynamicHostPosition(rec, worldPos, nullptr, &curNodeId)) {
+			if (globalInstanceId < dynamicSimDataScratch.size()) {
+				const auto& sim = dynamicSimDataScratch[globalInstanceId];
+				worldPos = float3(sim.positionAndRadius[0], sim.positionAndRadius[1], sim.positionAndRadius[2]);
+			} else {
+				continue;
+			}
+		}
 		if (globalInstanceId < dynamicSimDataScratch.size()) {
 			const auto& sim = dynamicSimDataScratch[globalInstanceId];
-			worldPos = float3(sim.positionAndRadius[0], sim.positionAndRadius[1], sim.positionAndRadius[2]);
-			prevPos = float3(sim.prevPositionAndSpread[0], sim.prevPositionAndSpread[1], sim.prevPositionAndSpread[2]);
 			resolvedDirection = float3(sim.directionAndSpeedMin[0], sim.directionAndSpeedMin[1], sim.directionAndSpeedMin[2]);
 			resolvedGravity = float3(sim.gravityAndSpeedMax[0], sim.gravityAndSpeedMax[1], sim.gravityAndSpeedMax[2]);
 			inheritedVelocity = { sim.nativeBirthVelocity[0], sim.nativeBirthVelocity[1], sim.nativeBirthVelocity[2] };
-		} else if (!ResolveDynamicHostPosition(rec, worldPos)) {
-			continue;
-		} else {
-			prevPos = rec.hasLastWorldPos ? float3(rec.lastWorldPos[0], rec.lastWorldPos[1], rec.lastWorldPos[2]) : worldPos;
 		}
-
-		const float travelDistance = (worldPos - prevPos).Length();
+		if (state.dynamicContactMotion.size() < kMaxDynamicInstances)
+			state.dynamicContactMotion.resize(kMaxDynamicInstances);
+		auto& motionState = state.dynamicContactMotion[slot];
+		const bool hasMotionPrev = (motionState.token == rec.token && motionState.initialized);
+		const float3 rawPrevPos = hasMotionPrev ? motionState.prevOrigin : worldPos;
+		const HostMotionResult motion = EvaluateHostMotion(
+			worldPos, rawPrevPos, hasMotionPrev, stepDt,
+			curNodeId, motionState.nodeIdentity, float3{});
+		prevPos = motion.effectivePrevPos;
+		const float travelDistance = motion.travelDistance;
 		const float surfaceArea = def->spawnRateArea > 0.0f ? ResolveEmissionSurfaceArea(*def, presetIndex) : 0.0f;
 		const auto prevClock = rec.emissionClock;
 		uint32_t manualBursts = 0u;
@@ -690,6 +793,17 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 		const auto nextClock = rec.emissionClock;
 		rec.emissionClock = prevClock;
 
+		float3 safeFollowDelta{};
+		float effectiveFollowWeight = 0.0f;
+		if (def->hostFollowWeight > 0.0f && stepDt > 1e-4f && hasMotionPrev && !motion.discontinuous) {
+			const float3 rawDelta = worldPos - prevPos;
+			const float lenSq = rawDelta.LengthSquared();
+			if (std::isfinite(lenSq) && lenSq <= def->hostFollowMaxStep * def->hostFollowMaxStep) {
+				safeFollowDelta = rawDelta;
+				effectiveFollowWeight = def->hostFollowWeight;
+			}
+		}
+
 		Work::Input input{};
 		input.instanceToken = rec.token;
 		input.emitterIndex = globalInstanceId;
@@ -707,13 +821,22 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 			def->turbulenceFreq,
 			ToContact(frameWorldWind),
 			def->windScale,
-			def->effectiveAirDrag
+			def->effectiveAirDrag,
+			ToContact(safeFollowDelta),
+			effectiveFollowWeight,
+			def->hostFollowFalloff
 		};
 		input.schedule.accumulator = nextClock.accumulator;
 		input.schedule.timer = nextClock.burstTimer;
 		input.schedule.fired = nextClock.burstsFired;
 		input.schedule.manual = manualBursts;
 		input.schedule.origin = ToContact(worldPos);
+		input.schedule.nodeIdentity = curNodeId;
+		input.schedule.hostFollowVelWS = (stepDt > 1e-4f && effectiveFollowWeight > 0.0f) ?
+			Vec3{ safeFollowDelta.x / stepDt, safeFollowDelta.y / stepDt, safeFollowDelta.z / stepDt } :
+			Vec3{};
+		input.schedule.hostFollowWeight = effectiveFollowWeight;
+		input.schedule.hostFollowFalloff = def->hostFollowFalloff;
 		const auto saved = variant == 1u && globalInstanceId < crossSnapshot.size()
 			? crossSnapshot[globalInstanceId].baseOrientation
 			: (variant >= 2u && meshRuntime && globalInstanceId < meshRuntime->frameMetadata.size()
@@ -748,7 +871,8 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 			.sizeJitter = def->sizeJitter,
 			.sizeJitterRange = def->sizeJitterRange,
 			.shapeOrientation = dynShapeQuat,
-			.velocityMode = static_cast<uint32_t>(def->velocityMode)
+			.velocityMode = static_cast<uint32_t>(def->velocityMode),
+			.hostFollowWeight = effectiveFollowWeight
 		};
 
 		uint32_t birthIndex = 0;
@@ -762,8 +886,13 @@ void GPUParticles::AdvanceDynamicContactInstances(float, const GPUParticlesNativ
 		}
 		if (input.active)
 			state.building->inputs.push_back(std::move(input));
-		else
+		else {
 			rec.emissionClock = nextClock;
+			motionState.token = rec.token;
+			motionState.prevOrigin = worldPos;
+			motionState.nodeIdentity = curNodeId;
+			motionState.initialized = true;
+		}
 	}
 }
 
@@ -773,6 +902,40 @@ void GPUParticles::FinishNativeContactFrame()
 	const uint32_t totalContactSlots = TotalContactSlots();
 	if (totalContactSlots == 0 || !nativeContact) return;
 	auto& state = *nativeContact;
+	if (state.contactPoseDirty) {
+		const uint32_t simTableCapacity = static_cast<uint32_t>(emitters.size()) + kMaxDynamicInstances;
+		if (instancePoseScratch.size() < simTableCapacity) {
+			GPUParticlesBatch::InstancePoseEntry defaultPose{};
+			defaultPose.curRot[3] = 1.0f;
+			defaultPose.prevRot[3] = 1.0f;
+			instancePoseScratch.resize(simTableCapacity, defaultPose);
+		}
+		if (GPUParticlesBatch::EnsureDynamicStructuredBuffer<GPUParticlesBatch::InstancePoseEntry>(
+				instancePoseBuffer, instancePoseCapacity, simTableCapacity, "GPUParticles::InstancePoses")) {
+			GPUParticlesBatch::UploadDynamicStructuredBuffer<GPUParticlesBatch::InstancePoseEntry>(
+				*instancePoseBuffer, std::span<const GPUParticlesBatch::InstancePoseEntry>(instancePoseScratch),
+				GPUParticlesBatch::DynamicTailPolicy::ZeroUnused);
+		}
+		state.lastPublishedContactFollowIds = std::move(state.publishedContactFollowIds);
+		state.publishedContactFollowIds.clear();
+		state.contactPosePublishedLastFrame = true;
+		state.contactPoseDirty = false;
+	} else if (state.contactPosePublishedLastFrame && !poseTableUploadedThisFrame) {
+		GPUParticlesBatch::InstancePoseEntry defaultPose{};
+		defaultPose.curRot[3] = 1.0f;
+		defaultPose.prevRot[3] = 1.0f;
+		for (uint32_t id : state.lastPublishedContactFollowIds) {
+			if (id < instancePoseScratch.size())
+				instancePoseScratch[id] = defaultPose;
+		}
+		if (instancePoseBuffer && !instancePoseScratch.empty()) {
+			GPUParticlesBatch::UploadDynamicStructuredBuffer<GPUParticlesBatch::InstancePoseEntry>(
+				*instancePoseBuffer, std::span<const GPUParticlesBatch::InstancePoseEntry>(instancePoseScratch),
+				GPUParticlesBatch::DynamicTailPolicy::ZeroUnused);
+		}
+		state.lastPublishedContactFollowIds.clear();
+		state.contactPosePublishedLastFrame = false;
+	}
 	for (uint32_t v = 0u; v < static_cast<uint32_t>(state.pendingPublishSpans.size()); ++v) {
 		auto& spans = state.pendingPublishSpans[v];
 		if (!spans.empty()) {

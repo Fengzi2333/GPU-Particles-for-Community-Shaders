@@ -1887,6 +1887,32 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 			}
 		}
 	}
+	{
+		const float rawWeight = GetIniFloat(ini, "Emitter", "HostFollowWeight", 0.0f);
+		if (!std::isfinite(rawWeight) || rawWeight < 0.0f || rawWeight > 1.0f) {
+			logger::warn("[GPU Particles] Emitter '{}': invalid [Emitter] HostFollowWeight={} (expected [0.0, 1.0]); using 0.0",
+				parsed.name, rawWeight);
+			parsed.hostFollowWeight = 0.0f;
+		} else {
+			parsed.hostFollowWeight = rawWeight;
+		}
+		const float rawFalloff = GetIniFloat(ini, "Emitter", "HostFollowFalloff", 0.0f);
+		if (!std::isfinite(rawFalloff) || rawFalloff < 0.0f || rawFalloff > 8.0f) {
+			logger::warn("[GPU Particles] Emitter '{}': invalid [Emitter] HostFollowFalloff={} (expected [0.0, 8.0]); using 0.0",
+				parsed.name, rawFalloff);
+			parsed.hostFollowFalloff = 0.0f;
+		} else {
+			parsed.hostFollowFalloff = rawFalloff;
+		}
+		const float rawMaxStep = GetIniFloat(ini, "Emitter", "HostFollowMaxStep", 256.0f);
+		if (!std::isfinite(rawMaxStep) || rawMaxStep < 1.0f || rawMaxStep > 512.0f) {
+			logger::warn("[GPU Particles] Emitter '{}': invalid [Emitter] HostFollowMaxStep={} (expected [1.0, 512.0]); using 256.0",
+				parsed.name, rawMaxStep);
+			parsed.hostFollowMaxStep = 256.0f;
+		} else {
+			parsed.hostFollowMaxStep = rawMaxStep;
+		}
+	}
 	const auto contact = GPUParticlesContact::Parse(
 		ini.GetValue("Collision", "Mode"),
 		ini.GetValue("Collision", "Restitution"),
@@ -2397,6 +2423,22 @@ bool GPUParticles::LoadEmitterIni(const std::filesystem::path& a_path, EmitterDe
 			logger::warn("[GPU Particles] Emitter '{}': [Emitter] SimulationSpace = Local is unsupported with Scene MeshEmission; falling back to World.", parsed.name);
 			parsed.simulationSpace = EmitterDefinition::SimulationSpace::World;
 		}
+	}
+	if (parsed.hostFollowWeight > 0.0f) {
+		if (parsed.simulationSpace == EmitterDefinition::SimulationSpace::Local) {
+			logger::warn("[GPU Particles] Emitter '{}': [Emitter] HostFollowWeight is unsupported with SimulationSpace = Local; disabling HostFollowWeight.", parsed.name);
+			parsed.hostFollowWeight = 0.0f;
+		} else if (parsed.renderMode == RenderMode::Ribbon && parsed.ribbon.source == GPUParticlesRibbon::SourceKind::SourceHistory) {
+			logger::warn("[GPU Particles] Emitter '{}': [Emitter] HostFollowWeight is unsupported on SourceHistory Ribbon; disabling HostFollowWeight.", parsed.name);
+			parsed.hostFollowWeight = 0.0f;
+		} else if (parsed.shape.type == ShapeType::Mesh && parsed.shape.meshSource == MeshShapeSource::Scene) {
+			logger::warn("[GPU Particles] Emitter '{}': [Emitter] HostFollowWeight is unsupported with Scene MeshEmission; disabling HostFollowWeight.", parsed.name);
+			parsed.hostFollowWeight = 0.0f;
+		}
+	}
+	if (parsed.renderMode == RenderMode::Ribbon && parsed.ribbon.source == GPUParticlesRibbon::SourceKind::SourceHistory && parsed.sceneLight.emitLight) {
+		logger::warn("[GPU Particles] Emitter '{}': [Lighting] EmitLight = true is unsupported on SourceHistory Ribbon (0 main-pool quota); disabling EmitLight.", parsed.name);
+		parsed.sceneLight.emitLight = false;
 	}
 
 	logger::info("[GPU Particles] Emitter '{}' ({} particles) loaded from '{}'", parsed.name, parsed.maxParticles, a_path.filename().string());
@@ -7684,6 +7726,12 @@ void GPUParticles::SynchronizePausedSources()
 			rec.hasPrevHostRotation = true;
 		}
 	}
+	if (nativeContact) {
+		for (auto& motion : nativeContact->dynamicContactMotion) {
+			motion.initialized = false;
+			motion.nodeIdentity = nullptr;
+		}
+	}
 }
 
 RE::ObjectRefHandle GPUParticles::NativeEmitterSource(const EmitterDefinition& definition) const
@@ -8369,6 +8417,7 @@ void GPUParticles::EnsureUpdatedForFrame(GPUParticlesFrame::Phase a_phase)
 	if (meshSunShadow) meshSunShadow->capture.Poll(globals::d3d::context, state->frameCount);
 	if (!frameLifecycle.TryBegin(state->frameCount, a_phase))
 		return;
+	poseTableUploadedThisFrame = false;
 	// Consume the GUI pulse once even if the late display entry rejects this frame.
 	updatePanelVisible = globals::menu && globals::menu->IsEnabled && diagnosticsPanelVisible;
 	diagnosticsPanelVisible = false;

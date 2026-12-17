@@ -48,6 +48,9 @@ namespace GPUParticlesContact
 		Vec3 worldWind{};
 		float windScale = 0.0f;
 		float airDrag = 0.0f;
+		Vec3 hostFollowDelta{};
+		float hostFollowWeight = 0.0f;
+		float hostFollowFalloff = 0.0f;
 	};
 
 	struct Particle
@@ -97,6 +100,7 @@ namespace GPUParticlesContact
 		float sizeJitterRange = 0.25f;
 		std::array<float, 4> shapeOrientation{ 0.0f, 0.0f, 0.0f, 0.0f };
 		uint32_t velocityMode = 0u;
+		float hostFollowWeight = 0.0f;
 	};
 
 	enum class QueryKind { Unknown, Miss, Hit };
@@ -426,6 +430,7 @@ namespace GPUParticlesContact
 			       std::isfinite(input.radius) && input.radius >= 0 && std::isfinite(input.height) && input.height >= 0 &&
 			       std::isfinite(input.jitter) && input.jitter >= 0 && std::isfinite(input.surfaceBias) && std::isfinite(input.spread) &&
 			       std::isfinite(input.speedMin) && std::isfinite(input.speedMax) && std::isfinite(input.lifeMin) && std::isfinite(input.lifeMax) &&
+			       std::isfinite(input.hostFollowWeight) && input.hostFollowWeight >= 0.0f && input.hostFollowWeight <= 1.0f &&
 			       input.points.size() <= (std::numeric_limits<uint32_t>::max)();
 		}
 
@@ -460,6 +465,27 @@ namespace GPUParticlesContact
 			// If the bias rounded back onto/inside the face, do not publish a stuck particle.
 			next.position = position;
 			next.velocity = velocity;
+			return true;
+		}
+
+		[[nodiscard]] inline bool PushOutside(Particle& next, Vec3 from, const Query& hit, double lengthSquared) noexcept
+		{
+			const double inverseLength = 1.0 / std::sqrt(lengthSquared);
+			Vec3 position;
+			double separation = 0.0;
+			const auto axis = [&](float start, float end, float normal, float& newPosition) noexcept {
+				const double unit = normal * inverseLength;
+				const double contact = std::lerp(static_cast<double>(start), static_cast<double>(end), static_cast<double>(hit.fraction));
+				if (!StoreFinite(contact + unit * kSurfaceOffset, newPosition))
+					return false;
+				separation += (newPosition - contact) * unit;
+				return true;
+			};
+			if (!axis(from.x, next.position.x, hit.normal.x, position.x) ||
+				!axis(from.y, next.position.y, hit.normal.y, position.y) ||
+				!axis(from.z, next.position.z, hit.normal.z, position.z) || separation <= 0.0)
+				return false;
+			next.position = position;
 			return true;
 		}
 	}
@@ -507,7 +533,10 @@ namespace GPUParticlesContact
 		uint32_t seed = birthSeed;
 		Particle particle;
 		// The shape sampler takes a copy of the seed, separate from the motion/appearance stream.
-		const Vec3 worldOrigin = detail::Lerp(input.previousOrigin, input.origin, fraction);
+		const Vec3 emitEnd = (input.hostFollowWeight > 0.0f) ?
+			detail::Lerp(input.previousOrigin, input.origin, 1.0f - input.hostFollowWeight) :
+			input.origin;
+		const Vec3 worldOrigin = detail::Lerp(input.previousOrigin, emitEnd, fraction);
 		Vec3 shapeNormalWS{ 0.0f, 0.0f, 1.0f };
 		const Vec3 worldOffset = detail::SampleShapeWithNormal(input, seed, spawnIndex, shapeNormalWS);
 		particle.position = detail::Add(worldOrigin, worldOffset);
@@ -637,6 +666,7 @@ namespace GPUParticlesContact
 			!std::isfinite(forces.drag) || !std::isfinite(forces.axialAccel) ||
 			!std::isfinite(forces.turbulenceStrength) || !std::isfinite(forces.turbulenceFreq) ||
 			!detail::Finite(forces.worldWind) || !std::isfinite(forces.windScale) || !std::isfinite(forces.airDrag) ||
+			!detail::Finite(forces.hostFollowDelta) || !std::isfinite(forces.hostFollowWeight) || !std::isfinite(forces.hostFollowFalloff) ||
 			(config.mode != Mode::Off && config.mode != Mode::Bounce && config.mode != Mode::Kill) ||
 			!detail::UnitInterval(config.restitution) || !detail::UnitInterval(config.tangentialDamping))
 			return dead(StepResult::Dead);
@@ -663,7 +693,15 @@ namespace GPUParticlesContact
 			const float decay = std::exp(-airDrag * dt);
 			next.velocity = detail::Add(targetWind, detail::Scale(detail::Add(next.velocity, detail::Scale(targetWind, -1.0f)), decay));
 		}
-		next.position = detail::Add(particle.position, detail::Scale(next.velocity, dt));
+		Vec3 followDelta{};
+		if (forces.hostFollowWeight > 0.0f) {
+			const float u = std::clamp(std::max(particle.life, 0.0f) / std::max(particle.maxLife, 1e-5f), 0.0f, 1.0f);
+			const float w = (forces.hostFollowFalloff > 0.0f) ?
+				(forces.hostFollowWeight * std::pow(std::max(1.0f - u, 0.0f), forces.hostFollowFalloff)) :
+				forces.hostFollowWeight;
+			followDelta = detail::Scale(forces.hostFollowDelta, w);
+		}
+		next.position = detail::Add(particle.position, detail::Add(followDelta, detail::Scale(next.velocity, dt)));
 		next.life = particle.life + dt;
 		if (!detail::Finite(next.velocity) || !detail::Finite(next.position) || !std::isfinite(next.life)) return dead(StepResult::Dead);
 
@@ -692,9 +730,13 @@ namespace GPUParticlesContact
 		                                 (static_cast<double>(to.y) - from.y) * hit.normal.y +
 		                                 (static_cast<double>(to.z) - from.z) * hit.normal.z;
 		const double approach = detail::Dot(next.velocity, hit.normal);
-		if (segmentProjection >= 0.0 || approach >= 0.0) return commit(StepResult::Miss);
+		if (segmentProjection >= 0.0) return commit(StepResult::Miss);
 		if (config.mode == Mode::Kill) return dead(StepResult::Kill);
-		if (!detail::Reflect(next, from, hit, config, lengthSquared, approach)) return dead(StepResult::Dead);
+		if (approach < 0.0) {
+			if (!detail::Reflect(next, from, hit, config, lengthSquared, approach)) return dead(StepResult::Dead);
+		} else {
+			if (!detail::PushOutside(next, from, hit, lengthSquared)) return dead(StepResult::Dead);
+		}
 		return commit(StepResult::Bounce);
 	}
 }

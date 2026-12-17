@@ -20,6 +20,7 @@ MeshRenderOutput MeshCopyLegacy(VSOutput value)
     result.screenUV=value.screenUV; result.positionWS=value.positionWS; result.cameraWS=value.cameraWS;
     result.viewPos=value.viewPos; result.emitterIndex=value.emitterIndex; result.particleCenterWS=value.particleCenterWS;
     result.pointLighting=value.pointLighting; result.motionVelocityWS=value.motionVelocityWS;
+    result.surfaceNormalWS=value.surfaceNormalWS;
 #ifdef GPUPARTICLES_RIBBON_RENDER
     result.ribbonTile=value.ribbonTile;
 #endif
@@ -100,6 +101,8 @@ MeshRenderOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_Instance
         particleCenterWS = GPUParticles_TransformPointToWorld(particle.position, meshPose);
         orientation = normalize(GPUParticles_PoseQuatMul(meshPose.curRot, orientation));
         motionVelocityWS = GPUParticles_LocalMotionVelocityWS(particle.position, particle.velocity, meshPose, GPUParticles_DeltaTimeAndTime.x);
+    } else {
+        motionVelocityWS += GPUParticles_WorldFollowMotionVelocityWS(particle.life, particle.maxLife, particle.emitterIndex, GPUParticles_InstancePoses);
     }
     MeshTriangles.GetDimensions(count,stride);
     uint meshFaceIndex=draw.x+reference.y;

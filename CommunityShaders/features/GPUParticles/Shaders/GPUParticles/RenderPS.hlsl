@@ -79,7 +79,7 @@ float3 GPUParticles_ApplyProxyDirWrap(float3 irradiance, float4 dirSample, float
 	return irradiance * lerp(1.0f, hemi, saturate(dirWrap) * saturate(dirSample.w));
 }
 
-float3 GPUParticles_EvaluateProxyPointLighting(float3 samplePosWS, float3 cameraWS, float2 particleUV, EmitterRenderData renderData, float rawDirWrap)
+float3 GPUParticles_EvaluateProxyPointLighting(float3 samplePosWS, float3 cameraWS, float2 particleUV, float4 surfaceNormalWS, EmitterRenderData renderData, float rawDirWrap)
 {
 	uint proxyFlags = GPUParticles_ProxyInfo.w;
 	if ((proxyFlags & (1u | 2u | 16u)) == 0u || !all(isfinite(samplePosWS)))
@@ -87,15 +87,28 @@ float3 GPUParticles_EvaluateProxyPointLighting(float3 samplePosWS, float3 camera
 
 	float dirWrap = saturate(rawDirWrap);
 	float3 sphereN = float3(0.0f, 0.0f, 1.0f);
-	if (dirWrap > 1e-4f) {
+	if (surfaceNormalWS.w < -0.5f) {
+		dirWrap = 0.0f;
+	} else if (dirWrap > 1e-4f) {
 		float3 viewDir = cameraWS - samplePosWS;
-		float viewLenSq = dot(viewDir, viewDir);
-		float3 facingN = (viewLenSq > 1e-8f) ? (viewDir * rsqrt(viewLenSq)) : float3(0.0f, 0.0f, 1.0f);
-		float3 refAxis = abs(facingN.z) < 0.99f ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f, 1.0f, 0.0f);
-		float3 rightAxis = normalize(cross(refAxis, facingN));
-		float3 upAxis = cross(facingN, rightAxis);
-		float2 centeredUV = particleUV * 2.0f - 1.0f;
-		sphereN = normalize(facingN * sqrt(max(0.04f, 1.0f - saturate(dot(centeredUV, centeredUV)))) + rightAxis * centeredUV.x + upAxis * centeredUV.y);
+		if (surfaceNormalWS.w > 0.5f) {
+			float nLenSq = dot(surfaceNormalWS.xyz, surfaceNormalWS.xyz);
+			if (all(isfinite(surfaceNormalWS.xyz)) && nLenSq > 1e-8f) {
+				sphereN = surfaceNormalWS.xyz * rsqrt(nLenSq);
+				if (dot(sphereN, viewDir) < 0.0f)
+					sphereN = -sphereN;
+			} else {
+				dirWrap = 0.0f;
+			}
+		} else {
+			float viewLenSq = dot(viewDir, viewDir);
+			float3 facingN = (viewLenSq > 1e-8f) ? (viewDir * rsqrt(viewLenSq)) : float3(0.0f, 0.0f, 1.0f);
+			float3 refAxis = abs(facingN.z) < 0.99f ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f, 1.0f, 0.0f);
+			float3 rightAxis = normalize(cross(refAxis, facingN));
+			float3 upAxis = cross(facingN, rightAxis);
+			float2 centeredUV = particleUV * 2.0f - 1.0f;
+			sphereN = normalize(facingN * sqrt(max(0.04f, 1.0f - saturate(dot(centeredUV, centeredUV)))) + rightAxis * centeredUV.x + upAxis * centeredUV.y);
+		}
 	}
 
 	uint localSlotPlusOne = GPUParticles_DecodeLocalAtlasSlotPlusOne(renderData.lightParams.z);
@@ -389,6 +402,7 @@ struct PSInput
 #else
 	nointerpolation float3 pointLighting : TEXCOORD7;
 #endif
+	float4 surfaceNormalWS : TEXCOORD15;
 #ifdef GPUPARTICLES_SPRITE_MOTION
 	float3 motionVelocityWS : TEXCOORD14;
 #endif
@@ -631,15 +645,9 @@ float4 GPUParticles_ShadeSprite(PSInput input)
 		float3 debugRgb = 0.0f.xxx;
 		if (proxyDebugMode == 1u) {
 			if (renderData.lightParams.x > 0.0f) {
-#ifdef GPUPARTICLES_CROSS_BILLBOARD
-				const float effectiveDirWrap = 0.0f;
-#elif defined(GPUPARTICLES_RIBBON_RENDER)
-				const float effectiveDirWrap = (input.ribbonTile != 0u) ? 0.0f : renderData.materialParams.w;
-#else
 				const float effectiveDirWrap = renderData.materialParams.w;
-#endif
 				const float3 proxyPointLighting = GPUParticles_EvaluateProxyPointLighting(
-					input.positionWS, input.cameraWS, input.uv, renderData, effectiveDirWrap);
+					input.positionWS, input.cameraWS, input.uv, input.surfaceNormalWS, renderData, effectiveDirWrap);
 				debugRgb = max(0.0f.xxx, input.pointLighting + proxyPointLighting);
 			}
 		} else if (proxyDebugMode == 2u) {
@@ -657,15 +665,9 @@ float4 GPUParticles_ShadeSprite(PSInput input)
 	} else if (!stageDiagActive && renderData.lightParams.x > 0.0f) {
 		const ParticleLightingTerms lightingTerms = GPUParticles_GatherLightingTerms(
 			input.particleCenterWS, input.cameraWS, input.positionCS.xy, renderData.lightParams.y);
-#ifdef GPUPARTICLES_CROSS_BILLBOARD
-		const float effectiveDirWrap = 0.0f;
-#elif defined(GPUPARTICLES_RIBBON_RENDER)
-		const float effectiveDirWrap = (input.ribbonTile != 0u) ? 0.0f : renderData.materialParams.w;
-#else
 		const float effectiveDirWrap = renderData.materialParams.w;
-#endif
 		const float3 proxyPointLighting = GPUParticles_EvaluateProxyPointLighting(
-			input.positionWS, input.cameraWS, input.uv, renderData, effectiveDirWrap);
+			input.positionWS, input.cameraWS, input.uv, input.surfaceNormalWS, renderData, effectiveDirWrap);
 		lightingFactor = GPUParticles_LightingFactor(lightingTerms, input.pointLighting + proxyPointLighting);
 	}
 	// The ONLY shipping compose: source resolution, lighting, independent emission, coverage.

@@ -617,6 +617,181 @@ int main()
 		assert(batch.Count(*tMod, 0x2002u) == 1u);
 	}
 
+	// 8. P5 World-Space Delta Follow (HostFollow): frame-rate independence, Path/Point birth pre-comp,
+	//    GPU/CPU parity, lateral wall-push (PushOutside) & T2 WorldFollowMotionVelocityWS
+	{
+		// 8a. Frame-rate independence & GPU vs CPU parity (10x0.016s vs 2x0.08s, w0=0.8, k=1.5)
+		auto runGpuSteps = [&](uint32_t steps, float dt, float w0, float k, float hostVx, float initLife) -> float {
+			ParticleData p{};
+			p.life = initLife;
+			p.maxLife = 2.0f;
+			p.size = 1.0f;
+			p.emitterIndex = 0u;
+			InstanceSimData inst{};
+			inst.slotParams[0] = 0u; inst.slotParams[1] = 1u; inst.slotParams[2] = 0u; inst.slotParams[3] = 0u;
+			inst.overrides[2] = 1.0f;
+			inst.forceParams2[2] = k;
+			inst.hostFollowDeltaAndWeight[0] = hostVx * dt;
+			inst.hostFollowDeltaAndWeight[3] = w0;
+			ActiveSlabChunk slab{ 0u, 0u };
+			uint32_t dc = 0u;
+
+			ComPtr<ID3D11Buffer> gpBuf, gpStage, giBuf, gsBuf, gdcBuf, gdcStage;
+			ComPtr<ID3D11ShaderResourceView> gpSrv, giSrv, gsSrv, gdcSrv;
+			ComPtr<ID3D11UnorderedAccessView> gpUav, gdcUav, unusedUav;
+			makeBuf(sizeof(ParticleData), 1u, &p, true, gpBuf, gpSrv, gpUav, gpStage);
+			makeBuf(sizeof(InstanceSimData), 1u, &inst, false, giBuf, giSrv, unusedUav, pStage);
+			makeBuf(sizeof(ActiveSlabChunk), 1u, &slab, false, gsBuf, gsSrv, unusedUav, pStage);
+			makeBuf(sizeof(uint32_t), 1u, &dc, true, gdcBuf, gdcSrv, gdcUav, gdcStage);
+
+			SimulateBatchedCB cb{ dt, 1u, 0u, 0.0f };
+			ComPtr<ID3D11Buffer> cbBuf = makeCB(sizeof(SimulateBatchedCB), &cb);
+			ID3D11Buffer* cbs[1] = { cbBuf.Get() };
+			ID3D11ShaderResourceView* srvs[6] = { giSrv.Get(), gsSrv.Get(), nullptr, nullptr, nullptr, nullptr };
+			ID3D11UnorderedAccessView* uavs[3] = { gpUav.Get(), dUav.Get(), gdcUav.Get() };
+			for (uint32_t s = 0; s < steps; ++s) {
+				context->CSSetShader(simCS.Get(), nullptr, 0);
+				context->CSSetConstantBuffers(0, 1, cbs);
+				context->CSSetShaderResources(0, 6, srvs);
+				context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+				context->Dispatch(1u, 1u, 1u);
+			}
+			ID3D11UnorderedAccessView* nullU3[3]{};
+			ID3D11ShaderResourceView* nullS6[6]{};
+			context->CSSetUnorderedAccessViews(0, 3, nullU3, nullptr);
+			context->CSSetShaderResources(0, 6, nullS6);
+			context->CopyResource(gpStage.Get(), gpBuf.Get());
+			D3D11_MAPPED_SUBRESOURCE m{};
+			CheckHR(context->Map(gpStage.Get(), 0, D3D11_MAP_READ, 0, &m), "MapP5");
+			const float outX = static_cast<const ParticleData*>(m.pData)->position[0];
+			context->Unmap(gpStage.Get(), 0);
+			return outX;
+		};
+
+		const float gpuFine = runGpuSteps(10u, 0.016f, 0.8f, 1.5f, 100.0f, 0.0f);
+		const float gpuCoarse = runGpuSteps(2u, 0.08f, 0.8f, 1.5f, 100.0f, 0.0f);
+		// Fine (10 steps) vs Coarse (2 steps) converge to same integral within discrete Euler step width
+		assert(std::fabs(gpuFine - gpuCoarse) < 0.8f);
+		// Same-dt GPU vs CPU parity < 1e-3
+		GPUParticlesContact::Row cpuRow{};
+		cpuRow.particle.maxLife = 2.0f;
+		cpuRow.particle.size = 1.0f;
+		GPUParticlesContact::Forces cpuForces{};
+		cpuForces.hostFollowDelta = { 100.0f * 0.016f, 0.0f, 0.0f };
+		cpuForces.hostFollowWeight = 0.8f;
+		cpuForces.hostFollowFalloff = 1.5f;
+		GPUParticlesContact::Config cpuCfg{};
+		for (uint32_t s = 0; s < 10u; ++s) {
+			GPUParticlesContact::Step(cpuRow, cpuCfg, cpuForces, 0.016f, 0.0f, [](GPUParticlesContact::Vec3, GPUParticlesContact::Vec3) {
+				return GPUParticlesContact::Query{ GPUParticlesContact::QueryKind::Miss, 0.0f, {} };
+			});
+		}
+		assert(std::fabs(gpuFine - cpuRow.particle.position.x) < 1e-3f);
+
+		// 8b. Birth pre-compensation (Path & Point, w0=1.0, k=0 -> exact convergence to curPos=10)
+		GPUParticlesContact::BirthInput bIn{};
+		bIn.previousOrigin = { 0.0f, 0.0f, 0.0f };
+		bIn.origin = { 10.0f, 0.0f, 0.0f };
+		bIn.direction = { 0.0f, 0.0f, 1.0f };
+		bIn.lifeMin = 1.0f; bIn.lifeMax = 1.0f;
+		bIn.hostFollowWeight = 1.0f;
+		GPUParticlesContact::Forces bForces{};
+		bForces.hostFollowDelta = { 10.0f, 0.0f, 0.0f };
+		bForces.hostFollowWeight = 1.0f;
+		bForces.hostFollowFalloff = 0.0f;
+		// Path mode (pointBurstCount=0)
+		auto pathRow = GPUParticlesContact::Birth(bIn, 0u, 0u, 1u, 0u, 4u, 0.1f, 0u, 1.0f);
+		GPUParticlesContact::Step(pathRow, cpuCfg, bForces, 0.1f, 0.0f, [](GPUParticlesContact::Vec3, GPUParticlesContact::Vec3) {
+			return GPUParticlesContact::Query{ GPUParticlesContact::QueryKind::Miss, 0.0f, {} };
+		});
+		assert(std::fabs(pathRow.particle.position.x - 10.0f) < 1e-3f);
+		// Point mode (pointBurstCount=4, burstTime=0.5)
+		auto pointRow = GPUParticlesContact::Birth(bIn, 0u, 0u, 1u, 0u, 4u, 0.1f, 4u, 0.5f);
+		GPUParticlesContact::Step(pointRow, cpuCfg, bForces, 0.1f, 0.0f, [](GPUParticlesContact::Vec3, GPUParticlesContact::Vec3) {
+			return GPUParticlesContact::Query{ GPUParticlesContact::QueryKind::Miss, 0.0f, {} };
+		});
+		assert(std::fabs(pointRow.particle.position.x - 10.0f) < 1e-3f);
+		// k > 0 (k=2.0) within 5% birth age jitter tolerance
+		bForces.hostFollowFalloff = 2.0f;
+		auto falloffRow = GPUParticlesContact::Birth(bIn, 0u, 0u, 1u, 0u, 4u, 0.1f, 4u, 0.5f);
+		GPUParticlesContact::Step(falloffRow, cpuCfg, bForces, 0.1f, 0.0f, [](GPUParticlesContact::Vec3, GPUParticlesContact::Vec3) {
+			return GPUParticlesContact::Query{ GPUParticlesContact::QueryKind::Miss, 0.0f, {} };
+		});
+		assert(falloffRow.particle.position.x <= 10.0f + 1e-3f && falloffRow.particle.position.x >= 9.0f - 1e-3f);
+
+		// 8c. Lateral wall push (PushOutside): rising particle pushed into wall at x=10 stays < 10, velocity untouched
+		GPUParticlesContact::Row wallRow{};
+		wallRow.particle.position = { 9.0f, 0.0f, 0.0f };
+		wallRow.particle.velocity = { 0.0f, 0.0f, 50.0f };
+		wallRow.particle.maxLife = 2.0f;
+		wallRow.particle.size = 1.0f;
+		GPUParticlesContact::Config wallCfg{};
+		wallCfg.mode = GPUParticlesContact::Mode::Bounce;
+		wallCfg.restitution = 0.5f;
+		wallCfg.tangentialDamping = 0.25f;
+		GPUParticlesContact::Forces wallForces{};
+		wallForces.hostFollowDelta = { 5.0f, 0.0f, 0.0f };
+		wallForces.hostFollowWeight = 1.0f;
+		const auto wallRes = GPUParticlesContact::Step(wallRow, wallCfg, wallForces, 0.1f, 0.0f, [](GPUParticlesContact::Vec3 from, GPUParticlesContact::Vec3 to) {
+			assert(to.x > from.x);
+			const float frac = (10.0f - from.x) / (to.x - from.x);
+			return GPUParticlesContact::Query{ GPUParticlesContact::QueryKind::Hit, frac, { -1.0f, 0.0f, 0.0f } };
+		});
+		assert(wallRes == GPUParticlesContact::StepResult::Bounce);
+		assert(wallRow.particle.position.x < 10.0f);
+		assert(std::fabs(wallRow.particle.velocity.x) < 1e-5f && std::fabs(wallRow.particle.velocity.z - 50.0f) < 1e-5f);
+
+		// 8d. T2 WorldFollowMotionVelocityWS HLSL helper check
+		const std::string poseProbeSrc = R"(
+#include "InstancePose.hlsli"
+StructuredBuffer<GPUParticles_InstancePose> Poses : register(t0);
+RWStructuredBuffer<float4> OutVel : register(u0);
+[numthreads(3, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	float3 v = GPUParticles_WorldFollowMotionVelocityWS(0.2f, 2.0f, id.x, Poses);
+	OutVel[id.x] = float4(v, 0.0f);
+}
+)";
+		ComPtr<ID3DBlob> poseCsBlob, poseErrBlob;
+		CheckHR(D3DCompile(poseProbeSrc.data(), poseProbeSrc.size(),
+				"../../../features/GPUParticles/Shaders/GPUParticles/InstancePoseProbe.hlsl",
+				nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, "main", "cs_5_0", 0, 0, &poseCsBlob, &poseErrBlob),
+			"CompilePoseCS");
+		ComPtr<ID3D11ComputeShader> poseCs;
+		CheckHR(device->CreateComputeShader(poseCsBlob->GetBufferPointer(), poseCsBlob->GetBufferSize(), nullptr, &poseCs), "CreatePoseCS");
+		std::array<GPUParticlesBatch::InstancePoseEntry, 3> poseEntries{};
+		poseEntries[0].curPos[3] = 0.0f; poseEntries[0].curRot[3] = 1.0f; // Plain World
+		poseEntries[1].curPos[3] = 1.0f; poseEntries[1].curRot[0] = 50.0f; poseEntries[1].curRot[3] = 1.0f; // Local
+		poseEntries[2].curPos[3] = -1.0f; // HostFollow (w0=1.0, k=0, v=(120, -30, 0))
+		poseEntries[2].curRot[0] = 120.0f; poseEntries[2].curRot[1] = -30.0f; poseEntries[2].curRot[2] = 0.0f; poseEntries[2].curRot[3] = 1.0f;
+		poseEntries[2].prevRot[0] = 0.0f; poseEntries[2].prevRot[1] = 0.016f;
+		ComPtr<ID3D11Buffer> peBuf, ovBuf, ovStage;
+		ComPtr<ID3D11ShaderResourceView> peSrv, ovSrv;
+		ComPtr<ID3D11UnorderedAccessView> ovUav, peUnusedUav;
+		std::array<float, 12> zeros{};
+		makeBuf(sizeof(GPUParticlesBatch::InstancePoseEntry), 3u, poseEntries.data(), false, peBuf, peSrv, peUnusedUav, pStage);
+		makeBuf(16u, 3u, zeros.data(), true, ovBuf, ovSrv, ovUav, ovStage);
+		ID3D11ShaderResourceView* peSrvs[1] = { peSrv.Get() };
+		ID3D11UnorderedAccessView* ovUavs[1] = { ovUav.Get() };
+		context->CSSetShader(poseCs.Get(), nullptr, 0);
+		context->CSSetShaderResources(0, 1, peSrvs);
+		context->CSSetUnorderedAccessViews(0, 1, ovUavs, nullptr);
+		context->Dispatch(1u, 1u, 1u);
+		ID3D11UnorderedAccessView* nullU1[1]{};
+		ID3D11ShaderResourceView* nullS1[1]{};
+		context->CSSetUnorderedAccessViews(0, 1, nullU1, nullptr);
+		context->CSSetShaderResources(0, 1, nullS1);
+		context->CopyResource(ovStage.Get(), ovBuf.Get());
+		D3D11_MAPPED_SUBRESOURCE mOV{};
+		CheckHR(context->Map(ovStage.Get(), 0, D3D11_MAP_READ, 0, &mOV), "MapOV");
+		const auto* ovPtr = static_cast<const float*>(mOV.pData);
+		assert(std::fabs(ovPtr[0]) < 1e-5f && std::fabs(ovPtr[1]) < 1e-5f && std::fabs(ovPtr[2]) < 1e-5f);
+		assert(std::fabs(ovPtr[4]) < 1e-5f && std::fabs(ovPtr[5]) < 1e-5f && std::fabs(ovPtr[6]) < 1e-5f);
+		assert(std::fabs(ovPtr[8] - 120.0f) < 1e-3f && std::fabs(ovPtr[9] + 30.0f) < 1e-3f && std::fabs(ovPtr[10]) < 1e-5f);
+		context->Unmap(ovStage.Get(), 0);
+	}
+
 	std::printf("BATCHED_FASTPATH_WARP_PROBE=PASS\n");
 	return 0;
 }

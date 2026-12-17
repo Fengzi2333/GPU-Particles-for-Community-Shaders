@@ -58,6 +58,8 @@ bool RibbonEndpointValid(RibbonEndpoint endpoint, uint dense)
 void RibbonEdge(uint index, RibbonEndpoint endpoint, RibbonEmitterData config, EmitterRenderData material, out float3 offset, out float4 color
 #ifdef GPUPARTICLES_TRANSMITTANCE_SURFACE_VS
 , out bool valid
+#else
+, out float3 outTangent, out float3 outSide
 #endif
 )
 {
@@ -102,6 +104,9 @@ void RibbonEdge(uint index, RibbonEndpoint endpoint, RibbonEmitterData config, E
  offset=side*(.5*width*multiplier);
 #ifdef GPUPARTICLES_TRANSMITTANCE_SURFACE_VS
  valid=valid && all(isfinite(offset)) && isfinite(color.a);
+#else
+ outTangent=tangent;
+ outSide=side;
 #endif
 }
 // An explicitly initialized out result avoids FXC's multi-return struct phi/undef diagnostic.
@@ -150,8 +155,9 @@ void RibbonRenderPrepared(uint vertexID,uint segmentIndex,uint plane,out VSOutpu
  RibbonEdge(segment.endpointB,b,config,material,offsetB,colorB,validB);
  if(!validA || !validB) return;
 #else
- RibbonEdge(segment.endpointA,a,config,material,offsetA,colorA);
- RibbonEdge(segment.endpointB,b,config,material,offsetB,colorB);
+ float3 tangentA,tangentB,sideA,sideB;
+ RibbonEdge(segment.endpointA,a,config,material,offsetA,colorA,tangentA,sideA);
+ RibbonEdge(segment.endpointB,b,config,material,offsetB,colorB,tangentB,sideB);
  if(!all(isfinite(colorA)) || !all(isfinite(colorB)))return;
 #endif
  float t=(segment.subdivisionIndex+((vertexID&2u)!=0?1.0:0.0))/segment.subdivisionCount;
@@ -204,6 +210,17 @@ void RibbonRenderPrepared(uint vertexID,uint segmentIndex,uint plane,out VSOutpu
    output.motionVelocityWS=lerp(particles[slotA].velocity,particles[slotB].velocity,t);
  }
  output.ribbonTile=config.uvMode;
+ float3 segTangent=RibbonUnit(lerp(tangentA,tangentB,t),float3(0,0,1));
+ float3 segSide=RibbonUnit(lerp(sideA,sideB,t),float3(1,0,0));
+ float3 planeN=RibbonUnit(cross(segTangent,segSide),float3(0,0,1));
+ if(config.mode.y==0u) {
+  float3 viewDir=GPUParticles_CameraPosAdjust.xyz-absolute;
+  if(dot(planeN,viewDir)<0.0f) planeN=-planeN;
+  float3 cylN=RibbonUnit(planeN+segSide*(side*0.7f),planeN);
+  output.surfaceNormalWS=float4(cylN,1.0f);
+ } else {
+  output.surfaceNormalWS=float4(planeN,1.0f);
+ }
 #endif
 }
 #ifndef GPUPARTICLES_TRANSMITTANCE_SURFACE_VS

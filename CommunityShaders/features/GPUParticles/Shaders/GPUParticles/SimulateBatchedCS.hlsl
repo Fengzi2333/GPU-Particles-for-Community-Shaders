@@ -253,8 +253,15 @@ float3 GPUParticles_ReconstructDepthNormal5Tap(int2 px, int2 maxPx, float dC)
 					float decay = exp(-airDrag * deltaTime);
 					particle.velocity = targetWind + (particle.velocity - targetWind) * decay;
 				}
+				float3 followDelta = 0.0f.xxx;
+				if (inst.hostFollowDeltaAndWeight.w > 0.0f) {
+					float u = saturate(max(particle.life, 0.0f) / max(particle.maxLife, 1e-5f));
+					float k = inst.forceParams2.z;
+					float w = (k > 0.0f) ? (inst.hostFollowDeltaAndWeight.w * pow(max(1.0f - u, 0.0f), k)) : inst.hostFollowDeltaAndWeight.w;
+					followDelta = inst.hostFollowDeltaAndWeight.xyz * w;
+				}
 				float3 prevPos = particle.position;
-				particle.position += particle.velocity * deltaTime;
+				particle.position += followDelta + particle.velocity * deltaTime;
 				particle.life += deltaTime;
 
 				bool killedByDepth = false;

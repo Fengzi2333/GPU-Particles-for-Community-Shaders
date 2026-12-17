@@ -55,6 +55,7 @@ struct MeshRenderOutput
     nointerpolation uint materialIndex : TEXCOORD12;
     // x: Mesh; y: negative determinant (front-face correction); z: global particle slot.
     nointerpolation uint3 meshFlags : TEXCOORD13;
+    float4 surfaceNormalWS : TEXCOORD15;
     float3 motionVelocityWS : TEXCOORD14;
 };
 #endif

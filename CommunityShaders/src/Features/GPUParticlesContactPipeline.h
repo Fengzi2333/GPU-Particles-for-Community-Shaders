@@ -82,6 +82,9 @@ namespace GPUParticlesContact
 			std::array<float, 4> birthOrientation{ 0, 0, 0, 1 };
 			Vec3 smoothedNodeVelocity{};
 			const void* nodeIdentity = nullptr;
+			Vec3 hostFollowVelWS{};
+			float hostFollowWeight = 0.0f;
+			float hostFollowFalloff = 0.0f;
 		};
 		struct Input
 		{

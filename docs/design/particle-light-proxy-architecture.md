@@ -184,3 +184,43 @@ struct GPUParticles_SceneLightOwner
    - 为 `SceneProxy3D` 补全双缓冲乒乓历史帧重投影平滑（`SceneProxyTemporalWeight`）；
    - 落地 `LocalLightAtlas3D`（`SimulateBatchedCS` `groupshared` + `u4`/`t3` 归约 + `16³` 块烘焙 + `PS t47..t49` 零渗漏采样）；
    - 新增可读 `|` 分隔通道掩码解析与严格单通道隔离 `Light Proxy Debug View`（`1-53-2`），通过 2,162 项 FXC、3 套 WARP 探针与用户实机验收，详见[实机验收记录](../issues/particle-scene-lighting.md#6-step-c--phase-21-53-0--1-53-22026-12-10-实机验收落档)。
+
+---
+
+## 6. 后续代码审阅结论与收尾规格（2026-12-17）
+
+### 6.1 四项审阅清单定性总表
+
+| 清单项 | 真实定性 | 核实结论与处理决策 |
+| --- | --- | --- |
+| **`Effects11` 色调联动** | **误报（已实现）** | `GPUParticles.cpp::InjectClusteredLights()` 已调用 `globals::features::effects11.OverridePointLightColor(lightRgb)`。仅存在 `PointLightingCurve` 提前作用在 `ColorCurve`/`intensity` 之前的轻微非线性差异，低耦合前提下可接受、无需返工，**直接勾掉**。 |
+| **`CrossBillboard` / `Ribbon` 双面世界法线 `DirWrap`** | **局部着色器补丁 + 现网死代码 Bug** | `RenderPS.hlsl` 两处 `#ifdef GPUPARTICLES_CROSS_BILLBOARD` 从未在任何 PS 编译入口定义，导致 `CrossBillboard` 与 `Stretch` 模式世界/发射器朝向 `Ribbon` 在 `DirWrap > 0` 时误用相机伪球面法线；且 `Camera` 朝向 `Ribbon` 若回退 `particleUV` 伪球面会把整条丝带当圆球。**列为待实施补丁 A**。 |
+| **`ParticleProxy3D` 时域滤波 + `OutLightOwners.flags`** | **合二为一的局部补丁（暂缓）** | `LightInjectCS.hlsl` 已有 `p.velocity` 而 `owner.flags` 当前写 `0u`；`ParticleProxy3D` 已通过 `1.25f * voxelSize` 奈奎斯特半径钳制抑制空间闪烁，硬加双缓冲会多占 1.2–3.8 MB 显存并易拖高速粒子残影。**决策暂缓（保留按需启用）**。 |
+| **`SourceHistory` Ribbon F3 发光** | **受限生产者拓展（按需排期）** | `EarlyPrepass`（`AdvanceRibbonSources` / `PublishRibbonFrame`）帧时序已早于 `LightLimitFix::Prepass()`，但 `SourceHistory` 主池 `quota == 0` 导致 `LightInjectCS` 读不到端点。当前阶段**先在 `LoadEmitterIni` 补 Fail-Loud 告警并置回 `emitLight = false`**（**待实施补丁 B**），完整注入分支按内容需求排期。 |
+
+### 6.2 补丁 A：`CrossBillboard` / `Ribbon` 世界法线 `DirWrap` 规格（状态：✅ 已实现并完成当前已测环境实机验收落档，2026-12-17，`1-71-0`）
+
+- **改动范围**：
+  - 6 个生产 HLSL 文件：`RenderVS.hlsl`、`RenderPS.hlsl`、`RibbonRender.hlsli`、`MeshRender.hlsli`、`MeshRenderVS.hlsl`（`MeshCopyLegacy` 转发）、`MeshRenderPS.hlsl`（`MeshLegacyPixelInput` 转发）。
+  - 2 个离线回归自写极简 VS 探针同步补 `TEXCOORD15` 输出：`tools/gpuparticles-regression/material_inputs_draw_probe.hlsl`、`tools/gpuparticles-regression/ribbon_consumer_ps.cpp`（`particle_light_proxy_warp_probe.cpp` 与 `particle_scene_fog_fixture.hlsl` 自动兼容）。
+- **插值器契约**：在 `VSOutput` / `PSInput` / `MeshRenderOutput` 统一新增普通插值（**不加 `nointerpolation`**，保证弯曲或带 `Twist` 的 `Ribbon` 端点间法线平滑过渡）的 `float4 surfaceNormalWS : TEXCOORD15;`。
+- **`.w` 三态语义**：
+  - `.w > 0.5f`：使用显式世界法线；PS 侧检查 `dot(n, n) > 1e-8f` 后 `rsqrt` 归一化，并用视线点积 `dot(n, cameraWS - positionWS) < 0` 翻向相机一侧（免改 `main` / `GPUParticles_ShadeSprite` 签名且免疫 Triangle Strip / Triangle List / 负缩放绕序差异）；若插值退化则回退各向同性。
+  - `.w < -0.5f`：强制各向同性（`dirWrap = 0`），用于 `CrossBillboard` 极端 `scale.x == 0 && scale.y == 0` 退化保护。
+  - 其余（含默认零初始化 `0.0f`）：沿用 `Billboard` 伪球面法线。
+- **`CrossBillboard` 法线计算**：按非均匀 `axisScale` 由平面切向量叉乘取 `nPre = float3(scale.y * sin(theta), -scale.x * cos(theta), 0.0f)`，检查 `dot(nPre, nPre) > 1e-12f` 后归一化并依次施加 `phase`、`state.baseOrientation` 与 `LocalSpace` 旋转，写入 `(normalWS, 1.0f)`；退化写 `(0, 0, 0, -1.0f)`。
+- **`Ribbon` 全 `Facing` 法线计算**：
+  - 在 `RibbonRender.hlsli` 扩展 `RibbonEdge`（非 `GPUPARTICLES_TRANSMITTANCE_SURFACE_VS` 分支）输出端点 `tangent` 与 `side` 并在子段按 `t` 插值。
+  - `World` / `Emitter` 朝向：取 `normalize(cross(tangent, side))`（平面几何法线，PS 侧按视线自动翻面）。
+  - `Camera` 朝向：取正交平面法线 `front = RibbonUnit(cross(tangent, side), ...)` 按视线翻向相机后，与跨宽度左右符号 `s ∈ {-1, +1}` 合成柱面法线 `normalize(front + side * (s * 0.7f))`。
+  - 三种 `Facing` 均写 `.w = 1.0f`，彻底删除 `RenderPS.hlsl` 两处 `#ifdef GPUPARTICLES_CROSS_BILLBOARD` 与 `ribbonTile` 的 `DirWrap` 特判。
+
+### 6.3 补丁 B：`SourceHistory` Ribbon `EmitLight` 加载期 Fail-Loud 校验（状态：✅ 已实现并完成当前已测环境实机验收落档，2026-12-17，`1-71-0`）
+
+- **加载期校验**：在 `GPUParticles.cpp::LoadEmitterIni` 中检测 `parsed.renderMode == RenderMode::Ribbon && parsed.ribbon.source == GPUParticlesRibbon::SourceKind::SourceHistory && parsed.sceneLight.emitLight`，记录 `logger::warn` 并将 `parsed.sceneLight.emitLight = false;`。
+- **附带收益**：同步避免 UI 误计数，并避免 `EmitterDefinition::PackLightControlPayload` 与 `accumulateProxyDemand()` 因默认 `policy == 0`（`OtherEmitters`）且 `emitsLight == true` 将其误踢出 `ParticleProxy3D` 去走 `VS Seg C` 慢路径。
+- **未来拓展已知门禁点**：后续若排期实现 `SourceHistory` F3 发光，需注意 `GPUParticles.cpp::InjectClusteredLights()` 顶部的 `frameState.slotCount == 0` 早退条件必须下沉到主粒子池循环内，否则场景仅存在 `SourceHistory` 发光丝带时会被提前拦掉。
+- **`1-71-0` 增量包与实机验收落档（2026-12-17）**：
+  - `1-71-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-71-0-LightProxyWorldNormalDirWrap-Delta.zip`（`9` 文件，`6,069,916 B`，SHA-256 `E10EB458F01F5CC5368E8FB86A435DD4FD2D23697889CA0C02E892A6D109027A`，覆盖于 `1-70-0` 之上，含 `CommunityShaders.dll`、`GPUParticles.ini`、6 个变更着色器及随包测试预设 `light_proxy_dirwrap_cross_test.ini`）；
+  - 离线门禁：`PROXY_WARP_CHECKS=23 PROXY_WARP_FAILED=0 DEBUG_WARNINGS_ERRORS=0`、`TASK_BUILD_EXIT=0`、`PREPARE_SHADERS_EXIT=0`、`SHADER_CHECK_MATRIX=2162` `FAILED=0`（注：`material_inputs_draw_probe` 中 2 项极微弱透明发射用例受既有 `RenderPS.hlsl:814` `< 1e-4` 早期丢弃阈值影响未写入 RT，与 `TEXCOORD15` 签名无关，`225/233` 通过）。
+  - **实机验收与保留边界**：用户当前已测环境实机验证（`light_proxy_dirwrap_cross_test.ini` `CrossBillboard` 交叉面片方向性点光明暗对比与 `SourceHistory` Ribbon `EmitLight` 校验）符合预期；保留未扩验边界：VR、完整 GPU 性能矩阵、完整 `Ribbon` 全 `Facing` 实机矩阵。

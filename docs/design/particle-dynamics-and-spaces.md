@@ -120,6 +120,7 @@
 | **P4b** | `t_j` 分层子帧抖动（独立派生种子，豁免 Ribbon）+ `Cylinder/Cone` `RadialCenter`（复用 2-bit 枚举值 `3`） | `EmitBatchedCS` / `EmitCS` / `EmitCommon.hlsli` / `ContactCore` / INI | 0 B | ✅ 已完成并于 2026-12-15 实机验收落档（`1-67-0`） |
 | **P4c** | 爆发点扩散模式（爆发优先分段 `[0, burstSpawnCount)` + 无标志位零值安全编码 + `b6` 独立 CB / `UpdateBindings<8,6,5>` + 清理旧调度死代码） | `GPUParticlesBatching.h` / `ControlPlane` / `UpdateBindings` / `EmitBatchedCS` / `EmitCS` / `ContactCore` | ~2 KB | ✅ 已完成并于 2026-12-15 实机验收落档（`1-68-0`） |
 | **P4d** | `[Forces] WindScale` + 帧级全局 `worldWind`（`Drag` 为唯一耦合率 + 目标风速指数阻尼 + `Local` 逆旋转 + 双后端对等 + 探针结构统一） | `GPUParticlesBatching.h` / `SimulateBatchedCS` / `ContactCore/Runtime` / 6 个 WARP 探针 | ~4 KB | ✅ 已完成并于 2026-12-15 实机验收落档（`1-69-0`） |
+| **P5** | 世界空间差分跟随（`HostFollowWeight/Falloff/MaxStep`、五重熔断、出生预补偿、T2 三态哨兵、CPU Contact 侧向推墙 `PushOutside` & `dynamicContactMotion`） | `GPUParticles.h/.cpp` / `GPUParticlesBatching.h` / `ControlPlane` / `ContactCore/Pipeline/Runtime` / `EmitBatchedCS` / `SimulateBatchedCS` / `RenderVS` / `MeshRenderVS` / `InstancePose.hlsli` | ~4 KB | ✅ 已完成并于 2026-12-16 实机验收落档（`1-70-0`） |
 
 - **P0a + P0b 实机验收落档（2026-12-13）**：
   - `1-58-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-58-0-P0-Dynamics-Delta.zip`（`4` 文件，`5,985,992 B`，SHA-256 `A7F12AEBED2F7AAC88B63B78511B90C4F33390F5180C35FB4E4EF97C5A98740A`）；
@@ -140,6 +141,8 @@
   - `1-68-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-68-0-P4c-BurstPointSpread-Delta.zip`（`6` 文件，`6,040,012 B`，SHA-256 `0907634F62821D610FBB723DAFB3B733B162B72CC3D4B8C1067E25C3DC27C7CB`，随包测试预设 `p4c_burst_point_test.ini`）；离线回归 `RUNTIME_KERNEL_UNIT_TESTS=PASS`、`UNIFIED_DYNAMIC_CONTACT_WARP_PROBE=PASS`、`BATCHED_FASTPATH_WARP_PROBE=PASS`、`UNIFIED_INSTANCE_U3A_WARP_PROBE=PASS`，用户实机验收符合预期。
 - **P4d 实机验收落档（2026-12-15）**：
   - `1-69-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-69-0-P4d-WorldWind-Delta.zip`（`5` 文件，`6,044,632 B`，SHA-256 `EF407CB96FBF2F9B4D354AD4CE42FEA9C5C5DD9EE815B0A6AE82C15A04410924`，随包测试预设 `p4d_world_wind_test.ini`）；6 项离线回归（`RUNTIME_KERNEL_UNIT_TESTS=PASS`、`UNIFIED_DYNAMIC_CONTACT_WARP_PROBE=PASS`、`BATCHED_FASTPATH_WARP_PROBE=PASS`、`UNIFIED_INSTANCE_U3A_WARP_PROBE=PASS`、`UNIFIED_OPAQUE_MESH_MOTION_WARP_PROBE=PASS`、`PROXY_WARP_CHECKS=23 PROXY_WARP_FAILED=0 DEBUG_WARNINGS_ERRORS=0`）全部通过。用户实机验证室外天气风向/风速响应、室内归零、以及 `SimulationSpace = Local` 世界风向逆旋转（已存活局部粒子随宿主刚体转向后以 $e^{-k \Delta t}$ 收敛回真实世界风向；`Drag = 0` 且 `WindScale > 0` 时告警回退 $k = 1.0$）均符合预期。
+- **P5 实机验收落档（2026-12-16，`1-70-0`）**：
+  - `1-70-0` 增量包：`CommunityShaders\build\ALL\GPUParticles-1-70-0-P5-WorldDeltaFollow-Delta.zip`（`9` 文件，`6,072,596 B`，SHA-256 `5038503D2CD7BD4ABF3302FBA8F1E5E0D81AF05A042996E04B62D3FD5BE71E51`，覆盖于 `1-69-0` 之上，含 `CommunityShaders.dll`、`GPUParticles.ini`、6 个变更着色器及随包测试预设 `p5_host_follow_test.ini`）；6 项离线回归（`BATCHED_FASTPATH_WARP_PROBE=PASS` 含 P5 帧率无关性/出生预补偿/GPU-CPU 对等/侧向推墙 `PushOutside`/T2 `WorldFollowMotionVelocityWS`、`UNIFIED_DYNAMIC_CONTACT_WARP_PROBE=PASS`、`RUNTIME_KERNEL_UNIT_TESTS=PASS`、`UNIFIED_INSTANCE_U3A_WARP_PROBE=PASS`、`UNIFIED_OPAQUE_MESH_MOTION_WARP_PROBE=PASS`、`PROXY_WARP_CHECKS=23 PROXY_WARP_FAILED=0 DEBUG_WARNINGS_ERRORS=0`）及 `TASK_BUILD_EXIT=0`、`PREPARE_SHADERS_EXIT=0`、`SHADER_CHECK_MATRIX=2162` `FAILED=0` 全部通过。用户当前已测环境实机验证（`p5_host_follow_test.ini` 疾跑根部紧跟与尾部自然脱手、原地转身不甩飞、瞬移/暂停/切源五重熔断）符合预期；保留未扩验边界：VR 与完整 GPU 性能矩阵未扩验。
 
 ---
 
@@ -232,3 +235,114 @@
   - `InstanceSimData` 从 208 B 扩至 224 B（追加 `float forceParams2[4]`：`x = windScale, y = effectiveAirDrag, z/w = reserved`），并将 `particle_light_proxy_warp_probe.cpp` 的手抄 `InstanceSimDataGpu` 改为复用 `GPUParticlesBatching.h`。
   - `SimulateBatchedCS.hlsl` 复用已绑定的 `GPUParticles_InstancePoses : register(t4)`：在风场分支中若当前实例为 `Local` 空间，加载一次 `pose`（与后方 `LocalAtlas` 归约复用同一局部变量），用 `curRot` 共轭 `float4(-pose.curRot.xyz, pose.curRot.w)` 逆旋转 `worldWind.xyz`。
   - `GPUParticlesContact::Forces` 与 `Step()` 同步接入 `worldWind`、`windScale` 与 `airDrag`，并在 `Step()` 入口的 `isfinite` 校验中纳入这三项新增字段（CPU Contact 已在加载期禁止 `Local` 空间，无需逆旋转），保持双后端 100% 对等。
+
+---
+
+## 6. 世界空间差分跟随（World-Space Delta Follow，P5，2026-12-16 已完成当前已测环境实机验收落档，`1-70-0`）
+
+在保持粒子完全留在 `SimulationSpace = World`（原生支持碰撞、世界风场、世界 Curl Noise、零转身甩飞）的前提下，将宿主本帧的平移增量 $\Delta \mathbf{P}_{\text{host}}$ 按粒子归一化年龄权重平滑叠加到存活粒子位置上，解决“火把/手部火焰疾跑脱节，切 `Local` 又转身甩飞”的结构性矛盾。严格守住本仓库三条底线：**`ParticleData` 死守 64 B 不扩容、`ResolvedInstanceFrame` 唯一真值源、零新增常驻 SRV 槽**。
+
+### 6.1 语义定位与配置契约
+
+| 机制 | 所在坐标系 | 作用时机 | 平移跟随 | 旋转跟随 | 支持碰撞/世界风/世界湍流 | 典型场景 |
+|---|---|---|---|---|---|---|
+| `World`（默认） | World | 无 | 0% | 0% | 完整支持 | 篝火、瀑布、爆炸、独立弹壳 |
+| `World` + `SourceVelocityScale` | World | **仅出生瞬间**注入初速度 | 惯性抛射 | 0% | 完整支持 | 挥剑火星、飞溅血滴、跑步扬尘 |
+| **`World` + `HostFollow`** | **World** | **逐帧位置牵引**（按年龄衰减） | **$w_0(1-u)^k$** | **0%** | **完整支持** | **火把火焰与烟柱、手部法术燃烧、奔跑环身雾气** |
+| `Local` | Local | 渲染升维（刚体绑定） | 100% | 100% | 不支持碰撞/Ribbon/Volume | 护盾、手部法阵、紧贴剑刃的几何光环 |
+
+#### INI 契约（置于 `[Emitter]` 节，紧邻 `SimulationSpace`）
+
+在 `GPUParticles.cpp`（`SimulationSpace` 解析约在 L1866，校验约在 L2386）新增 3 个可选标量键，默认全为 `0`（老 `.ini` 零行为变化）：
+
+| INI 键 | 类型 | 默认值 | 合法范围 | 语义 |
+|---|---|---|---|---|
+| `HostFollowWeight` | `float` | `0.0` | `[0.0, 1.0]` | 粒子出生时刻跟随宿主平移的基础权重 $w_0$；非法/越界值 `logger::warn` 回退 `0.0` |
+| `HostFollowFalloff` | `float` | `0.0` | `[0.0, 8.0]` | 年龄衰减指数 $k$：$w(u) = w_0 \cdot (1 - u)^k$，$u = \text{saturate}(\max(\text{life}, 0) / \max(\text{maxLife}, 10^{-5}))$ |
+| `HostFollowMaxStep` | `float` | `256.0` | `[1.0, 512.0]` | 单帧宿主位移熔断阈值（世界单位），上限与 `GPUParticles.h::EvaluateHostMotion` 的 `512.0f` 跳变阈值严格对齐 |
+
+- $k = 0$：全寿命恒定权重 $w_0$（如 $w_0 = 1.0, k = 0$ 等价于“能碰撞、吃世界风的纯平移跟随”）；
+- $k = 1$：线性脱手；
+- $k = 2.0 \sim 4.0$：火苗根部紧咬火把，飘高变老的烟尾迅速脱手拉出自然拖尾。
+
+#### Fail-Loud 互斥与共存边界（在 `LoadEmitterIni` 校验）
+
+触发以下任一条件时，`logger::warn` 并将 `hostFollowWeight` 归零：
+
+1. `SimulationSpace == Local` 且 `hostFollowWeight > 0`（`Local` 已在渲染期做刚体跟随，叠加差分位移会双重移动）；
+2. `RenderMode == Ribbon && ribbon.source == SourceHistory` 且 `hostFollowWeight > 0`（历史丝带不经粒子模拟积分；`ParticleChain` 丝带走 `SimulateBatchedCS`，天然支持位置跟随）；
+3. `Shape == Mesh && meshSource == Scene` 且 `hostFollowWeight > 0`（`MeshSceneCapture` 在 Stream-Out 路径可能交付 `sceneApplyTransform == false` 的世界空间顶点，无法统一扣减出生位移，沿用 `Local` 对 `Scene MeshEmission` 的现行边界）。
+
+`Billboard` / `CrossBillboard` / `Mesh`（含 Opaque/Transparent、`Shape = Mesh` 的 `File` 模式）/ `ParticleChain Ribbon` / `Volume` / `Collision`（GPU `Depth` 与 CPU `NativePick`）全部允许。与 `SourceVelocityScale` 物理正交不做硬禁止，但高 `HostFollowWeight`（如 `0.8~1.0`）建议配低 `SourceVelocityScale`（`0.0~0.2`），避免出生瞬间同时吃位置牵引与全额宿主初速而冲到角色前方。
+
+---
+
+### 6.2 核心数学模型与动力学防坑
+
+- **帧率无关性**：每帧位置增量是无量纲权重乘以宿主当帧位移，**绝不乘 `dt`**：
+  $$\Delta \mathbf{p}_{\text{follow}} = w(u) \cdot \Delta \mathbf{P}_{\text{safe}}, \qquad \sum_{i=1}^{N} w(u_i)\Delta \mathbf{P}_i \approx \int_{t_0}^{t_1} w\!\left(\frac{t}{\text{maxLife}}\right) \mathbf{v}_{\text{host}}(t)\,dt$$
+- **出生预补偿（消除同帧 `Emit → Simulate` 双重拖拽）**：
+  - 统一覆盖 `Path`（$t_b = f$）与 `Point` 突发（$t_b = \text{burstTime}$）两种子帧出生比例：
+    $$\mathbf{P}_{\text{prev}} + t_b(1 - w_0)\Delta\mathbf{P} + w_0\Delta\mathbf{P} \equiv \mathbf{P}_{\text{prev}} + t_b\Delta\mathbf{P} + w_0(1 - t_b)\Delta\mathbf{P}$$
+  - 出生终点取 $\mathbf{P}_{\text{end}} = \text{lerp}(\mathbf{P}_{\text{prev}}, \mathbf{P}_{\text{cur}}, 1 - w_0)$。**严禁**把补偿后的坐标回写进 `dynamicSimDataScratch[gid].positionAndRadius`（`AdvanceDynamicContactInstances` 会回读该字段计算 `travelDistance` 与 `schedule.origin`），必须保持 `sim.positionAndRadius` 为真实 `worldPos`，只在 `EmitBatchedCS` 内部、`dispatchDedicatedEmit` 局部副本与 `Contact::Birth` 临时入参中计算 `emitEndPos`。
+  - **5% 出生年龄抖动说明**：`EmitCommon.hlsli` 与 `GPUParticlesContactCore.h::Birth()` 会为新生粒子叠加最多 `0.05 * maxLife` 的随机年龄偏移以去频闪；当 $t_b \to 1$ 且 $k > 0$ 时，同帧 `Simulate` 读到的 $u$ 可达 $0.05$，导致 `w(u)` 相对 `w0` 存在 $1 - 0.95^k$ 量级偏差。保留该去频闪机制不变，仅在 `k = 0` 下断言严格收敛至 `curPos`，`k > 0` 测试按 `0.05` 抖动容差验收。
+- **五重熔断器**：在 `resolveInstanceFrame`（及 Contact 侧）统一计算 `safeFollowDelta`，满足以下任意一条即置 `safeFollowDelta = (0, 0, 0)` 且 `effectiveFollowWeight = 0.0f`（同步停用出生预补偿，防止新生粒子被拉回 `prevPos`）：
+  1. `a_paused || a_simDt <= 1e-4f`；
+  2. `!frame.hadPrevPos`（首帧、重载、再水合、暂停恢复首帧）；
+  3. `motion.discontinuous`（含 `nodeIdentity` 变更与源切换）；
+  4. `rawDelta.LengthSquared() > def.hostFollowMaxStep * def.hostFollowMaxStep`；
+  5. `!std::isfinite(lenSq)` 或 `frame.isLocalSpace`。
+- **不污染 `particle.velocity`**：$\Delta \mathbf{p}_{\text{follow}}$ 只加到位置，不写回 `particle.velocity`，保证 `CrossBillboard` / `Mesh` 速度对齐朝向、惯性飞行和风场阻尼保持纯粹物理行为。
+
+---
+
+### 6.3 零扩容数据面契约
+
+- **`ParticleData` 维持 64 B 不变**。
+- **`InstanceSimData`（`GPUParticlesBatching.h` / `BatchCommon.hlsli`）从 224 B 扩至 240 B**：
+  - 复用 `forceParams2[2]`（`z`）存储 `hostFollowFalloff`（`forceParams2.w` 仍保留）；
+  - 尾部追加 `float hostFollowDeltaAndWeight[4]{}`：`xyz = safeFollowDelta`（世界单位），`w = effectiveFollowWeight`（关闭或熔断时为 `0`），同步 `static_assert(sizeof(InstanceSimData) == 240)`。
+- **`InstancePoseEntry` 维持 64 B 不变（零新缓冲区、零新 SRV 槽，复用 `VS t19`）**：
+  - 由于现网 `defaultPose.curRot[3] = 1.0f` 且世界空间附着发射器也会写 `pose.curRot`，采用 `curPos.w` **三态哨兵**（绝不用 `curRot.w > 0` 门控）：
+
+| `curPos.w` 状态 | `curPos.xyz` | `curRot` | `prevPos` | `prevRot` |
+|---|---|---|---|---|
+| `1.0f`（`Local`） | `hostCurPos` | `curHostQuat` | `hostPrevPos, prevValid` | `prevHostQuat` |
+| `0.0f`（Plain World / `defaultPose`） | `hostCurPos` | `0, 0, 0, 1`（或原值） | `hostPrevPos, prevValid` | `0, 0, 0, 1`（或原值） |
+| `-1.0f`（World + `HostFollow`） | `hostCurPos` | **`hostFollowVelWS.xyz, effectiveWeight`** | `hostPrevPos, prevValid` | **`hostFollowFalloff, followStepDt, 0, 0`** |
+
+  - 所有既有 `Local` 消费端均走 `GPUParticles_LoadLocalPose`（`curPos.w <= 0.5f` 返回 `false`），与 `-1.0f` 零冲突。
+
+---
+
+### 6.4 各模块精确接线规范
+
+1. **控制面（`GPUParticlesControlPlane.h`）**：
+   - `resolveInstanceFrame` 基于 `EvaluateHostMotion` 计算 `safeFollowDelta` / `effectiveFollowWeight`，写入 `dynamicSimDataScratch[gid]` 与 `instancePoseScratch[gid]`（`curRot.xyz = safeFollowDelta / a_simDt`，`prevRot = { hostFollowFalloff, a_simDt, 0, 0 }`）。
+   - `dispatchDedicatedEmit` 仅在局部副本 `emitterData.position` 上做 `lerp(frame.prevWorldPos, frame.worldPos, 1.0f - frame.effectiveFollowWeight)` 预补偿；对 `Shape = Mesh`（`File` 模式）必须同步将 `meshOrigin`（`GPUParticlesControlPlane.h:1357`）改为 `emitEndPos`（因为 `EmitCS.hlsl:334` 用 `meshPosWS + (worldOrigin - emitter.position)` 计算出生点，若只改 `emitterData.position` 会超前一帧）。
+2. **GPU 发射与模拟（`EmitBatchedCS.hlsl` & `SimulateBatchedCS.hlsl` 含 Cross/Mesh 变体）**：
+   - `EmitBatchedCS.hlsl`：`float3 emitEndPos = lerp(inst.prevPositionAndSpread.xyz, inst.positionAndRadius.xyz, 1.0f - w0);`，对 `Path` 与 `Point` 统一做 `lerp(inst.prevPositionAndSpread.xyz, emitEndPos, t)`。
+   - `SimulateBatchedCS.hlsl`：在 `particle.life += deltaTime;` 之前计算 `u = saturate(max(particle.life, 0.0f) / max(particle.maxLife, 1e-5f))` 与 `followDelta = inst.hostFollowDeltaAndWeight.xyz * w`，令 `prevPos = particle.position; particle.position += followDelta + particle.velocity * deltaTime; particle.life += deltaTime;`。紧接其后的 `DepthCollision` 天然以 `prevPos → particle.position` 扫掠，且仅对 `dot(particle.velocity, nWS) < 0` 做弹性反射，侧向推墙不穿模也不产生异常横向弹射。
+3. **T2 透明运动矢量（`InstancePose.hlsli` + `RenderVS.hlsl` + `MeshRenderVS.hlsl`）**：
+   - 在 `InstancePose.hlsli` 新增 `GPUParticles_WorldFollowMotionVelocityWS(life, maxLife, instanceIndex, poses)`：门控 `p.curPos.w <= -0.5f && p.curRot.w > 0.0f && maxLife > 1e-5f`，用 `prevLife = max(life - p.prevRot.y, 0.0f)` 还原 `u` 并返回 `p.curRot.xyz * w`。
+   - `RenderVS.hlsl` CrossBillboard 分支（L393–398）与 Billboard 分支（L455–459）、`MeshRenderVS.hlsl` 透明分支（L99–103）在 `if (GPUParticles_LoadLocalPose(...))` 的 `else` 分支累加该速度。
+   - **首版支持范围**：T2 `motionVelocityWS` 补偿仅覆盖 `Billboard` / `CrossBillboard` / 透明 `Mesh`（Opaque `Mesh` 自带 64 B 真实历史缓冲）；`ParticleChain Ribbon` 与 `Volume` 都会通过 `SimulateBatchedCS` 正常获得位置差分跟随，首版不改 Ribbon 与 Volume 着色器。
+4. **CPU NativePick Contact 对等（`GPUParticlesContactCore.h` / `Pipeline` / `Runtime`）**：
+   - **动态 Contact 跨帧原点修复**：在 `NativeContactRuntime` 新增 `dynamicContactMotion`（大小 `kMaxDynamicInstances`，随 `InvalidateNativeContact(true)` 与 `SynchronizePausedSources()` 重置），仅在 `state.ready` 提交或无活粒子直接提交时推进，消除 `dynamicSimDataScratch` 每渲染帧覆写与多帧 `accumulatedDt` 失配问题。
+   - **出生与步进**：已核实 `RunGameContact` → `RunRows` 不跳过 `row.birth` 的 `Step()`，故 `Contact::Birth` 使用与 `EmitBatchedCS` 相同的 `lerp(previousOrigin, origin, t_b * (1 - w0))` 预补偿；`Work::Input` 扩展 `hostFollowDelta / hostFollowWeight / hostFollowFalloff`，`Work::Schedule` 保存 `hostFollowVelWS / hostFollowWeight / hostFollowFalloff`。
+   - **`ContactCore::Step()` 侧向推墙修正**：先累加 `followDelta * w(u)` 得到完整扫掠段 `from → next.position`；碰撞命中仅以 `segmentProjection < 0.0` 判定（不再因 `approach >= 0.0` 放行穿墙）。`Bounce` 模式以 `if (approach < 0.0)` 门控：`approach < 0.0` 时调用 `detail::Reflect`；`approach >= 0.0` 时仅将 `next.position` 推回表面外侧 `contact + unit * kSurfaceOffset`（复用 `Reflect` 同款 `StoreFinite` 与 `separation <= 0.0` 浮点舍入保护）并保持 `next.velocity` 原样不动，既绝不吸墙也不误阻尼正常切向速度。
+   - **`FinishNativeContactFrame()` T2 回填与非发布帧清零**：纯 Contact 场景下 `PrepareAndRunDynamicBatchedUpdate` 会早退，不会分配或重置 `instancePoseScratch` / `instancePoseBuffer`。因此当 `contactPoseDirty == true` 时须兜底将 `instancePoseScratch` 扩容至 `simTableCapacity`（默认填 `defaultPose`）并调用 `EnsureDynamicStructuredBuffer` + `UploadDynamicStructuredBuffer`；同时维护 `contactPosePublishedLastFrame` 标志，在本帧无 Contact HostFollow 发布且该标志为真（且控制面未重传全表）时，将对应 Contact 槽重置为 `defaultPose` 并重传一次 `instancePoseBuffer` 后清标志，彻底杜绝异步等待帧或宿主停住时的残留速度拖影。
+
+---
+
+### 6.5 分期实施顺序与离线验收门禁
+
+1. **Step 1（数据与解析）**：`GPUParticles.h`、`GPUParticles.cpp`（3 键解析 + Fail-Loud 校验）、`GPUParticlesBatching.h`（`InstanceSimData` 240 B）、`BatchCommon.hlsli`、`InstancePose.hlsli`。
+2. **Step 2（GPU 管线）**：`GPUParticlesControlPlane.h`（五重熔断 + 填充 + `dispatchDedicatedEmit` 含 `File` Mesh 预补偿）、`EmitBatchedCS.hlsl`、`SimulateBatchedCS.hlsl`（含 Cross/Mesh 宏变体）、`RenderVS.hlsl`、`MeshRenderVS.hlsl`。
+3. **Step 3（CPU Contact 对等）**：`GPUParticlesContactCore.h` / `Pipeline` / `GPUParticlesContactRuntime.h`（`dynamicContactMotion` 跨帧原点修复、`Step()` `approach < 0.0` 门控推墙、`contactPosePublishedLastFrame` 回填与退场清零）。
+4. **Step 4（离线回归测试，`tools/gpuparticles-regression/`）**：
+   - **帧率无关性**：匀速平移下 `10 × 0.016s` vs `2 × 0.08s`，同寿命粒子落点误差 `< 1e-3`；
+   - **出生零超前（Path + Point 双模式）**：`w0 = 1.0, v = 0` 下，`k = 0` 严格收敛至 `curPos`，`k > 0` 满足 5% 出生年龄抖动容差；
+   - **五重熔断**：暂停、首帧、`nodeIdentity` 切换、单帧位移 `> HostFollowMaxStep` 时老粒子零漂移且新生粒子不倒退；
+   - **GPU/CPU 双后端一致 + 贴墙不穿模**：同等 `w0 / k` 下 `SimulateBatchedCS` 与 `ContactCore::Step` 偏差 `< 1e-3`；垂直上升粒子被宿主侧向推入墙面时停在墙外，且不反向吸墙、不误吃切向阻尼；
+   - **T2 运动矢量**：`w0 = 1.0, k = 0, v = 0` 移动时，`motionVelocityWS` 精确等于宿主世界速度；纯 Contact 非发布帧清零且普通 World（`curPos.w = 0`）与 `Local`（`curPos.w = 1`）零回归。
