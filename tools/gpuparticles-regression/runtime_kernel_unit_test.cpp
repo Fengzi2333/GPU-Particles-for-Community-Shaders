@@ -232,6 +232,174 @@ namespace
 		assert(!kernel.PendingGpuPoolWipe());
 	}
 
+	void TestBurstByTagThroughQueue()
+	{
+		RuntimeKernel kernel(16);
+		kernel.ConfigurePool(0u, 2u, 0u, { .meshInstances = 1, .sceneMeshCaptureTargets = 1, .sceneLights = 4 });
+		kernel.Archetypes().Replace(MakeSampleRegistry());
+
+		SpawnRequest req{};
+		req.presetName = "spark_small";
+		req.hostKind = HostKind::ObjectRefNode;
+		req.targetHandle = 0x77u;
+		req.hasTag = true;
+		req.tagKey = { 0x77u, HashTag("aura") };
+		const InstanceToken t = kernel.SpawnInstanceSync(req);
+		assert(t != kInvalidToken);
+
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, 12u, false);
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("other") }, 99u, false);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		const auto* rec = kernel.GetRecord(t);
+		assert(rec != nullptr && rec->pendingBurstCount == 12u);
+
+		std::thread producer([&] {
+			for (int i = 0; i < 2000; ++i)
+				kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, 1u, false);
+		});
+		for (int i = 0; i < 200; ++i)
+			kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		producer.join();
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		rec = kernel.GetRecord(t);
+		assert(rec != nullptr && rec->pendingBurstCount == 12u + 2000u);
+
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, UINT32_MAX, false);
+		kernel.EnqueueBurstByTag({ 0x77u, HashTag("aura") }, UINT32_MAX, false);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		rec = kernel.GetRecord(t);
+		assert(rec != nullptr && rec->pendingBurstCount == UINT32_MAX);
+
+		// Attach then burst in one frame, on an archetype still waiting for its asset.
+		SpawnRequest pending{};
+		pending.presetName = "mesh_heavy";
+		pending.hostKind = HostKind::ObjectRefNode;
+		pending.targetHandle = 0x78u;
+		pending.hasTag = true;
+		pending.tagKey = { 0x78u, HashTag("shell") };
+		const InstanceToken p = kernel.SpawnInstanceSync(pending);
+		assert(p != kInvalidToken);
+		kernel.EnqueueBurstByTag({ 0x78u, HashTag("shell") }, 5u, false);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		rec = kernel.GetRecord(p);
+		assert(rec != nullptr && rec->state == InstanceState::PendingAsset && rec->pendingBurstCount == 5u);
+	}
+
+	void TestBurstByTagKeepsStopOrder()
+	{
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+		for (const bool byOwner : { false, true }) {
+			RuntimeKernel kernel(16);
+			kernel.ConfigurePool(0u, 2u, 0u, { .sceneLights = 4 });
+			kernel.Archetypes().Replace(MakeSampleRegistry());
+			SpawnRequest req{};
+			req.presetName = "spark_small";
+			req.hostKind = HostKind::ActiveEffectTriple;
+			req.targetHandle = 0x77u;
+			req.effectKey = { 0x77u, 5u, 0x1234u };
+			req.hasTag = true;
+			req.tagKey = { 0x77u, HashTag("aura") };
+			const InstanceToken t = kernel.SpawnInstanceSync(req);
+			assert(t != kInvalidToken);
+			kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+
+			// Same frame: burst, stop, burst. Only the burst before the stop counts.
+			kernel.EnqueueBurstByTag(req.tagKey, 3u, false);
+			if (byOwner)
+				kernel.EnqueueStopByOwnerKey(req.effectKey);
+			else
+				assert(kernel.EnqueueStop(t));
+			kernel.EnqueueBurstByTag(req.tagKey, 5u, false);
+			kernel.ConsumeAndAdvance(0.0f, false, clears, fullWipe);
+			const auto* rec = kernel.GetRecord(t);
+			assert(rec != nullptr && rec->state == InstanceState::Draining && rec->pendingBurstCount == 3u);
+		}
+	}
+
+	void TestBurstByTagSkipsPreemptedInstance()
+	{
+		RuntimeKernel kernel(16u);
+		kernel.ConfigurePool(0u, 2u, 0u, { 128u, 4u, 4u, 0u, 8u, 64u });
+		kernel.ConfigureContactPool(64u, CollisionOverflowPolicy::PreemptThenReject);
+		ArchetypeSummary contact{};
+		contact.name = "contact_spark_64";
+		contact.requestedQuota = 64u;
+		contact.quantizedQuota = 64u;
+		contact.lifeMax = 1.0f;
+		contact.subpoolDemand.surfaceBounceSlots = 64u;
+		contact.desc = { SidecarKind::None, 0u, 1u, false, true, SimBackend::CpuNativePick };
+		kernel.Archetypes().Replace(std::make_shared<const ArchetypeRegistry>(std::vector<ArchetypeSummary>{ contact }));
+
+		SpawnRequest low{};
+		low.presetName = "contact_spark_64";
+		low.priority = 0u;
+		low.hasTag = true;
+		low.tagKey = { 0x77u, HashTag("aura") };
+		const InstanceToken lowTok = kernel.SpawnInstanceSync(low);
+		SpawnRequest high{};
+		high.presetName = "contact_spark_64";
+		high.priority = 3u;
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(kernel.SpawnInstanceSync(high) != kInvalidToken);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		const auto* rec = kernel.GetRecord(lowTok);
+		assert(rec != nullptr && rec->state == InstanceState::Draining);
+
+		kernel.EnqueueBurstByTag(low.tagKey, 12u, false);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		rec = kernel.GetRecord(lowTok);
+		assert(rec != nullptr && rec->pendingBurstCount == 0u);
+	}
+
+	void TestDefaultBurstUsesArchetypeCount()
+	{
+		static_assert(ComputeDefaultBurstCount(0u, 4096u) == 32u);
+		static_assert(ComputeDefaultBurstCount(0u, 10u) == 10u);
+		static_assert(ComputeDefaultBurstCount(500u, 300u) == 300u);
+		static_assert(ComputeDefaultBurstCount(10u, 4096u) == 10u);
+
+		std::vector<ArchetypeSummary> items;
+		items.push_back(ArchetypeSummary{ .name = "embers", .requestedQuota = 300, .quantizedQuota = 1024, .lifeMax = 1.0f, .defaultBurstCount = 200u });
+		RuntimeKernel kernel(16);
+		kernel.ConfigurePool(0u, 2u, 0u, {});
+		kernel.Archetypes().Replace(std::make_shared<const ArchetypeRegistry>(std::move(items)));
+
+		SpawnRequest req{};
+		req.presetName = "embers";
+		req.hostKind = HostKind::ObjectRefNode;
+		req.targetHandle = 0x55u;
+		req.hasTag = true;
+		req.tagKey = { 0x55u, HashTag("hands") };
+		const InstanceToken t = kernel.SpawnInstanceSync(req);
+		assert(t != kInvalidToken);
+		kernel.EnqueueBurstByTag(req.tagKey, 0u, true);
+		kernel.EnqueueBurstByTag(req.tagKey, 0u, true);
+		kernel.EnqueueBurstByTag(req.tagKey, 7u, false);
+
+		std::vector<PendingSlabClear> clears;
+		bool fullWipe = false;
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		const auto* rec = kernel.GetRecord(t);
+		assert(rec != nullptr && rec->pendingBurstCount == 407u);
+
+		// Burst, re-attach under the same tag, burst: the second burst belongs to the new instance.
+		kernel.EnqueueBurstByTag(req.tagKey, 3u, false);
+		const InstanceToken t2 = kernel.SpawnInstanceSync(req);
+		assert(t2 != kInvalidToken);
+		kernel.EnqueueBurstByTag(req.tagKey, 0u, true);
+		kernel.ConsumeAndAdvance(0.016f, false, clears, fullWipe);
+		assert(kernel.GetRecord(t) == nullptr);
+		rec = kernel.GetRecord(t2);
+		assert(rec != nullptr && rec->pendingBurstCount == 200u);
+	}
+
 	void TestConcurrentArchetypeSnapshotVsReload()
 	{
 		RuntimeKernel kernel(32);
@@ -687,6 +855,10 @@ int main()
 	TestSubpoolAtomicRollback();
 	TestSameFrameOrderingDrainingPauseAndAntiABA();
 	TestHardKillTagOverwriteAndTwoStepCleanup();
+	TestBurstByTagThroughQueue();
+	TestBurstByTagKeepsStopOrder();
+	TestBurstByTagSkipsPreemptedInstance();
+	TestDefaultBurstUsesArchetypeCount();
 	TestConcurrentArchetypeSnapshotVsReload();
 	TestSidecarArenaBudgetAndArchetypeDesc();
 	TestTier1ContactArenaPreemptionAndDowngrade();
